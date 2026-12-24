@@ -259,6 +259,17 @@ pub struct GcStats {
 
 pub const DEFAULT_MAILBOX_MAX_ATTEMPTS: u32 = 5;
 
+/// The last model call that sent an instance's conversation, which the provider may still
+/// have in its prompt cache.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastModelCall {
+    pub provider: String,
+    pub model: String,
+    /// When the request started, which is when the provider starts counting the lifetime of
+    /// its cache entry.
+    pub started_at_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HydratedInstance {
     pub instance_id: InstanceId,
@@ -274,8 +285,9 @@ pub struct HydratedInstance {
     pub core_profile_baseline: Option<CoreProfile>,
     #[serde(default)]
     pub thinking_floor_seq: u64,
+    /// The last model call that sent this conversation, from the instance's traces.
     #[serde(default)]
-    pub last_active_at_ms: Option<u64>,
+    pub last_model_call: Option<LastModelCall>,
     pub suspended: Option<SuspendedSnapshot>,
     pub frame_entries: Vec<FrameEntry>,
     #[serde(default)]
@@ -607,8 +619,12 @@ pub struct InstanceInspection {
     /// When the last model request started, in epoch milliseconds.
     #[serde(default)]
     pub last_model_call_at_ms: Option<u64>,
+    /// The last model call that sent this conversation. It is not serialized.
+    #[serde(skip)]
+    pub last_model_call: Option<LastModelCall>,
     /// When the provider's prompt cache for the last request expires: the last request's start
-    /// plus the cache lifetime the model catalog gives for the template's primary provider.
+    /// plus the cache lifetime the model catalog gives. `None` when another model than the
+    /// session's current one answered that request, as after a switch or a failover.
     #[serde(default)]
     pub prompt_cache_expires_at_ms: Option<u64>,
     /// How full the context is against the compaction threshold. `None` while the instance is

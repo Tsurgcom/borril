@@ -84,6 +84,9 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A long turn that was compacted and then interrupted by a restart continues where it was. The user's message used to be added a second time, and the agent started the task again.
 - On a model with a small window, such as a local model or a smaller fallback, compaction keeps less recent history, so it frees enough room for the turn to go on. With the default settings, a 32,000-token model used to stop with a context overflow.
 - A context overflow is compacted once even when an earlier compaction in the same turn didn't help.
+- A summary no longer resends a whole conversation at full price to a model that never read it, as could happen after a failover, or after a restart that followed a model switch. It uses a capped transcript instead.
+- An agent with typed output is no longer compacted while idle, and its other summaries use a transcript. Its output schema is part of the cached prompt, so these summaries paid full price for the whole history.
+- `prompt_cache_expires_at_ms` is empty after a switch to another model, which has nothing cached yet.
 - The context estimate no longer counts the last reply twice, so a conversation with long replies is not compacted too early and its reported context size is right.
 
 ## [0.4.1] - 2026-12-24

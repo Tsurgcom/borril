@@ -623,7 +623,10 @@ export class InstanceState {
   readonly idleCompactionDueAtMs: number | null;
   /** When the last model request started, in epoch milliseconds. */
   readonly lastModelCallAtMs: number | null;
-  /** When the prompt cache of that request expires, in epoch milliseconds. */
+  /**
+   * When the prompt cache of that request expires, in epoch milliseconds, or `null` when the
+   * session now uses another model than that request did.
+   */
   readonly promptCacheExpiresAtMs: number | null;
   /** Every field the daemon sent, untouched, including ones not named here. */
   readonly raw: Readonly<Record<string, unknown>>;

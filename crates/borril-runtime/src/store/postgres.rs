@@ -18,28 +18,17 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 
 use self::conn::{Pool, map_pg_err};
 pub(super) use super::shared::{
-    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn,
-    LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
-    NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION,
-    SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER,
-    answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
-    client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row,
-    interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire,
-    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases,
-    parse_model_override, parse_permission_mode, permission_mode_text, read_receipts,
-    receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row,
-    split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group,
-    vault_from_row, waiting_instances,
+    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SENT_THE_CONVERSATION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, read_receipts, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 use crate::client_token::{ClientGrant, StoredClientToken};
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
-    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsQuery, MetricsSummary,
-    NotebookDoc, NotebookEntry, NotebookUsage, ProactiveEventRecord, QueuedMailboxItem,
-    RetentionPolicy, Schedule, SpendBucket, StoreError, SubagentRecord, SubagentSeed,
-    SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, LastModelCall, MetricsQuery,
+    MetricsSummary, NotebookDoc, NotebookEntry, NotebookUsage, ProactiveEventRecord,
+    QueuedMailboxItem, RetentionPolicy, Schedule, SpendBucket, StoreError, SubagentRecord,
+    SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
@@ -1084,20 +1073,30 @@ async fn pending_mailbox_rows<C: GenericClient>(
 async fn query_last_model_call<C: GenericClient>(
     client: &C,
     id_str: &str,
-) -> Result<Option<(String, u64)>, StoreError> {
+) -> Result<Option<(String, LastModelCall)>, StoreError> {
     Ok(client
         .query_opt(
             &format!(
-                "SELECT root_turn_id, GREATEST(created_at_ms - latency_ms, 0)
+                "SELECT root_turn_id, COALESCE(provider, ''), COALESCE(model, ''),
+                        GREATEST(created_at_ms - latency_ms, 0)
                  FROM traces
-                 WHERE instance_id = $1 AND event_type IN {LAST_MODEL_CALL_EVENTS}
+                 WHERE instance_id = $1 AND {SENT_THE_CONVERSATION}
                  ORDER BY id DESC LIMIT 1"
             ),
             &[&id_str],
         )
         .await
         .map_err(map_pg_err)?
-        .map(|row| (row.get(0), u64_of(row.get(1)))))
+        .map(|row| {
+            (
+                row.get(0),
+                LastModelCall {
+                    provider: row.get(1),
+                    model: row.get(2),
+                    started_at_ms: u64_of(row.get(3)),
+                },
+            )
+        }))
 }
 
 const USAGE_COLUMNS: &str = "COUNT(*),
@@ -1217,7 +1216,8 @@ async fn load_inspection_for_row<C: GenericClient>(
         last_turn_id: last_call.as_ref().map(|(root, _)| root.clone()),
         idle_compaction_due_at_ms: row.get::<_, Option<i64>>(11).map(|v| v as u64),
         idle_compaction_cache_expires_at_ms: row.get::<_, Option<i64>>(12).map(|v| v as u64),
-        last_model_call_at_ms: last_call.map(|(_, at)| at),
+        last_model_call_at_ms: last_call.as_ref().map(|(_, call)| call.started_at_ms),
+        last_model_call: last_call.map(|(_, call)| call),
         prompt_cache_expires_at_ms: None,
         context: None,
         permission_mode: row
@@ -1363,8 +1363,7 @@ impl BorrilStore for PostgresStore {
                 "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                         host_truth_baseline, core_profile_json, suspended_state_json,
                         core_profile_baseline_json, thinking_floor_seq,
-                        last_active_at_ms, timezone, last_message_at_ms, permission_mode,
-                        model_override
+                        timezone, last_message_at_ms, permission_mode, model_override
                  FROM instances WHERE instance_id = $1",
                 &[&id_str],
             )
@@ -1379,6 +1378,9 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?;
+        let last_model_call = query_last_model_call(&tx, &id_str)
+            .await?
+            .map(|(_, call)| call);
         let frame_entries = frames
             .iter()
             .map(frame_from_row)
@@ -1402,14 +1404,14 @@ impl BorrilStore for PostgresStore {
                 .map(serde_json::from_str)
                 .transpose()?,
             thinking_floor_seq: u64_of(row.get(9)),
-            last_active_at_ms: Some(u64_of(row.get(10))),
-            timezone: row.get(11),
-            last_message_at_ms: row.get::<_, Option<i64>>(12).map(u64_of),
+            last_model_call,
+            timezone: row.get(10),
+            last_message_at_ms: row.get::<_, Option<i64>>(11).map(u64_of),
             permission_mode: row
-                .get::<_, Option<&str>>(13)
+                .get::<_, Option<&str>>(12)
                 .and_then(parse_permission_mode),
             model_override: row
-                .get::<_, Option<&str>>(14)
+                .get::<_, Option<&str>>(13)
                 .and_then(parse_model_override),
             frame_entries,
             receipts,

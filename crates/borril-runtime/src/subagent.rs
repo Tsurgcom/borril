@@ -7,11 +7,11 @@ use crate::actor::{
 use crate::builtins::SPAWN_SUBAGENT_TOOL;
 use crate::compaction::{
     COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReserveOutcome,
-    bookmark_compaction_entries, bookmark_pruned_candidates, compaction_custom_span,
-    compaction_failure_span, compaction_success_span, derive_compaction_plan,
-    ensure_bookmarks_in_summary, render_bookmark_manifest, reserve_compaction_spend,
-    run_after_compact_hook, run_before_compact_hook, run_compaction_pipeline,
-    settle_compaction_cost, transcript_retry_target,
+    ModelCallTracker, bookmark_compaction_entries, bookmark_pruned_candidates,
+    compaction_custom_span, compaction_failure_span, compaction_success_span,
+    derive_compaction_plan, ensure_bookmarks_in_summary, render_bookmark_manifest,
+    reserve_compaction_spend, run_after_compact_hook, run_before_compact_hook,
+    run_compaction_pipeline, settle_compaction_cost, summary_cached_at, transcript_retry_target,
 };
 use crate::context::ActorContext;
 use crate::held_lease::HeldLease;
@@ -26,7 +26,7 @@ use crate::policy::{PinnedTools, ToolPolicies};
 use crate::receipt::{ActiveBatch, note_calls_before_a_stop, receipts_recovered, stop_calls};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::shared::retry_store_op;
-use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
+use crate::store::{LastModelCall, StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
 use crate::telemetry::now_unix_nano;
 use crate::tools::{ScopedToolRegistry, ToolHandler, VerifierGateHandler, review_tool_calls};
 use async_trait::async_trait;
@@ -1666,7 +1666,7 @@ struct ChildLoop {
     active_gate_cancel: Option<CancellationToken>,
     active_backoff_cancel: Option<CancellationToken>,
     active_judge_cancel: Option<CancellationToken>,
-    last_model_call_ms: Option<u64>,
+    model_calls: ModelCallTracker,
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
     speculative_dedup: Arc<StdMutex<HashSet<String>>>,
@@ -1780,7 +1780,7 @@ impl ChildLoop {
             active_gate_cancel: None,
             active_backoff_cancel: None,
             active_judge_cancel: None,
-            last_model_call_ms: None,
+            model_calls: ModelCallTracker::default(),
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel,
             speculative_dedup: Arc::new(StdMutex::new(HashSet::new())),
@@ -2123,6 +2123,9 @@ impl ChildLoop {
                     Some(ev) => {
                         if matches!(ev, KernelEvent::ModelCompleted { .. } | KernelEvent::ModelFailed { .. }) {
                             self.active_stream = None;
+                        }
+                        if let KernelEvent::ModelCompleted { request_id, .. } = &ev {
+                            self.model_calls.completed(*request_id);
                         }
                         ev
                     }
@@ -2720,6 +2723,7 @@ impl ChildLoop {
                         .unwrap_or_else(|| self.turn_id.clone());
                     let summary = match self
                         .compact(
+                            state,
                             turn_id.clone(),
                             reason,
                             entries_to_summarize,
@@ -2788,7 +2792,7 @@ impl ChildLoop {
                     use_fallback,
                     spend_limit,
                 } => {
-                    self.last_model_call_ms = Some(now_epoch_ms());
+                    let started_at_ms = now_epoch_ms();
                     if let Some(prev) = self.active_stream.take() {
                         prev.cancel_gracefully().await;
                     }
@@ -2822,6 +2826,14 @@ impl ChildLoop {
                             continue;
                         }
                     };
+                    self.model_calls.started(
+                        request_id,
+                        LastModelCall {
+                            provider: provider.id().to_string(),
+                            model: model.clone(),
+                            started_at_ms,
+                        },
+                    );
                     let stream_cancel = self.driver.cancel.child_token();
                     let output_emitted = Arc::new(AtomicBool::new(false));
                     let visible_text = Arc::new(StdMutex::new(String::new()));
@@ -3093,6 +3105,7 @@ impl ChildLoop {
     #[allow(clippy::too_many_arguments)]
     async fn compact(
         &self,
+        state: &InstanceState,
         turn_id: String,
         reason: CompactionReason,
         entries_to_summarize: Vec<borril_kernel::FrameEntry>,
@@ -3159,7 +3172,12 @@ impl ChildLoop {
         let plan = derive_compaction_plan(
             reason,
             false,
-            self.last_model_call_ms,
+            summary_cached_at(
+                state,
+                self.model_calls.last.as_ref(),
+                conversation_provider.id(),
+                &conversation_model.model,
+            ),
             now_epoch_ms(),
             conversation_caps.default_cache_ttl_secs,
             conversation_caps.max_context_tokens.max(transcript_window),

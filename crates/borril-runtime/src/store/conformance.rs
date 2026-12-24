@@ -107,6 +107,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         model_choices_are_fenced_stored_and_cleared,
         a_judge_wait_keeps_the_lease_and_survives_a_crash,
         artifacts_and_traces_are_listed_per_instance,
+        the_last_model_call_is_the_last_one_that_used_the_conversations_cache,
         retention_keeps_artifacts_the_live_context_points_to,
         head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
         pending_steers_are_fenced_survive_a_restart_and_clear_with_their_entry,
@@ -2632,6 +2633,63 @@ async fn a_judge_wait_keeps_the_lease_and_survives_a_crash<B: ConformanceBackend
             .awaiting_judge
             .is_none()
     );
+}
+
+async fn the_last_model_call_is_the_last_one_that_used_the_conversations_cache<
+    B: ConformanceBackend,
+>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "calls");
+    let first = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.last_model_call, None);
+    let call = |event_type: &str, model: &str, ended_at_ms, tokens_cached| TraceRecord {
+        event_type: event_type.into(),
+        provider: Some("scripted".into()),
+        model: Some(model.into()),
+        tokens_in: 100,
+        tokens_cached,
+        latency_ms: 400,
+        created_at_ms: ended_at_ms,
+        ..turn_trace(&id, "t1")
+    };
+    let last = async || {
+        let info = store.inspect_instance(&id).await.unwrap().unwrap();
+        let call = info.last_model_call.unwrap();
+        assert_eq!(info.last_model_call_at_ms, Some(call.started_at_ms));
+        (call.provider, call.model, call.started_at_ms)
+    };
+    let answer = call(super::TRACE_MODEL_CALL, "big", 1_000, 0);
+    store.append_trace(&answer).await.unwrap();
+    let expected = ("scripted".to_string(), "big".to_string(), 600);
+    assert_eq!(last().await, expected);
+
+    for other in [
+        call(super::TRACE_JUDGE_CALL, "small", 2_000, 50),
+        call(super::TRACE_COMPACTION_CALL, "small", 3_000, 50),
+        call(super::TRACE_PROACTIVE_CHECK, "big", 4_000, 0),
+    ] {
+        store.append_trace(&other).await.unwrap();
+        assert_eq!(last().await, expected, "{}", other.event_type);
+    }
+    let check = call(super::TRACE_PROACTIVE_CHECK, "big", 5_000, 90);
+    store.append_trace(&check).await.unwrap();
+    assert_eq!(last().await, ("scripted".into(), "big".into(), 4_600));
+
+    store
+        .release_lease_fenced(&id, first.fence, "hibernated", 6_000)
+        .await
+        .unwrap();
+    let again = store
+        .claim_and_hydrate(&id, "boot-2", 60_000, 7_000)
+        .await
+        .unwrap();
+    assert_eq!(again.last_model_call.unwrap().started_at_ms, 4_600);
 }
 
 async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(

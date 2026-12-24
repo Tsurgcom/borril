@@ -1346,7 +1346,7 @@ impl RuntimeInner {
             claimed => claimed?,
         };
 
-        let last_active_at_ms = hydrated.last_active_at_ms;
+        let last_model_call = hydrated.last_model_call.clone();
         let unread_receipts = std::mem::take(&mut hydrated.receipts);
         let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
         let permission_mode = Arc::new(StdMutex::new(hydrated.permission_mode));
@@ -1442,7 +1442,7 @@ impl RuntimeInner {
             run_instance_actor(
                 state,
                 unread_receipts,
-                last_active_at_ms,
+                last_model_call,
                 handles,
                 residency_gate,
                 cmd_rx,
@@ -4754,7 +4754,7 @@ impl BorrilRuntime {
             .filter(|choice| crate::models::is_allowed(&entry.spec, choice))
             .unwrap_or_else(|| entry.spec.model_policy.primary.clone());
         info.model = Some(model.clone());
-        let Some(last_call) = info.last_model_call_at_ms else {
+        let Some(last_call) = info.last_model_call.clone() else {
             return;
         };
         let Some(provider) = self
@@ -4767,12 +4767,18 @@ impl BorrilRuntime {
         else {
             return;
         };
+        if last_call.provider != provider.id() || last_call.model != model.model {
+            return;
+        }
         let caps = provider.capabilities(&model.model);
         let ttl_secs = caps
             .idle_compaction_ttl_secs
             .unwrap_or(caps.default_cache_ttl_secs);
-        info.prompt_cache_expires_at_ms =
-            Some(last_call.saturating_add(u64::from(ttl_secs) * 1_000));
+        info.prompt_cache_expires_at_ms = Some(
+            last_call
+                .started_at_ms
+                .saturating_add(u64::from(ttl_secs) * 1_000),
+        );
     }
 
     pub async fn list_instances(

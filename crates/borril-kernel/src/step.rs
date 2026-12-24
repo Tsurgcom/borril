@@ -881,6 +881,10 @@ fn idle_compaction_cut(
         || state.background_compaction.is_some()
         || state.background_compaction_stalled
         || !budget.compaction_enabled
+        || state
+            .template
+            .port(port_id)
+            .is_none_or(|p| p.output_schema.is_some())
     {
         return None;
     }

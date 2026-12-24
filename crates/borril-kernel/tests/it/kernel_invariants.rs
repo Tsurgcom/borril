@@ -4208,6 +4208,16 @@ fn invariant_16b_small_child_failed_disabled_and_background_commits_do_not_arm()
     complete_turn(&mut off, "t1", &long_idle_answer(overhead));
     assert!(armed_idle_compaction(&complete_turn(&mut off, "t2", "short")).is_none());
 
+    let mut typed = armed_idle_instance();
+    let ports = &mut Arc::make_mut(&mut typed.template).ports;
+    ports
+        .iter_mut()
+        .find(|p| p.id == "ask")
+        .unwrap()
+        .output_schema = Some(json!({"type": "object"}));
+    assert!(armed_idle_compaction(&complete_turn(&mut typed, "t3", "{}")).is_none());
+    assert!(idle_compaction(&idle_compaction_due(&mut typed, false)).is_none());
+
     let mut failed = armed_idle_instance();
     let e = step(&mut failed, pop(sample_envelope("t3", "ask")));
     let e = step(

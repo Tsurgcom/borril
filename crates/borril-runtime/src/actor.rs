@@ -1,12 +1,12 @@
 use crate::compaction::{
     COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReport,
-    CompactionReserveOutcome, CompactionStatus, bookmark_compaction_entries,
+    CompactionReserveOutcome, CompactionStatus, ModelCallTracker, bookmark_compaction_entries,
     bookmark_pruned_candidates, compaction_custom_span, compaction_failure_span,
-    compaction_success_span, derive_compaction_plan, emit_compaction_failed,
-    emit_compaction_finished, emit_compaction_started, ensure_bookmarks_in_summary,
-    prompt_cache_cold, render_bookmark_manifest, reserve_compaction_spend, run_after_compact_hook,
-    run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost,
-    transcript_retry_target,
+    compaction_success_span, conversation_cached_at, derive_compaction_plan,
+    emit_compaction_failed, emit_compaction_finished, emit_compaction_started,
+    ensure_bookmarks_in_summary, prompt_cache_cold, render_bookmark_manifest,
+    reserve_compaction_spend, run_after_compact_hook, run_before_compact_hook,
+    run_compaction_pipeline, settle_compaction_cost, summary_cached_at, transcript_retry_target,
 };
 use crate::context::ActorContext;
 use crate::event_channel;
@@ -32,7 +32,7 @@ use crate::receipt::{
 };
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{
-    BorrilStore, LiveTurnStatus, StoreError, TRACE_CHAT_CLEARED, TRACE_MODEL_CALL,
+    BorrilStore, LastModelCall, LiveTurnStatus, StoreError, TRACE_CHAT_CLEARED, TRACE_MODEL_CALL,
     TRACE_REVIEW_CALL, TRACE_SUBAGENT_MODEL_CALL, TraceRecord, VaultEntry,
 };
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
@@ -1222,9 +1222,9 @@ enum CompactionTaskOutcome {
 pub(crate) const IDLE_COMPACTION_MISSED_MARGIN_MS: u64 = 10_000;
 const REVIEW_EVICTION_HOLD_MS: u64 = 300_000;
 
-fn idle_compaction_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64) {
+fn idle_compaction_deadline(cached_at_ms: u64, ttl_secs: u32) -> (u64, u64) {
     let ttl_ms = u64::from(ttl_secs) * 1_000;
-    let cache_expires_at_ms = last_model_call_ms.saturating_add(ttl_ms);
+    let cache_expires_at_ms = cached_at_ms.saturating_add(ttl_ms);
     let lead_ms = (ttl_ms / 5).clamp(15_000, 60_000);
     (
         cache_expires_at_ms.saturating_sub(lead_ms),
@@ -1232,14 +1232,11 @@ fn idle_compaction_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64
     )
 }
 
-fn proactive_check_cache_warm(
-    last_model_call_ms: Option<u64>,
-    caps: &ProviderCapabilities,
-) -> bool {
+fn proactive_check_cache_warm(cached_at_ms: Option<u64>, caps: &ProviderCapabilities) -> bool {
     let ttl_secs = caps
         .idle_compaction_ttl_secs
         .unwrap_or(caps.default_cache_ttl_secs);
-    last_model_call_ms.is_some() && !prompt_cache_cold(last_model_call_ms, now_epoch_ms(), ttl_secs)
+    !prompt_cache_cold(cached_at_ms, now_epoch_ms(), ttl_secs)
 }
 
 struct StartingTurn {
@@ -1268,7 +1265,7 @@ struct ActorExecutionState {
     active_review_done: Option<(CancellationToken, u64)>,
     active_proactive_cancel: Option<CancellationToken>,
     active_judge_cancel: Option<CancellationToken>,
-    last_model_call_ms: Option<u64>,
+    model_calls: ModelCallTracker,
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
     speculative_dedup: Arc<StdMutex<HashSet<String>>>,
@@ -1303,7 +1300,7 @@ impl ActorExecutionState {
             active_review_done: None,
             active_proactive_cancel: None,
             active_judge_cancel: None,
-            last_model_call_ms: None,
+            model_calls: ModelCallTracker::default(),
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel: CancellationToken::new(),
             speculative_dedup: Arc::new(StdMutex::new(HashSet::new())),
@@ -2122,6 +2119,40 @@ impl<'a> ActorDriver<'a> {
         }
     }
 
+    async fn idle_compaction_times(
+        &self,
+        state: &InstanceState,
+        use_fallback: bool,
+    ) -> Option<(u64, u64)> {
+        let policy = &state.template.model_policy;
+        let (model, provider) = match policy.fallback.as_ref().filter(|_| use_fallback) {
+            Some(fallback) => {
+                let provider = resolve_provider_for_id(&fallback.provider, self.handles)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            instance_id = %state.id.canonical(),
+                            error = %error,
+                            "no idle compaction: the provider is missing"
+                        );
+                    })
+                    .ok()?;
+                (fallback, provider)
+            }
+            None => (&policy.primary, self.handles.provider()),
+        };
+        let ttl_secs = provider
+            .capabilities(&model.model)
+            .idle_compaction_ttl_secs?;
+        let cached_at_ms = conversation_cached_at(
+            state,
+            self.exec.model_calls.last.as_ref(),
+            provider.id(),
+            &model.model,
+        )?;
+        Some(idle_compaction_deadline(cached_at_ms, ttl_secs))
+    }
+
     async fn handle_compaction_command(
         &mut self,
         state: &mut InstanceState,
@@ -2162,8 +2193,13 @@ impl<'a> ActorDriver<'a> {
                 cache_expires_at_ms,
                 ..
             } => {
+                let Some((_, expires_at_ms)) =
+                    self.idle_compaction_times(state, use_fallback).await
+                else {
+                    return false;
+                };
                 if now_epoch_ms().saturating_add(IDLE_COMPACTION_MISSED_MARGIN_MS)
-                    >= cache_expires_at_ms
+                    >= cache_expires_at_ms.min(expires_at_ms)
                 {
                     return false;
                 }
@@ -2319,7 +2355,7 @@ impl<'a> ActorDriver<'a> {
                         instruction,
                         port_id,
                         now_ms,
-                        self.exec.last_model_call_ms,
+                        self.exec.model_calls.last.as_ref(),
                         cancel,
                     )))
                 };
@@ -2555,7 +2591,7 @@ impl<'a> ActorDriver<'a> {
                 use_fallback,
                 spend_limit,
             } => {
-                self.exec.last_model_call_ms = Some(now_epoch_ms());
+                let started_at_ms = now_epoch_ms();
                 if let Some(prev) = self.exec.active_stream.take() {
                     prev.cancel_gracefully().await;
                 }
@@ -2597,6 +2633,14 @@ impl<'a> ActorDriver<'a> {
                         return EffectStep::Done;
                     }
                 };
+                self.exec.model_calls.started(
+                    request_id,
+                    LastModelCall {
+                        provider: effective_provider.id().to_string(),
+                        model: effective_model.clone(),
+                        started_at_ms,
+                    },
+                );
 
                 let stream_cancel = CancellationToken::new();
                 let output_emitted = Arc::new(AtomicBool::new(false));
@@ -2986,34 +3030,11 @@ impl<'a> ActorDriver<'a> {
                 port_id,
                 use_fallback,
             } => {
-                let Some(last_call_ms) = self.exec.last_model_call_ms else {
-                    return EffectStep::SkipSync;
-                };
-                let model = match state.template.model_policy.fallback.as_ref() {
-                    Some(fb) if use_fallback => fb.clone(),
-                    _ => state.template.model_policy.primary.clone(),
-                };
-                let provider = if use_fallback {
-                    match resolve_provider_for_id(&model.provider, self.handles).await {
-                        Ok(provider) => provider,
-                        Err(error) => {
-                            tracing::warn!(
-                                instance_id = %state.id.canonical(),
-                                error = %error,
-                                "could not arm idle compaction"
-                            );
-                            return EffectStep::SkipSync;
-                        }
-                    }
-                } else {
-                    self.handles.provider()
-                };
-                let Some(ttl_secs) = provider.capabilities(&model.model).idle_compaction_ttl_secs
+                let Some((due_at_ms, cache_expires_at_ms)) =
+                    self.idle_compaction_times(state, use_fallback).await
                 else {
                     return EffectStep::SkipSync;
                 };
-                let (due_at_ms, cache_expires_at_ms) =
-                    idle_compaction_deadline(last_call_ms, ttl_secs);
                 let res = retry_store_op(|| {
                     self.handles.store.arm_idle_compaction_fenced(
                         &state.id,
@@ -3330,7 +3351,12 @@ impl<'a> ActorDriver<'a> {
                 let plan = derive_compaction_plan(
                     reason,
                     idle,
-                    self.exec.last_model_call_ms,
+                    summary_cached_at(
+                        state,
+                        self.exec.model_calls.last.as_ref(),
+                        conversation_provider.id(),
+                        &conversation_model.model,
+                    ),
                     now_epoch_ms(),
                     conversation_caps.default_cache_ttl_secs,
                     conversation_caps.max_context_tokens.max(transcript_window),
@@ -4013,7 +4039,7 @@ impl<'a> ActorDriver<'a> {
 pub(crate) async fn run_instance_actor(
     state: InstanceState,
     unread_receipts: Vec<(ToolReceipt, bool)>,
-    last_active_at_ms: Option<u64>,
+    last_model_call: Option<LastModelCall>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
     mut cmd_rx: mpsc::Receiver<ActorCommand>,
@@ -4039,7 +4065,7 @@ pub(crate) async fn run_instance_actor(
     let res = AssertUnwindSafe(run_instance_actor_inner(
         state,
         unread_receipts,
-        last_active_at_ms,
+        last_model_call,
         handles,
         residency_gate,
         &mut cmd_rx,
@@ -4077,7 +4103,7 @@ pub(crate) async fn run_instance_actor(
 async fn run_instance_actor_inner(
     mut state: InstanceState,
     unread_receipts: Vec<(ToolReceipt, bool)>,
-    last_active_at_ms: Option<u64>,
+    last_model_call: Option<LastModelCall>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
     cmd_rx: &mut mpsc::Receiver<ActorCommand>,
@@ -4096,7 +4122,7 @@ async fn run_instance_actor_inner(
             now_ms: now_epoch_ms(),
         });
     }
-    exec.last_model_call_ms = last_active_at_ms;
+    exec.model_calls = ModelCallTracker::since(last_model_call);
     let provider_session: SharedProviderSession = Arc::new(Mutex::new(None));
     let fallback_session: SharedProviderSession = Arc::new(Mutex::new(None));
     let mut driver = ActorDriver {
@@ -4263,6 +4289,9 @@ async fn run_instance_actor_inner(
                 if let ActorInternalEvent::Kernel(ref kev) = ev {
                     if matches!(kev, KernelEvent::ModelCompleted { .. } | KernelEvent::ModelFailed { .. }) {
                         driver.exec.active_stream = None;
+                    }
+                    if let KernelEvent::ModelCompleted { request_id, .. } = kev {
+                        driver.exec.model_calls.completed(*request_id);
                     }
                     if matches!(kev, KernelEvent::ModelFailed { .. }) {
                         driver.exec.speculative_cancel.cancel();
@@ -4686,7 +4715,6 @@ async fn switch_model_now(
     handles.set_provider(provider);
     if model_changed {
         *provider_session.lock().await = None;
-        exec.last_model_call_ms = Some(0);
         if exec.idle_compaction_maybe_stored {
             match retry_store_op(|| handles.store.clear_idle_compaction(&state.id)).await {
                 Ok(()) => exec.idle_compaction_maybe_stored = false,
@@ -6488,14 +6516,14 @@ fn proactive_request(
     instruction: String,
     port_id: String,
     now_ms: u64,
-    last_model_call_ms: Option<u64>,
+    last_model_call: Option<&LastModelCall>,
     cancel: CancellationToken,
 ) -> ProactiveRequest {
-    let caps = handles
-        .provider()
-        .capabilities(&state.template.model_policy.primary.model);
-    let warm =
-        !state.frame.entries().is_empty() && proactive_check_cache_warm(last_model_call_ms, &caps);
+    let provider = handles.provider();
+    let model = &state.template.model_policy.primary.model;
+    let caps = provider.capabilities(model);
+    let cached_at_ms = conversation_cached_at(state, last_model_call, provider.id(), model);
+    let warm = proactive_check_cache_warm(cached_at_ms, &caps);
     let cache_retention = if warm || caps.cache_mode != CacheMode::ExplicitBreakpoints {
         CacheRetention::Standard
     } else {
@@ -6935,7 +6963,7 @@ mod tests {
 
     #[test]
     fn prompt_cache_counts_as_cold_shortly_before_its_ttl() {
-        assert!(!prompt_cache_cold(None, 1_000_000, 300));
+        assert!(prompt_cache_cold(None, 1_000_000, 300));
         assert!(!prompt_cache_cold(Some(1_000_000), 1_200_000, 300));
         assert!(prompt_cache_cold(Some(1_000_000), 1_280_000, 300));
         assert!(prompt_cache_cold(

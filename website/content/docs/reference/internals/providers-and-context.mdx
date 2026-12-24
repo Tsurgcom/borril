@@ -194,6 +194,13 @@ flowchart LR
 - **Likely cache hit:** reuse the conversation’s request and cache key on the serving model, and append the structured summary instruction and bookmark manifest.
 - **Cold cache, overflow or failed attempt:** cap the transcript to a token budget, then ask the utility model for the structured summary, falling back to the serving model if needed.
 
+The cache counts as likely warm when all of these hold:
+
+- The model that would write the summary gave the last complete reply. After a failover, a model switch or a restart on another model, it did not.
+- Less than that provider's cache lifetime has passed since the request started.
+- Nothing was pruned or summarized since that reply.
+- The port has no output schema. The schema is part of the cached prompt, and a summary request leaves it out.
+
 With a warm cache, the history is read at the cache price, so a summary costs about two ordinary turns and sees every message verbatim.
 
 With a cold cache, resending would pay full price for the whole history, so a capped transcript is cheaper.
@@ -213,6 +220,7 @@ At that deadline, the idle-compaction sweeper wakes the agent, even from hiberna
 - A message before the deadline cancels it.
 - A missed deadline is skipped.
 - Idle compaction never uses a transcript, because a cold summary would pay for the whole prefix to save nothing.
+- A port with an output schema is never compacted while idle, because its summary could not use the cache.
 - It is timed by each provider's documented cache lifetime. A provider without a fixed lifetime is never compacted while idle.
 - No request is ever sent only to keep a cache warm.
 

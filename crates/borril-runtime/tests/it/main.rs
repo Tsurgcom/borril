@@ -28,6 +28,7 @@ mod postgres_commits;
 mod postgres_store;
 mod postgres_takeover;
 mod proactive;
+mod prompt_cache;
 mod prompts;
 mod recovery;
 mod registry_snapshots;

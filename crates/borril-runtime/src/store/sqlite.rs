@@ -5,11 +5,11 @@ use crate::client_token::{ClientGrant, StoredClientToken};
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
-    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsQuery, MetricsSummary,
-    NotebookDoc, NotebookEntry, NotebookUsage, ProactiveEventRecord, QueuedMailboxItem,
-    RetentionPolicy, Schedule, SpendBucket, SqliteOptions, SqliteSynchronous, StoreError,
-    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy,
-    VaultEntry,
+    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, LastModelCall, MetricsQuery,
+    MetricsSummary, NotebookDoc, NotebookEntry, NotebookUsage, ProactiveEventRecord,
+    QueuedMailboxItem, RetentionPolicy, Schedule, SpendBucket, SqliteOptions, SqliteSynchronous,
+    StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord,
+    UpgradePolicy, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -28,18 +28,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
 pub(super) use super::shared::{
-    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn,
-    LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
-    NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION,
-    SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER,
-    answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
-    client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row,
-    interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire,
-    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases,
-    parse_model_override, parse_permission_mode, permission_mode_text, read_receipts,
-    receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row,
-    split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group,
-    vault_from_row, waiting_instances,
+    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SENT_THE_CONVERSATION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, read_receipts, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 
@@ -1909,16 +1898,26 @@ fn insert_outbox_events(
 fn query_last_model_call(
     conn: &Connection,
     id_str: &str,
-) -> Result<Option<(String, u64)>, StoreError> {
+) -> Result<Option<(String, LastModelCall)>, StoreError> {
     conn.query_row(
         &format!(
-            "SELECT root_turn_id, MAX(created_at_ms - latency_ms, 0)
+            "SELECT root_turn_id, COALESCE(provider, ''), COALESCE(model, ''),
+                    MAX(created_at_ms - latency_ms, 0)
              FROM traces
-             WHERE instance_id = ?1 AND event_type IN {LAST_MODEL_CALL_EVENTS}
+             WHERE instance_id = ?1 AND {SENT_THE_CONVERSATION}
              ORDER BY id DESC LIMIT 1"
         ),
         params![id_str],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+        |r| {
+            Ok((
+                r.get(0)?,
+                LastModelCall {
+                    provider: r.get(1)?,
+                    model: r.get(2)?,
+                    started_at_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                },
+            ))
+        },
     )
     .optional()
     .map_err(map_sql_err)
@@ -2092,7 +2091,8 @@ fn load_inspection_for_row(
         last_turn_id: last_call.as_ref().map(|(root, _)| root.clone()),
         idle_compaction_due_at_ms: idle_compaction_due_at_ms.map(|v| v as u64),
         idle_compaction_cache_expires_at_ms: idle_compaction_cache_expires_at_ms.map(|v| v as u64),
-        last_model_call_at_ms: last_call.map(|(_, at)| at),
+        last_model_call_at_ms: last_call.as_ref().map(|(_, call)| call.started_at_ms),
+        last_model_call: last_call.map(|(_, call)| call),
         prompt_cache_expires_at_ms: None,
         context: None,
         permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
@@ -2183,8 +2183,7 @@ impl BorrilStore for SqliteStore {
                     "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                             host_truth_baseline, core_profile_json, suspended_state_json,
                             core_profile_baseline_json, thinking_floor_seq,
-                            last_active_at_ms, timezone, last_message_at_ms,
-                            permission_mode, model_override
+                            timezone, last_message_at_ms, permission_mode, model_override
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| {
@@ -2201,11 +2200,10 @@ impl BorrilStore for SqliteStore {
                             ),
                             r.get::<_, Option<String>>(8)?,
                             r.get::<_, i64>(9)? as u64,
-                            r.get::<_, i64>(10)? as u64,
-                            r.get::<_, Option<String>>(11)?,
-                            r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                            r.get::<_, Option<String>>(12)?,
                             r.get::<_, Option<String>>(13)?,
-                            r.get::<_, Option<String>>(14)?,
                         ))
                     },
                 )
@@ -2224,12 +2222,12 @@ impl BorrilStore for SqliteStore {
                 ),
                 core_profile_baseline_str,
                 thinking_floor_seq,
-                last_active_at_ms,
                 timezone,
                 last_message_at_ms,
                 permission_mode,
                 model_override,
             ) = row;
+            let last_model_call = query_last_model_call(&tx, &id_str)?.map(|(_, call)| call);
 
             let mut stmt = tx
                 .prepare(
@@ -2269,7 +2267,7 @@ impl BorrilStore for SqliteStore {
                 core_profile,
                 core_profile_baseline,
                 thinking_floor_seq,
-                last_active_at_ms: Some(last_active_at_ms),
+                last_model_call,
                 suspended,
                 frame_entries,
                 timezone,

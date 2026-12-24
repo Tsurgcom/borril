@@ -33,7 +33,8 @@ pub(crate) const TRACE_CHAT_CLEARED: &str = "chat_cleared";
 pub(crate) const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call', 'proactive_check', \
      'judge_call', 'web_search_call', 'compaction_call', 'review_call')";
 
-pub(crate) const LAST_MODEL_CALL_EVENTS: &str = "('model_call', 'proactive_check')";
+pub(crate) const SENT_THE_CONVERSATION: &str = "(event_type = 'model_call' OR (event_type = 'proactive_check' \
+     AND tokens_cached + tokens_cache_write > 0))";
 
 pub(crate) const INSTANCE_DATA_TABLES: [&str; 11] = [
     "pending_steers",

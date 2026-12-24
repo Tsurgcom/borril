@@ -2,14 +2,14 @@ use crate::actor::EventBus;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, HookHandler};
 use crate::spend_gate::{Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
-use crate::store::{ArtifactRecord, BorrilStore, TraceRecord};
+use crate::store::{ArtifactRecord, BorrilStore, LastModelCall, TraceRecord};
 use crate::stream::{FenceScrubber, collect_provider_stream};
 use crate::telemetry::{GenAiSpan, now_unix_nano};
 use crate::time::now_epoch_ms;
 use borril_kernel::{
     CompactionReason, ContextEditReplacement, CoreProfile, FrameEntry, FrameEntryKind, InstanceId,
-    ModelRef, PRUNE_MIN_BYTES, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
-    PruneCandidate, PruneReason, StreamMode, TokenUsage, TrustLevel,
+    InstanceState, ModelRef, PRUNE_MIN_BYTES, ProjectedBlock, ProjectedMessage, ProjectedRequest,
+    ProjectedRole, PruneCandidate, PruneReason, StreamMode, TokenUsage, TrustLevel,
 };
 use borril_providers::PricingRegistry;
 #[cfg(test)]
@@ -398,13 +398,85 @@ pub(crate) struct CompactionPlan {
     pub(crate) window_bound: u32,
 }
 
-pub(crate) fn prompt_cache_cold(
-    last_model_call_ms: Option<u64>,
-    now_ms: u64,
-    ttl_secs: u32,
-) -> bool {
+/// Follows which model call the provider's prompt cache holds. A call counts once its reply is
+/// complete, from the time its request started.
+#[derive(Default)]
+pub(crate) struct ModelCallTracker {
+    pub(crate) last: Option<LastModelCall>,
+    running: Option<(u64, LastModelCall)>,
+}
+
+impl ModelCallTracker {
+    pub(crate) fn since(last: Option<LastModelCall>) -> Self {
+        Self {
+            last,
+            running: None,
+        }
+    }
+
+    pub(crate) fn started(&mut self, request_id: u64, call: LastModelCall) {
+        self.running = Some((request_id, call));
+    }
+
+    pub(crate) fn completed(&mut self, request_id: u64) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|(id, _)| *id == request_id)
+        {
+            self.last = self.running.take().map(|(_, call)| call);
+        }
+    }
+}
+
+/// Returns when `model` last cached this conversation, or `None` when it never did or when a
+/// compaction has changed the conversation since.
+pub(crate) fn conversation_cached_at(
+    state: &InstanceState,
+    last_model_call: Option<&LastModelCall>,
+    provider_id: &str,
+    model: &str,
+) -> Option<u64> {
+    let call = last_model_call.filter(|c| c.provider == provider_id && c.model == model)?;
+    let newest = state.frame.entries().iter().rev().find(|e| {
+        matches!(
+            e.kind,
+            FrameEntryKind::AssistantText { .. }
+                | FrameEntryKind::AssistantToolCalls { .. }
+                | FrameEntryKind::EpochContext { .. }
+                | FrameEntryKind::ContextEdit { .. }
+        )
+    })?;
+    matches!(
+        newest.kind,
+        FrameEntryKind::AssistantText { .. } | FrameEntryKind::AssistantToolCalls { .. }
+    )
+    .then_some(call.started_at_ms)
+}
+
+/// Like [`conversation_cached_at`], for the request that asks for a summary. An output schema
+/// is part of the system prompt and a summary leaves it out, so that request shares nothing
+/// with what a port with typed output cached.
+pub(crate) fn summary_cached_at(
+    state: &InstanceState,
+    last_model_call: Option<&LastModelCall>,
+    provider_id: &str,
+    model: &str,
+) -> Option<u64> {
+    let port_id = state
+        .active_turn
+        .as_ref()
+        .map(|t| &t.port_id)
+        .or(state.background_compaction.as_ref().map(|b| &b.port_id))?;
+    if state.template.port(port_id)?.output_schema.is_some() {
+        return None;
+    }
+    conversation_cached_at(state, last_model_call, provider_id, model)
+}
+
+pub(crate) fn prompt_cache_cold(cached_at_ms: Option<u64>, now_ms: u64, ttl_secs: u32) -> bool {
     let ttl_ms = u64::from(ttl_secs) * 1_000;
-    last_model_call_ms.is_some_and(|t| {
+    cached_at_ms.is_none_or(|t| {
         now_ms.saturating_sub(t) > ttl_ms.saturating_sub(PROMPT_CACHE_EXPIRY_MARGIN_MS)
     })
 }
@@ -412,13 +484,13 @@ pub(crate) fn prompt_cache_cold(
 pub(crate) fn derive_compaction_plan(
     reason: CompactionReason,
     idle: bool,
-    last_model_call_ms: Option<u64>,
+    cached_at_ms: Option<u64>,
     now_ms: u64,
     cache_ttl_secs: u32,
     summary_window: u32,
     has_retry_transcript: bool,
 ) -> CompactionPlan {
-    let cache_cold = prompt_cache_cold(last_model_call_ms, now_ms, cache_ttl_secs);
+    let cache_cold = prompt_cache_cold(cached_at_ms, now_ms, cache_ttl_secs);
     let reuse_cache = idle || (reason != CompactionReason::Overflow && !cache_cold);
     let attempts = u32::from(reuse_cache) + 1 + u32::from(has_retry_transcript);
     CompactionPlan {
@@ -1564,6 +1636,88 @@ mod tests {
         assert_eq!(extract_summary("plain text"), "plain text");
         assert_eq!(extract_summary("<summary> open ended"), "open ended");
         assert_eq!(extract_summary("x <summary>a</summary> y"), "a");
+    }
+
+    fn answered_state() -> InstanceState {
+        let template = crate::agent_def::AgentDef::new("agent")
+            .model("scripted/big")
+            .into_template_spec(&HashMap::new(), None)
+            .unwrap();
+        let mut state = InstanceState::new(
+            InstanceId::new("agent", "one"),
+            Arc::new(template),
+            1,
+            Arc::new(borril_kernel::ExecutionTreeBudget::new(50)),
+            false,
+        );
+        for entry in sample_entries() {
+            state.frame.push(entry.turn_id, entry.kind, entry.metadata);
+        }
+        state
+    }
+
+    fn call(provider: &str, model: &str) -> LastModelCall {
+        LastModelCall {
+            provider: provider.into(),
+            model: model.into(),
+            started_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn only_the_model_that_answered_last_has_the_conversation_cached() {
+        let state = answered_state();
+        let last = call("scripted", "big");
+        let cached = |provider, model| conversation_cached_at(&state, Some(&last), provider, model);
+        assert_eq!(cached("scripted", "big"), Some(1_000));
+        assert_eq!(cached("scripted", "small"), None);
+        assert_eq!(cached("other", "big"), None);
+        assert_eq!(
+            conversation_cached_at(&state, None, "scripted", "big"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rewritten_conversation_is_not_cached_until_the_next_reply() {
+        let last = call("scripted", "big");
+        for rewrite in [
+            FrameEntryKind::EpochContext {
+                checkpoint_seq: 1,
+                text: "Earlier: a formula.".into(),
+            },
+            FrameEntryKind::ContextEdit {
+                target_seq: 1,
+                replacement: None,
+            },
+        ] {
+            let mut state = answered_state();
+            state.frame.push("t1", rewrite, EntryMetadata::default());
+            let cached = |state: &InstanceState| {
+                conversation_cached_at(state, Some(&last), "scripted", "big")
+            };
+            assert_eq!(cached(&state), None);
+            state.frame.push(
+                "t2",
+                FrameEntryKind::AssistantText {
+                    text: "Yes.".into(),
+                    reasoning_blocks: Vec::new(),
+                },
+                EntryMetadata::default(),
+            );
+            assert_eq!(cached(&state), Some(1_000));
+        }
+    }
+
+    #[test]
+    fn a_model_call_is_cached_from_its_start_once_its_reply_is_complete() {
+        let mut calls = ModelCallTracker::since(Some(call("scripted", "small")));
+        calls.started(1, call("scripted", "big"));
+        assert_eq!(calls.last, Some(call("scripted", "small")));
+        calls.completed(7);
+        assert_eq!(calls.last, Some(call("scripted", "small")));
+        calls.completed(1);
+        assert_eq!(calls.last, Some(call("scripted", "big")));
     }
 
     #[test]

@@ -277,7 +277,8 @@ class InstanceState:
         context: Context size, or `None` while the session is not loaded.
         idle_compaction_due_at_ms: When an idle compaction is due, if armed.
         last_model_call_at_ms: When the last model request started.
-        prompt_cache_expires_at_ms: When the prompt cache of that request expires.
+        prompt_cache_expires_at_ms: When the prompt cache of that request expires, or
+            `None` when the session now uses another model than that request did.
         raw: Every field the daemon sent, including ones not named here.
     """
 

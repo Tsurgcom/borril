@@ -275,9 +275,9 @@ impl BorrilStore for FaultyStore {
             .inner
             .claim_and_hydrate(instance_id, owner_boot_id, lease_ms, now_ms)
             .await?;
-        hydrated.last_active_at_ms = hydrated
-            .last_active_at_ms
-            .map(|t| t.saturating_sub(self.idle_before_claim_ms));
+        if let Some(call) = hydrated.last_model_call.as_mut() {
+            call.started_at_ms = call.started_at_ms.saturating_sub(self.idle_before_claim_ms);
+        }
         self.hold_at(HoldPoint::AfterClaim).await;
         Ok(hydrated)
     }
