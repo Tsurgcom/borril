@@ -485,7 +485,9 @@ pub struct LiveTurnStatus {
     /// The tool call running now, if any.
     #[serde(default)]
     pub tool: Option<LiveToolCall>,
-    /// What the model has written so far in the turn's latest step.
+    /// What the model has written so far in the turn's latest step. Empty once the history
+    /// holds that text, while a failed call waits for its retry, and always on a port that
+    /// keeps its draft until the check has passed.
     #[serde(default)]
     pub text: String,
     /// The live event sequence `text` covers: deltas at or below it are already in `text`.

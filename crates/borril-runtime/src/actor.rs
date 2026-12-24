@@ -719,6 +719,13 @@ impl ActorHandles {
         *self.provider.lock().unwrap_or_else(|e| e.into_inner()) = provider;
     }
 
+    fn clear_shown_text(&self) {
+        let mut slot = self.live_text.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, text)) = slot.as_mut() {
+            *text = Arc::default();
+        }
+    }
+
     pub(crate) fn config_snapshot(&self) -> RuntimeConfig {
         self.config
             .lock()
@@ -2346,7 +2353,14 @@ impl<'a> ActorDriver<'a> {
                 })
                 .await;
                 match res {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if entries
+                            .iter()
+                            .any(|entry| matches!(entry.kind, FrameEntryKind::AssistantText { .. }))
+                        {
+                            self.handles.clear_shown_text();
+                        }
+                    }
                     Err(StoreError::FenceLost {
                         expected, observed, ..
                     }) => {
@@ -2388,7 +2402,10 @@ impl<'a> ActorDriver<'a> {
                 })
                 .await;
                 let ack_ev = match res {
-                    Ok(()) => KernelEvent::ToolCallsPersisted { batch_id },
+                    Ok(()) => {
+                        self.handles.clear_shown_text();
+                        KernelEvent::ToolCallsPersisted { batch_id }
+                    }
                     Err(StoreError::FenceLost {
                         expected, observed, ..
                     }) => KernelEvent::FenceLost { expected, observed },
@@ -2516,6 +2533,10 @@ impl<'a> ActorDriver<'a> {
                 let stream_cancel = CancellationToken::new();
                 let output_emitted = Arc::new(AtomicBool::new(false));
                 let visible_text = Arc::new(StdMutex::new(String::new()));
+                let shown_text = match request.stream_mode {
+                    StreamMode::LiveText | StreamMode::LiveWithRollback => visible_text.clone(),
+                    StreamMode::BufferedGated => Arc::default(),
+                };
                 let turn_id = state
                     .active_turn
                     .as_ref()
@@ -2580,8 +2601,7 @@ impl<'a> ActorDriver<'a> {
                     .handles
                     .live_text
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some((live_turn_id, visible_text.clone()));
+                    .unwrap_or_else(|e| e.into_inner()) = Some((live_turn_id, shown_text));
                 self.exec.active_stream = Some(ActiveStreamTask {
                     request_id,
                     cancel: stream_cancel,
@@ -2622,6 +2642,7 @@ impl<'a> ActorDriver<'a> {
                     .as_ref()
                     .map(|t| t.model_retries)
                     .unwrap_or(1);
+                self.handles.clear_shown_text();
                 self.handles.events.emit_agent_event(AgentEvent::Retrying {
                     turn_id: turn_id.clone(),
                     attempt,

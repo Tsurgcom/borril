@@ -715,7 +715,7 @@ Result: `{"ok": true, "subscription_id", "instance_id", "after_seq", "latest_seq
 
 On 0.16 the result also has `oldest_seq` and `active_turn`. `active_turn` is `null` when idle, or the running turn.
 
-The running turn is `{"turn_id", "state", "tool": {"call_id", "name"} | null, "text", "stream_seq"}`: `text` is what the model has written so far in its latest step, and `stream_seq` the point that text covers.
+The running turn is `{"turn_id", "state", "tool": {"call_id", "name"} | null, "text", "stream_seq"}`: `text` is what the model has written so far in its latest step, and `stream_seq` the point that text covers. `text` is empty once the session's history holds the step, for example while its tool calls run, and while a failed model call waits for its retry. It is always empty on a port that keeps its draft back until it is checked (`BufferedGated`).
 
 Drop any `stream.delta` of that turn whose `stream_seq` is at or below `active_turn.stream_seq`. It is already in `text`.
 

@@ -1,5 +1,6 @@
 use borril_kernel::{
-    BudgetPolicy, FrameEntryKind, InstanceId, ProjectedRequest, StopReason, TokenUsage,
+    BudgetPolicy, FrameEntryKind, InstanceId, PortSpec, ProjectedRequest, StopReason, StreamMode,
+    TokenUsage,
 };
 use borril_providers::{
     ProviderCapabilities, ProviderError, ProviderEvent, ProviderEventStream, ProviderSession,
@@ -161,6 +162,19 @@ impl Harness {
         .permission(Permission::Ask);
         let mut builder = BorrilRuntime::builder()
             .provider(Arc::new(Held(calls.clone())))
+            .agent(
+                AgentDef::new("gated")
+                    .model("mock/m")
+                    .budget_policy(budget.clone())
+                    .port(PortSpec {
+                        id: DEFAULT_PORT_ID.into(),
+                        output_schema: None,
+                        stream_mode: StreamMode::BufferedGated,
+                        has_verifier_gate: false,
+                        max_gate_retries: 0,
+                        reasoning_effort: None,
+                    }),
+            )
             .agent(
                 AgentDef::new("busy")
                     .model("mock/m")
@@ -445,6 +459,120 @@ async fn busy_b_a_steer_left_unread_by_a_cancelled_turn_stays_in_history() {
     session.cancel().await;
     let _ = stream.collect_result().await;
     assert_eq!(h.steer_entries("b2", "never mind").await, 1);
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_shows_a_streamed_reply_so_far_and_never_a_gated_draft() {
+    for (agent, shown) in [("busy", "a draft"), ("gated", "")] {
+        let mut h = Harness::new(vec![held(text("a draft"), 1)], quiet_budget(), 100_000).await;
+        let session = h.runtime.session(agent, "s");
+        let stream = session.send("hello").await.unwrap();
+        h.entered().await;
+        let live = h.runtime.inspect(session.instance_id()).await;
+        let turn = live.unwrap().unwrap().active_turn.unwrap();
+        assert_eq!(turn.turn_id, stream.turn_id());
+        assert_eq!(turn.text, shown, "{agent}");
+        h.release();
+        assert_eq!(stream.collect_result().await.unwrap().text, "a draft");
+        h.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_during_a_tool_call_leaves_out_the_text_already_in_the_history() {
+    let mut step = call_tool("pause");
+    step.insert(
+        0,
+        Step::Emit(ProviderEvent::TextDelta("Let me look.".into())),
+    );
+    let mut h = Harness::new(vec![step, text("Found it.")], quiet_budget(), 100_000).await;
+    let session = h.runtime.session("busy", "s");
+    let mut watched = h.runtime.subscribe_instance(session.instance_id());
+    let stream = session.send("hello").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), h.tool_entered.recv())
+        .await
+        .unwrap();
+    let live = h.runtime.inspect(session.instance_id()).await;
+    let turn = live.unwrap().unwrap().active_turn.unwrap();
+    assert_eq!(turn.text, "");
+    let stored = watched.delta_rx.try_recv().unwrap();
+    assert_eq!(stored.delta, "Let me look.");
+    assert!(stored.seq <= turn.text_stream_seq);
+    h.tool_release.notify_one();
+    assert_eq!(stream.collect_result().await.unwrap().text, "Found it.");
+    let later = watched.delta_rx.try_recv().unwrap();
+    assert_eq!(later.delta, "Found it.");
+    assert!(later.seq > turn.text_stream_seq);
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_before_a_retry_leaves_out_the_text_the_retry_replaces() {
+    let broken = vec![
+        Step::Emit(ProviderEvent::TextDelta("Half a rep".into())),
+        Step::Emit(ProviderEvent::Error(ProviderError::TransientNetwork {
+            detail: "connection reset".into(),
+        })),
+    ];
+    let mut h = Harness::new(
+        vec![broken, held(text("A whole reply."), 0)],
+        quiet_budget(),
+        100_000,
+    )
+    .await;
+    let session = h.runtime.session("busy", "s");
+    let mut watched = h.runtime.subscribe_instance(session.instance_id());
+    let stream = session.send("hello").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            watched.agent_rx.recv().await.unwrap().event,
+            AgentEvent::Retrying { .. }
+        ) {}
+    })
+    .await
+    .unwrap();
+    let live = h.runtime.inspect(session.instance_id()).await;
+    assert_eq!(live.unwrap().unwrap().active_turn.unwrap().text, "");
+    h.entered().await;
+    h.release();
+    assert_eq!(
+        stream.collect_result().await.unwrap().text,
+        "A whole reply."
+    );
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_leaves_out_an_answer_already_stored_before_a_steer() {
+    let budget = BudgetPolicy {
+        max_context_tokens: 3_000,
+        compact_reserve_tokens: 1_000,
+        compact_keep_recent_tokens: 200,
+        ..quiet_budget()
+    };
+    let mut h = Harness::new(
+        vec![
+            held(text(&"gamma ".repeat(1_000)), 1),
+            held(text("SUMMARY-TEXT"), 0),
+            text("second answer"),
+        ],
+        budget,
+        100_000,
+    )
+    .await;
+    let session = h.runtime.session("busy", "s");
+    let stream = session.send("alpha ".repeat(1_000)).await.unwrap();
+    assert_eq!(h.entered().await, 0);
+    assert!(session.steer("be brief").await.unwrap());
+    h.release();
+    assert_eq!(h.entered().await, 1);
+    let live = h.runtime.inspect(session.instance_id()).await;
+    let turn = live.unwrap().unwrap().active_turn.unwrap();
+    assert_eq!(turn.phase, "compacting");
+    assert_eq!(turn.text, "");
+    h.release();
+    assert_eq!(stream.collect_result().await.unwrap().text, "second answer");
     h.runtime.shutdown().await;
 }
 

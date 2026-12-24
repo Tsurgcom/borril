@@ -42,6 +42,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `api_key` works for `llama_cpp` and `ollama` providers registered by an app, which ignored it. In the CLI, `api_key_env` works for `openai_chat`, `gemini`, `deepseek` and `openrouter` providers. A provider of those four kinds is refused when its variable holds no key, instead of failing at the first model call.
 - In a host pool, a call to a tool that only a stopped worker had fails with an error that says so, instead of going to a worker without the tool.
 - Text deltas no longer overtake the event sent just before them, such as a `stream.reset`.
+- A page that opens in the middle of a turn no longer sees the unchecked draft of a port that holds drafts back until a gate passes, text already in the history, or text that a retried model call replaces.
 
 ## [0.4.1] - 2026-12-24
 
