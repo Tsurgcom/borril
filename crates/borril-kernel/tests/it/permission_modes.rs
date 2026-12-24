@@ -1880,6 +1880,85 @@ fn plan_mode_asks_for_every_call_of_a_plan_safe_tool_marked_ask() {
 }
 
 #[test]
+fn a_call_that_saves_to_the_notebook_follows_the_rules_on_the_path_it_saves_to() {
+    use PermissionMode::*;
+    let path = "%/private/a.md".to_string();
+    for mode in [AllowAll, Auto, Ask, Plan] {
+        for (rule, spelled, approved, want) in [
+            (
+                "write(%/private/**)=deny",
+                "private/a.md",
+                true,
+                Decision::DenySave {
+                    path: path.clone(),
+                    rule: "write(%/private/**)=deny".parse().unwrap(),
+                },
+            ),
+            (
+                "write(%/private/**)=ask",
+                " /private//./a.md",
+                false,
+                Decision::AskSave(path.clone()),
+            ),
+            (
+                "write(%/private/**)=ask",
+                "%/private/a.md",
+                true,
+                Decision::RunApproved,
+            ),
+            (
+                "write(%/private/**)=deny",
+                "public/a.md",
+                false,
+                Decision::RunApproved,
+            ),
+            ("write(%/private/**)=deny", "", false, Decision::RunApproved),
+        ] {
+            let mut settings = PermissionSettings {
+                mode,
+                judge_available: true,
+                ..Default::default()
+            };
+            settings.plan_safe.insert("spawn".into());
+            settings.session_grants.insert("spawn".into());
+            settings.saves.insert(
+                "spawn".into(),
+                SavedDocument {
+                    arg: "to".into(),
+                    write_tool: "write".into(),
+                },
+            );
+            settings.subjects.insert(
+                "write".into(),
+                RuleSubject::Path {
+                    arg: "path".into(),
+                    root: "/work".into(),
+                    write: true,
+                    ask_outside_root: true,
+                },
+            );
+            for rule in [rule, "spawn=allow"] {
+                settings.rules.push(ScopedRule {
+                    scope: RuleScope::Developer,
+                    rule: rule.parse().unwrap(),
+                });
+            }
+            let want = match want {
+                Decision::DenySave { .. } => want,
+                _ if mode == Plan => Decision::Run,
+                _ => want,
+            };
+            let args = json!({ "to": spelled });
+            assert_eq!(
+                decide(&settings, "spawn", &args, true, approved),
+                want,
+                "{mode:?} {rule} {spelled}"
+            );
+        }
+    }
+}
+
+#[test]
 fn plan_mode_is_the_strictest_mode() {
     use PermissionMode::*;
     for other in [AllowAll, Auto, Ask, Plan] {

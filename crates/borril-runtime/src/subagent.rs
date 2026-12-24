@@ -34,14 +34,13 @@ use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect, Envelope,
     ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent, InputOrigin, InstanceId,
     InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit, ModelError,
-    ModelRef, PendingInteraction, PermissionMode, ResumeDecision, SenderRef, SpawnMode,
-    TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt, ToolSpec, TrustLevel, TurnOutcome,
+    ModelRef, PendingInteraction, PermissionMode, ResumeDecision, RuleVerdict, SavedDocument, SenderRef, SpawnMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::ModelProvider;
 use futures::stream::{FuturesOrdered, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
@@ -477,6 +476,19 @@ pub(crate) fn offer_output_path(tools: &mut [ToolSpec]) {
             });
         }
     }
+}
+
+pub(crate) fn saved_replies(write_tool: &str) -> BTreeMap<String, SavedDocument> {
+    [SPAWN_SUBAGENT_TOOL, RESUME_SUBAGENT_TOOL]
+        .into_iter()
+        .map(|name| {
+            let saved = SavedDocument {
+                arg: OUTPUT_PATH.into(),
+                write_tool: write_tool.into(),
+            };
+            (name.to_string(), saved)
+        })
+        .collect()
 }
 
 pub(crate) struct ReplyTarget {
@@ -2336,17 +2348,16 @@ impl ChildLoop {
     async fn refresh_permissions(&mut self, state: &mut InstanceState, policies: &ToolPolicies) {
         self.refresh_mode().await;
         let judge_available = self.judge(state).await.is_some();
-        let inputs = self
+        let mut inputs = self
             .rt
             .permission_scope(&self.driver.root_instance_id, policies);
+        inputs.session_grants.clear();
         let permissions = crate::permissions::permission_settings(
             self.mode,
             policies,
             judge_available,
             self.hooks.snapshot().await.is_some(),
-            inputs.rules,
-            Default::default(),
-            inputs.secrets,
+            inputs,
         );
         state.set_permissions(permissions);
     }
@@ -3366,8 +3377,29 @@ impl RuntimeInner {
         Ok(Some(ReplyTarget { notebook, place }))
     }
 
+    async fn save_refusal(&self, ctx: &ActorContext, place: &ReservedPath) -> Option<String> {
+        let (path, verdict) = self
+            .save_verdict(
+                &ctx.root_instance_id,
+                &ctx.instance_id.template_id,
+                SPAWN_SUBAGENT_TOOL,
+                &json!({ OUTPUT_PATH: place.path }),
+            )
+            .await?;
+        match verdict {
+            RuleVerdict::Deny(rule) => Some(format!(
+                "the permission rule {rule} now denies saving to {path}"
+            )),
+            RuleVerdict::Ask if !ctx.approved_by_person => Some(format!(
+                "a permission rule now asks before saving to {path}, and nobody approved it"
+            )),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn deliver_reply(
         &self,
+        ctx: &ActorContext,
         target: Option<ReplyTarget>,
         result: &SubagentResult,
     ) -> ToolExecutionOutcome {
@@ -3376,7 +3408,15 @@ impl RuntimeInner {
             return result.to_tool_outcome();
         };
         let reply = self.hygiene.mask_str(&reply_document(output));
-        let content = match target.notebook.put_reserved(&target.place, &reply).await {
+        let saved = match self.save_refusal(ctx, &target.place).await {
+            Some(reason) => Err(reason),
+            None => target
+                .notebook
+                .put_reserved(&target.place, &reply)
+                .await
+                .map_err(|error| error.to_string()),
+        };
+        let content = match saved {
             Ok(doc) => json!({
                 "subagent_id": result.subagent_id,
                 "template_id": result.template_id,
@@ -3587,7 +3627,7 @@ impl ToolHandler for SubagentToolHandler {
                     .resume_subagent_internal(Caller::Parent(ctx), subagent_id, message)
                     .await
                 {
-                    Ok(result) => rt.deliver_reply(target, &result).await,
+                    Ok(result) => rt.deliver_reply(ctx, target, &result).await,
                     Err(error) => tool_err(error.to_string()),
                 }
             }

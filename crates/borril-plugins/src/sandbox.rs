@@ -65,6 +65,10 @@ impl FileRoot for SandboxFileRoot {
         COVERED_NOTEBOOK_TOOLS
     }
 
+    fn write_tool(&self) -> &'static str {
+        "write_file"
+    }
+
     fn write_permission(&self) -> Permission {
         Permission::Allow
     }

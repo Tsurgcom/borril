@@ -11,7 +11,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `borrild health --ready` exits 0 once the daemon can serve its agents: its stored work is recovered, an agent is registered, and no agent misses a tool or a gate. `daemon.stats` has the same answer in `ready` and `not_ready`.
 - Client tokens, each limited to one session: `session.client_token()` issues one and `session.revoke_client_tokens()` revokes them (`clientToken()` and `revokeClientTokens()` in TypeScript, `issue_client_token` in Rust). A token allows reading, sending or approving, expires after 15 minutes unless you say otherwise, and is stored only as a hash. No interface of `borrild` accepts one yet; a Rust host can check one with `client_grant`.
 - `max_per_file` on `grep`, for project files and the notebook, caps the matching lines of each file in `content` mode, so that one noisy file can't hide the matches in others. `capped_files` in the result names the files with more.
-- `output_path` on `spawn_subagent` and `resume_subagent`, for an agent with a notebook: the subagent's full reply is saved to the notebook, and the agent gets its path, revision, size and a short preview.
+- `output_path` on `spawn_subagent` and `resume_subagent`, for an agent with a notebook: the subagent's full reply is saved to the notebook, and the agent gets its path, revision, size and a short preview. Permission rules on the tool that writes the notebook apply to that path. In Rust, a `FileRoot` whose tool isn't called `write` names it with `write_tool`.
 
 ### Changed
 

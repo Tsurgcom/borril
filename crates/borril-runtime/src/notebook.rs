@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
+pub(crate) const NOTEBOOK_WRITE_TOOL: &str = "write";
 const DEFAULT_READ_LINES: usize = 2000;
 const MAX_READ_BYTES: usize = 16 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
@@ -1011,6 +1012,13 @@ pub trait FileRoot: Send + Sync {
     /// does not register duplicate overlapping tools.
     fn covered_notebook_tools(&self) -> &'static [&'static str];
 
+    /// Name of this plugin's tool that writes `%/` notebook documents. The permission rules on
+    /// its `path` also bind the documents that other calls save their result to, such as
+    /// `spawn_subagent` with `output_path`.
+    fn write_tool(&self) -> &'static str {
+        NOTEBOOK_WRITE_TOOL
+    }
+
     /// Permission policy applied to cross-root `copy` and `move` tools when paired with this
     /// root.
     fn write_permission(&self) -> Permission {
@@ -1336,7 +1344,7 @@ fn store_err(err: crate::store::StoreError) -> ToolError {
 }
 
 pub(crate) struct ReservedPath {
-    path: String,
+    pub(crate) path: String,
     rev: String,
 }
 

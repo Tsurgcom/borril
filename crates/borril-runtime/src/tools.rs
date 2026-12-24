@@ -550,7 +550,7 @@ impl ToolHandler for BorrilSpawnSubagentHandler {
             Err(message) => return ToolExecutionOutcome::Error { message },
         };
         match rt.spawn_subagent_internal(ctx, req).await {
-            Ok(res) => rt.deliver_reply(target, &res).await,
+            Ok(res) => rt.deliver_reply(ctx, target, &res).await,
             Err(e) => ToolExecutionOutcome::Error {
                 message: e.to_string(),
             },

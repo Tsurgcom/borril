@@ -2,7 +2,7 @@ use crate::policy::ToolPolicies;
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use borril_kernel::{
     InstanceId, ModelRef, PendingInteraction, PermissionMode, PermissionRule, PermissionSettings,
-    RuleScope, RuleSubject, ScopedRule,
+    RuleScope, RuleSubject, RuleVerdict, SavedDocument, ScopedRule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -152,6 +152,7 @@ impl BorrilRuntime {
 pub(crate) struct ScopedPermissionInputs {
     pub(crate) rules: Vec<ScopedRule>,
     pub(crate) session_grants: BTreeSet<String>,
+    pub(crate) saves: BTreeMap<String, SavedDocument>,
     pub(crate) secrets: BTreeMap<String, String>,
 }
 
@@ -160,10 +161,14 @@ pub(crate) fn permission_settings(
     policies: &ToolPolicies,
     judge_available: bool,
     review_calls: bool,
-    rules: Vec<ScopedRule>,
-    session_grants: BTreeSet<String>,
-    secrets: BTreeMap<String, String>,
+    inputs: ScopedPermissionInputs,
 ) -> PermissionSettings {
+    let ScopedPermissionInputs {
+        rules,
+        session_grants,
+        saves,
+        secrets,
+    } = inputs;
     PermissionSettings {
         mode,
         tools: policies
@@ -188,6 +193,7 @@ pub(crate) fn permission_settings(
             .iter()
             .map(|(name, recovery)| (name.clone(), *recovery))
             .collect(),
+        saves,
         secrets,
     }
 }
@@ -293,8 +299,20 @@ impl RuntimeInner {
                 .granted(&self.session_grants_for(scope))
                 .into_iter()
                 .collect(),
+            saves: self.saved_replies(&policies.template.id),
             secrets: self.secrets_of(scope),
         }
+    }
+
+    fn saved_replies(&self, template_id: &str) -> BTreeMap<String, SavedDocument> {
+        let write_tool = self
+            .notebook_write_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(template_id)
+            .copied()
+            .unwrap_or(crate::notebook::NOTEBOOK_WRITE_TOOL);
+        crate::subagent::saved_replies(write_tool)
     }
 
     pub(crate) async fn effective_rules(&self, session: &InstanceId) -> Vec<ScopedRule> {
@@ -373,6 +391,26 @@ impl RuntimeInner {
             }
         }
         instance_id.template_id.clone()
+    }
+
+    pub(crate) async fn save_verdict(
+        &self,
+        session: &InstanceId,
+        template_id: &str,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<(String, RuleVerdict)> {
+        let saved = self.saved_replies(template_id).remove(tool_name)?;
+        let subject = self
+            .rule_subject_for(template_id, &saved.write_tool)
+            .await
+            .flatten();
+        saved.rule_verdict(
+            &self.rules_now(session),
+            args,
+            subject.as_ref(),
+            home_dir().as_deref(),
+        )
     }
 
     pub(crate) async fn rule_subject_for(
@@ -549,8 +587,10 @@ impl BorrilRuntime {
     /// for other tools that declare a rule subject, or the bare tool name.
     ///
     /// Returns `None` when the interaction is not a tool approval, when the tool is not known
-    /// to the template that made the call, or for a shell command with several parts or one
-    /// the rule parser can't vouch for, which no prefix rule describes safely.
+    /// to the template that made the call, for a shell command with several parts or one the
+    /// rule parser can't vouch for, which no prefix rule describes safely, or for a call that
+    /// saves its result to a notebook document a rule asks about, since a rule on the call
+    /// would not stop that question.
     pub async fn suggested_rule(
         &self,
         instance_id: &InstanceId,
@@ -570,6 +610,14 @@ impl BorrilRuntime {
             .inner()
             .rule_subject_for(&template_id, tool_name)
             .await?;
+        if matches!(
+            self.inner()
+                .save_verdict(instance_id, &template_id, tool_name, &args)
+                .await,
+            Some((_, RuleVerdict::Ask))
+        ) {
+            return None;
+        }
         borril_kernel::suggest_rule(tool_name, &args, subject.as_ref(), home_dir().as_deref())
     }
 }

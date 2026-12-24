@@ -785,9 +785,7 @@ async fn refresh_permissions(
         policies,
         judge_available,
         handles.hooks.snapshot().await.is_some(),
-        inputs.rules,
-        inputs.session_grants,
-        inputs.secrets,
+        inputs,
     );
     state.set_permissions(permissions);
 }
@@ -819,6 +817,10 @@ pub(crate) fn recheck_permissions(
             borril_kernel::Decision::Deny(rule) => {
                 refused.push((call.call_id, borril_kernel::Decision::denial_message(&rule)))
             }
+            borril_kernel::Decision::DenySave { path, rule } => refused.push((
+                call.call_id,
+                borril_kernel::Decision::save_denial_message(&path, &rule),
+            )),
             borril_kernel::Decision::PlanRefused => {
                 refused.push((call.call_id, borril_kernel::PLAN_MODE_REFUSAL.into()))
             }

@@ -402,6 +402,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) session_approved_tools: Arc<StdMutex<HashMap<String, HashMap<String, String>>>>,
     pub(crate) template_permissions: StdMutex<HashMap<String, TemplatePermissions>>,
     pub(crate) template_notebooks: StdMutex<HashMap<String, crate::NotebookConfig>>,
+    pub(crate) notebook_write_tools: StdMutex<HashMap<String, &'static str>>,
     pub(crate) conversation_rules: StdMutex<HashMap<String, Vec<PermissionRule>>>,
     pub(crate) config_rules: StdMutex<Vec<PermissionRule>>,
     pub(crate) secret_flow: StdMutex<HashMap<String, BTreeMap<String, String>>>,
@@ -1636,6 +1637,7 @@ impl BorrilRuntime {
                     session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
                     template_permissions: StdMutex::new(HashMap::new()),
                     template_notebooks: StdMutex::new(HashMap::new()),
+                    notebook_write_tools: StdMutex::new(HashMap::new()),
                     conversation_rules: StdMutex::new(HashMap::new()),
                     config_rules: StdMutex::new(Vec::new()),
                     secret_flow: StdMutex::new(HashMap::new()),
@@ -2758,6 +2760,15 @@ impl BorrilRuntime {
             } else {
                 nbs.remove(&id);
             }
+            let write_tool = match expansion.file_root.as_deref() {
+                Some(root) => root.write_tool(),
+                None => crate::notebook::NOTEBOOK_WRITE_TOOL,
+            };
+            self.inner
+                .notebook_write_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), write_tool);
         }
         let entry = Arc::new(TemplateEntry {
             spec: Arc::new(template),

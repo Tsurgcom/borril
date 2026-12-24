@@ -942,6 +942,73 @@ async fn coding_and_sandbox_read_support_outline_and_multi_ranges() {
 }
 
 #[tokio::test]
+async fn output_path_follows_the_rules_of_the_tool_that_writes_the_notebook() {
+    for (plugin, rule) in [
+        ("coding", "write(%/private/**)=deny"),
+        ("sandbox", "write_file=deny"),
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "borril-output-path-{plugin}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let spawn = |id: &'static str, path: &str| {
+            calls(&[(
+                id,
+                "spawn_subagent",
+                json!({ "template_id": "helper", "brief": "look", "output_path": path }),
+            )])
+        };
+        let provider = Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![
+                spawn("denied", "private/a.md"),
+                spawn("saved", "public/a.md"),
+                done("findings"),
+                done("ok"),
+            ],
+        ));
+        let rt = BorrilRuntime::builder()
+            .provider(provider.clone())
+            .plugin(CodingPlugin::new(&root))
+            .plugin(SandboxPlugin::new(&root))
+            .agent(AgentDef::new("helper").model("mock/m1"))
+            .agent(
+                AgentDef::new("lead")
+                    .model("mock/m1")
+                    .plugin(plugin)
+                    .with_notebook()
+                    .subagents(["helper"]),
+            )
+            .build()
+            .await
+            .unwrap();
+        let session = rt.session("lead", "ada");
+        session
+            .set_permission_mode(Some(PermissionMode::AllowAll))
+            .await
+            .unwrap();
+        session
+            .add_permission_rule(RuleScope::Developer, rule.parse().unwrap())
+            .await
+            .unwrap();
+        session.run("delegate").await.unwrap();
+        let requests = provider.seen_requests();
+        let (denied, is_error) = tool_result(&requests, "denied");
+        assert!(is_error && denied.to_string().contains(rule), "{denied}");
+        assert_eq!(session.notebook_get("private/a.md").await.unwrap(), None);
+        let (saved, is_error) = tool_result(&requests, "saved");
+        if plugin == "coding" {
+            assert_eq!(saved["path"], "%/public/a.md", "{saved}");
+        } else {
+            assert!(is_error && saved.to_string().contains(rule), "{saved}");
+        }
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[tokio::test]
 async fn write_append_works_across_coding_sandbox_and_notebook_and_guards_secrets() {
     let root = std::env::temp_dir().join(format!(
         "borril-append-coding-{}",

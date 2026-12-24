@@ -1519,6 +1519,291 @@ async fn a_resumed_subagent_can_save_its_reply_too() {
     rt.shutdown().await;
 }
 
+const SAVING_TOOLS: [&str; 2] = ["spawn_subagent", "resume_subagent"];
+const ALL_MODES: [PermissionMode; 4] = [
+    PermissionMode::AllowAll,
+    PermissionMode::Auto,
+    PermissionMode::Ask,
+    PermissionMode::Plan,
+];
+
+fn saving_script(tool: &'static str) -> impl Fn(&ProjectedRequest) -> Vec<ProviderEvent> {
+    move |request| {
+        let first = json!({"template_id": "helper", "brief": "investigate"});
+        match (request.layer1_persona.as_str(), last_result(request)) {
+            ("BOSS", None) if tool == "spawn_subagent" => {
+                let mut args = first;
+                args["output_path"] = json!("research/./auth.md");
+                call("c_save", tool, args)
+            }
+            ("BOSS", None) => call("c_first", "spawn_subagent", first),
+            ("BOSS", Some((id, value))) if id == "c_first" => call(
+                "c_save",
+                tool,
+                json!({
+                    "subagent_id": borril_kernel::unmark_untrusted(&value)["subagent_id"],
+                    "message": "write it up",
+                    "output_path": "research/./auth.md"
+                }),
+            ),
+            ("BOSS", _) => text("boss done"),
+            _ => text(REPORT),
+        }
+    }
+}
+
+async fn ruled_runtime(
+    mode: PermissionMode,
+    rules: &[&str],
+    script: impl Fn(&ProjectedRequest) -> Vec<ProviderEvent> + Send + Sync + 'static,
+) -> (Arc<Router>, BorrilRuntime, Session) {
+    let (router, rt) = filing_runtime(script, NotebookConfig::default()).await;
+    rt.set_template_permission_mode("boss", mode).unwrap();
+    let judge = borril_kernel::ModelRef {
+        provider: "mock".into(),
+        model: "m1".into(),
+        reasoning_effort: None,
+    };
+    rt.set_template_judge_model("boss", Some(judge))
+        .await
+        .unwrap();
+    let session = rt.session("boss", "alice");
+    for rule in rules {
+        session
+            .add_permission_rule(
+                borril_kernel::RuleScope::Conversation,
+                rule.parse().unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    (router, rt, session)
+}
+
+fn runs_before_the_save(tool: &str) -> usize {
+    usize::from(tool == "resume_subagent")
+}
+
+#[tokio::test]
+async fn a_rule_that_denies_writes_refuses_output_path_before_the_subagent_runs() {
+    for mode in ALL_MODES {
+        for tool in SAVING_TOOLS {
+            let rules = ["spawn_subagent", "resume_subagent", "write=deny"];
+            let (router, rt, session) = ruled_runtime(mode, &rules, saving_script(tool)).await;
+            let result = session.run("delegate").await.unwrap();
+            assert_eq!(result.text, "boss done", "{mode:?} {tool}");
+            let boss = router.requests_for("BOSS").last().cloned().unwrap();
+            let refused = result_for(&boss, "c_save").unwrap().to_string();
+            assert!(
+                refused.contains("write=deny") && refused.contains("%/research/auth.md"),
+                "{mode:?} {tool}: {refused}"
+            );
+            assert_eq!(
+                router.requests_for("HELPER").len(),
+                runs_before_the_save(tool),
+                "{mode:?} {tool}"
+            );
+            assert_eq!(
+                session.notebook_get("research/auth.md").await.unwrap(),
+                None
+            );
+            rt.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rule_that_asks_about_writes_asks_about_output_path_and_shows_it() {
+    for mode in ALL_MODES {
+        for tool in SAVING_TOOLS {
+            let rules = ["spawn_subagent", "resume_subagent", "write=ask"];
+            let (router, rt, session) = ruled_runtime(mode, &rules, saving_script(tool)).await;
+            let result = session.run("delegate").await.unwrap();
+            let before = runs_before_the_save(tool);
+            assert_eq!(
+                router.requests_for("HELPER").len(),
+                before,
+                "{mode:?} {tool}"
+            );
+            if mode == PermissionMode::Plan {
+                let boss = router.requests_for("BOSS").last().cloned().unwrap();
+                let refused = result_for(&boss, "c_save").unwrap().to_string();
+                assert!(refused.contains("plan mode"), "{tool}: {refused}");
+                rt.shutdown().await;
+                continue;
+            }
+            let asked = suspended(&result.outcome);
+            assert_eq!(asked.payload["tool_name"], json!(tool));
+            assert!(asked.prompt.contains("%/research/auth.md"), "{asked:?}");
+            assert_eq!(session.suggested_rule(&asked).await, None);
+            let approved = session
+                .approve(asked.interaction_id)
+                .await
+                .unwrap()
+                .collect_result()
+                .await
+                .unwrap();
+            assert_eq!(approved.text, "boss done", "{mode:?} {tool}");
+            assert_eq!(router.requests_for("HELPER").len(), before + 1);
+            assert!(
+                session
+                    .notebook_get("research/auth.md")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            rt.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rule_that_allows_writes_never_loosens_the_rule_on_the_call() {
+    for mode in ALL_MODES {
+        for tool in SAVING_TOOLS {
+            for action in ["ask", "deny"] {
+                let strict = format!("{tool}={action}");
+                let first = match tool {
+                    "resume_subagent" => vec!["spawn_subagent"],
+                    _ => Vec::new(),
+                };
+                let rules = [vec!["write", strict.as_str()], first].concat();
+                let (router, rt, session) = ruled_runtime(mode, &rules, saving_script(tool)).await;
+                let result = session.run("delegate").await.unwrap();
+                if action == "ask" {
+                    let asked = suspended(&result.outcome);
+                    assert_eq!(asked.payload["tool_name"], json!(tool), "{mode:?}");
+                    assert_eq!(
+                        asked.payload["args"]["output_path"],
+                        json!("research/./auth.md")
+                    );
+                } else {
+                    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+                    let refused = result_for(&boss, "c_save").unwrap().to_string();
+                    assert!(refused.contains(&strict), "{mode:?}: {refused}");
+                }
+                assert_eq!(
+                    router.requests_for("HELPER").len(),
+                    runs_before_the_save(tool),
+                    "{mode:?} {strict}"
+                );
+                rt.shutdown().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_output_path_edited_on_approval_follows_the_rules_on_writes() {
+    for tool in SAVING_TOOLS {
+        let rules: &[&str] = match tool {
+            "resume_subagent" => &["spawn_subagent", "write=ask"],
+            _ => &["write=ask"],
+        };
+        let (router, rt, session) =
+            ruled_runtime(PermissionMode::Ask, rules, saving_script(tool)).await;
+        let result = session.run("delegate").await.unwrap();
+        let asked = suspended(&result.outcome);
+        session
+            .add_permission_rule(
+                borril_kernel::RuleScope::Conversation,
+                "write=deny".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut new_args = asked.payload["args"].clone();
+        new_args["output_path"] = json!("elsewhere.md");
+        let edited = session
+            .resume(asked.interaction_id, ResumeDecision::Edit { new_args })
+            .await
+            .unwrap()
+            .collect_result()
+            .await
+            .unwrap();
+        assert_eq!(edited.text, "boss done", "{tool}: {:?}", edited.outcome);
+        let boss = router.requests_for("BOSS").last().cloned().unwrap();
+        let refused = result_for(&boss, "c_save").unwrap().to_string();
+        assert!(
+            refused.contains("write=deny") && refused.contains("%/elsewhere.md"),
+            "{tool}: {refused}"
+        );
+        assert_eq!(
+            router.requests_for("HELPER").len(),
+            runs_before_the_save(tool)
+        );
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_rule_added_while_the_subagent_runs_is_checked_before_the_reply_is_saved() {
+    use PermissionMode::{AllowAll, Ask, Auto};
+    for (mode, rule, by_person, saved) in [
+        (AllowAll, "write=deny", false, false),
+        (Auto, "write=deny", false, false),
+        (Ask, "write=deny", false, false),
+        (Ask, "write=deny", true, false),
+        (AllowAll, "write=ask", false, false),
+        (Auto, "write=ask", false, false),
+        (Ask, "write=ask", false, false),
+        (Ask, "write=ask", true, true),
+    ] {
+        for tool in SAVING_TOOLS {
+            let running: Arc<std::sync::OnceLock<Session>> = Arc::default();
+            let changing = running.clone();
+            let inner = saving_script(tool);
+            let runs = AtomicUsize::new(0);
+            let script = move |request: &ProjectedRequest| {
+                if request.layer1_persona == "HELPER"
+                    && runs.fetch_add(1, Ordering::SeqCst) == runs_before_the_save(tool)
+                {
+                    let session = changing.get().unwrap();
+                    futures::executor::block_on(session.add_permission_rule(
+                        borril_kernel::RuleScope::Conversation,
+                        rule.parse().unwrap(),
+                    ))
+                    .unwrap();
+                }
+                inner(request)
+            };
+            let rules: &[&str] = match (by_person, tool) {
+                (false, _) => &["spawn_subagent", "resume_subagent"],
+                (true, "resume_subagent") => &["spawn_subagent"],
+                (true, _) => &[],
+            };
+            let (router, rt, session) = ruled_runtime(mode, rules, script).await;
+            assert!(running.set(session.clone()).is_ok());
+            let result = session.run("delegate").await.unwrap();
+            if by_person {
+                let asked = suspended(&result.outcome);
+                session
+                    .approve(asked.interaction_id)
+                    .await
+                    .unwrap()
+                    .collect_result()
+                    .await
+                    .unwrap();
+            }
+            let boss = router.requests_for("BOSS").last().cloned().unwrap();
+            let reply = result_for(&boss, "c_save").unwrap();
+            let doc = session.notebook_get("research/auth.md").await.unwrap();
+            assert_eq!(doc.is_some(), saved, "{mode:?} {tool} {rule}: {reply}");
+            if !saved {
+                assert!(
+                    reply["outcome"].to_string().contains("last finding"),
+                    "{mode:?} {tool} {rule}: {reply}"
+                );
+                let note = reply["note"].as_str().unwrap();
+                assert!(
+                    note.contains("%/research/auth.md") && note.contains("rule"),
+                    "{note}"
+                );
+            }
+            rt.shutdown().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn output_path_is_offered_only_with_a_notebook() {
     let (with, rt) = filing_runtime(filing_script, NotebookConfig::default()).await;

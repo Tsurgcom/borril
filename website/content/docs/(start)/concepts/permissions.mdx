@@ -390,7 +390,8 @@ Borril won't suggest a reusable rule (and approves the call once instead) for:
 - compound commands,
 - commands covered by the shell floor,
 - wrappers or interpreters that execute arbitrary code (`env`, `sudo`, `xargs`, `find`, `sed`, `python`, etc.),
-- paths, values, or hostnames containing glob characters (`*`, `?`, or `[`).
+- paths, values, or hostnames containing glob characters (`*`, `?`, or `[`),
+- subagent calls that [save the reply](/docs/guides/subagents#save-long-replies-to-the-notebook) to a notebook path one of your rules asks about.
 
 Passing <Language only="python rust">`approve_for_session`</Language><Language only="typescript">`approveForSession`</Language> approves the call and grants that tool for the rest of the session, bypassing future prompts in every mode except `plan`.
 

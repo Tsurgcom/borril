@@ -2764,6 +2764,21 @@ fn decide_tool_calls(
                 slots.push(ToolCallSlot::AwaitingResume { call, interaction });
                 continue;
             }
+            Decision::DenySave { path, rule } => {
+                let message = Decision::save_denial_message(&path, &rule);
+                slots.push(ToolCallSlot::Settled(ToolCallResult::error(
+                    &call,
+                    json!({ "error": message }),
+                    Some(DenialSource::Policy),
+                )));
+                continue;
+            }
+            Decision::AskSave(path) => {
+                let interaction =
+                    save_interaction(&call.call_id, &resolved.name, &resolved.args, &path);
+                slots.push(ToolCallSlot::AwaitingResume { call, interaction });
+                continue;
+            }
             Decision::AskSecret(source) => {
                 let interaction =
                     secret_interaction(&call.call_id, &resolved.name, &resolved.args, &source);
@@ -3397,6 +3412,17 @@ fn ask_interaction(call_id: &str, tool_name: &str, args: &Value) -> PendingInter
     }
 }
 
+fn save_interaction(
+    call_id: &str,
+    tool_name: &str,
+    args: &Value,
+    path: &str,
+) -> PendingInteraction {
+    let mut interaction = ask_interaction(call_id, tool_name, args);
+    interaction.prompt = format!("Approve tool '{tool_name}'? It would save its result to {path}.");
+    interaction
+}
+
 fn secret_interaction(
     call_id: &str,
     tool_name: &str,
@@ -3977,6 +4003,9 @@ fn settle_edited_call(
     );
     match &decision {
         Decision::Deny(rule) => return refuse(&call, Decision::denial_message(rule)),
+        Decision::DenySave { path, rule } => {
+            return refuse(&call, Decision::save_denial_message(path, rule));
+        }
         Decision::PlanRefused => return refuse(&call, PLAN_MODE_REFUSAL.into()),
         _ => {}
     }
@@ -3995,6 +4024,11 @@ fn settle_edited_call(
     match decision {
         Decision::Run => {}
         Decision::RunApproved => call.approved = true,
+        Decision::AskSave(path) => {
+            let interaction =
+                save_interaction(&call.call_id, &resolved.name, &resolved.args, &path);
+            return ask(call, interaction);
+        }
         _ => {
             let interaction = ask_interaction(&call.call_id, &resolved.name, &resolved.args);
             return ask(call, interaction);

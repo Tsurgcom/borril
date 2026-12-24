@@ -101,6 +101,48 @@ pub enum Permission {
     Ask,
 }
 
+/// A notebook document that a tool saves its result to, named in one of its arguments, and the
+/// tool whose permission rules bind that path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDocument {
+    /// The argument holding the path. A call without it saves nothing.
+    pub arg: String,
+    /// The tool that writes notebook documents, whose rules on its `path` apply.
+    pub write_tool: String,
+}
+
+impl SavedDocument {
+    /// Returns the path a call saves to, as `%/research/auth.md` however the call spelled it,
+    /// or `None` when it saves nothing.
+    pub fn path(&self, args: &Value) -> Option<String> {
+        let raw = args.get(&self.arg)?.as_str()?.trim();
+        let relative = raw
+            .strip_prefix("%/")
+            .or_else(|| raw.strip_prefix('/'))
+            .unwrap_or(raw);
+        let parts: Vec<&str> = relative
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        (!raw.is_empty()).then(|| format!("%/{}", parts.join("/")))
+    }
+
+    /// Returns the path a call saves to and what `rules` say about writing it, or `None` when
+    /// the call saves nothing. `subject` is what the write tool's patterns match.
+    pub fn rule_verdict(
+        &self,
+        rules: &[ScopedRule],
+        args: &Value,
+        subject: Option<&RuleSubject>,
+        home: Option<&str>,
+    ) -> Option<(String, RuleVerdict)> {
+        let path = self.path(args)?;
+        let write = serde_json::json!({ "path": path });
+        let verdict = evaluate_rules(rules, &self.write_tool, &write, subject, home);
+        Some((path, verdict))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionSettings {
     pub mode: PermissionMode,
@@ -122,6 +164,9 @@ pub struct PermissionSettings {
     /// [`Recovery::Manual`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recovery: BTreeMap<String, Recovery>,
+    /// The tools that can save their result to a notebook document.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub saves: BTreeMap<String, SavedDocument>,
     /// Values the conversation read from secret files, each with where it was read. Kept
     /// in memory only, never stored.
     #[serde(skip)]
@@ -150,6 +195,16 @@ impl PermissionSettings {
             tool_name,
             args,
             self.subjects.get(tool_name),
+            self.home.as_deref(),
+        )
+    }
+
+    fn saved_verdict(&self, tool_name: &str, args: &Value) -> Option<(String, RuleVerdict)> {
+        let saved = self.saves.get(tool_name)?;
+        saved.rule_verdict(
+            &self.rules,
+            args,
+            self.subjects.get(&saved.write_tool),
             self.home.as_deref(),
         )
     }
@@ -202,7 +257,14 @@ pub enum Decision {
     Judge,
     Ask,
     AskSecret(String),
+    /// A rule on writing the notebook asks about the document the call saves to.
+    AskSave(String),
     Deny(PermissionRule),
+    /// A rule on writing the notebook denies the document the call saves to.
+    DenySave {
+        path: String,
+        rule: PermissionRule,
+    },
     PlanRefused,
 }
 
@@ -316,6 +378,14 @@ impl Decision {
     pub fn denial_message(rule: &PermissionRule) -> String {
         format!("Not run: the permission rule {rule} denies this call.")
     }
+
+    /// Returns the error result of a call that a rule on writing the notebook denies because of
+    /// the document it saves to.
+    pub fn save_denial_message(path: &str, rule: &PermissionRule) -> String {
+        format!(
+            "Not run: the permission rule {rule} denies saving to {path}. Save to another path, or don't save the result."
+        )
+    }
 }
 
 pub fn decide(
@@ -329,6 +399,11 @@ pub fn decide(
     if let RuleVerdict::Deny(rule) = verdict {
         return Decision::Deny(rule);
     }
+    let save_asks = match settings.saved_verdict(tool_name, args) {
+        Some((path, RuleVerdict::Deny(rule))) => return Decision::DenySave { path, rule },
+        Some((path, RuleVerdict::Ask)) => Some(path),
+        _ => None,
+    };
     let shell = settings.shell_check(tool_name, args);
     let mut read_asks = false;
     if let Some((class, complete, policy)) = &shell
@@ -374,6 +449,9 @@ pub fn decide(
     }
     if approved {
         return Decision::RunApproved;
+    }
+    if let Some(path) = save_asks {
+        return Decision::AskSave(path);
     }
     if read_asks {
         return Decision::Ask;
