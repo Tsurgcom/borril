@@ -5782,8 +5782,8 @@ class BorrilClient:
         timeout_label: Optional[float] = None,
     ) -> Any:
         if self._writer is None:
-            if self._lost:
-                raise BorrilConnectionLost("borrild connection lost")
+            if self._lost or self._reconnect_task is not None:
+                raise _Unsent(BorrilConnectionLost("borrild connection lost"))
             raise ConnectionError(
                 "BorrilClient is not connected; call `await client.connect()`"
             )

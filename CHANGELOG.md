@@ -59,6 +59,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A request that waits for a lost connection to come back fails at its own timeout, with `BorrilConnectionLost` and a message that it was not sent. It waited for as long as the reconnect took and then claimed to have had no reply.
 - Python: two agents on one client may both use the same bound method, such as `db.lookup`, as a tool. The second agent was refused.
 - Python: a tool parameter typed as a `Literal` of `Enum` members, such as `Literal[Color.RED]`, works: the model sees the values and the tool gets the member. `Literal[1]` no longer accepts `true` or `1.0`.
+- Python: requests held back by the daemon's limit on requests in flight are sent after a reconnect, as in TypeScript. They failed with "BorrilClient is not connected".
 
 ## [0.4.1] - 2026-12-24
 

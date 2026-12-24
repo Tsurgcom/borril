@@ -497,6 +497,29 @@ class TestReconnecting(TransportCase):
             self.assertTrue(reply["ok"])
         self.assertEqual(self.peer.methods().count("host.hello"), 1)
 
+    async def test_requests_queued_when_the_connection_drops_are_sent_later(
+        self,
+    ) -> None:
+        async def hang_up(peer: Peer, msg: dict[str, Any]) -> Any:
+            if msg["method"] == "daemon.stats":
+                assert peer.writer is not None
+                peer.handler = None
+                peer.writer.close()
+            return None
+
+        client = await self.connect(role="host", auto_reconnect=True)
+        client._set_max_inflight(1)
+        self.peer.handler = hang_up
+        sent, *queued = await asyncio.wait_for(
+            asyncio.gather(
+                *(client._rpc("daemon.stats", {}) for _ in range(3)),
+                return_exceptions=True,
+            ),
+            10,
+        )
+        self.assertIsInstance(sent, BorrilConnectionLost)
+        self.assertEqual([reply["ok"] for reply in queued], [True, True])
+
     async def test_a_request_waits_no_longer_than_its_timeout(self) -> None:
         for role in ("client", "host"):
             with self.subTest(role=role):
