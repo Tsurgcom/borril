@@ -1440,6 +1440,7 @@ impl Plugin for CodingPlugin {
                             args.path.as_deref(),
                             args.include_ignored,
                             &protected,
+                            search::MAX_GLOB_TIME,
                         )
                     })
                     .await?;

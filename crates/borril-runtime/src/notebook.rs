@@ -1449,6 +1449,14 @@ async fn remove_moved(
     {
         return Ok(());
     }
+    if store
+        .notebook_get(instance_id, &src.path)
+        .await
+        .map_err(store_err)?
+        .is_none()
+    {
+        return Ok(());
+    }
     Err(ToolError::model(format!(
         "%/{} changed while it was being moved, so it was kept; {to} holds the earlier \
          text (rev {}). Move it again to replace that text.",
@@ -2852,6 +2860,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_moved_source_that_is_already_gone_is_no_error() {
+        let (store, id, cfg) = shared_notebook().await;
+        write_doc(&store, &id, &cfg, "from.md", "early\n", false)
+            .await
+            .unwrap();
+        let src = store.notebook_get(&id, "from.md").await.unwrap().unwrap();
+        write_doc(&store, &id, &cfg, "from.md", "late\n", true)
+            .await
+            .unwrap();
+        let kept = remove_moved(&store, &id, &src, "%/to.md")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(kept.contains("so it was kept"), "{kept}");
+        assert!(store.notebook_delete(&id, "from.md").await.unwrap());
+        remove_moved(&store, &id, &src, "%/to.md").await.unwrap();
     }
 
     #[tokio::test]

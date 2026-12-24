@@ -1464,6 +1464,51 @@ async fn a_reply_never_replaces_a_document_of_the_user_and_starts_no_subagent_fo
 }
 
 #[tokio::test]
+async fn a_reply_is_never_saved_as_the_heartbeat_document() {
+    for path in ["heartbeat.md", "%/./heartbeat.md"] {
+        let router = Router::new(move |request: &ProjectedRequest| {
+            match (request.layer1_persona.as_str(), last_result(request)) {
+                ("BOSS", None) => spawn_to("helper", path),
+                ("BOSS", _) => text("boss done"),
+                _ => text(REPORT),
+            }
+        });
+        let rt = BorrilRuntime::builder()
+            .provider(router.clone())
+            .agent(
+                AgentDef::new("boss")
+                    .model("mock/m1")
+                    .instructions("BOSS")
+                    .with_notebook()
+                    .subagents(["helper"])
+                    .time(borril_kernel::TimeSettings {
+                        proactive: Some(borril_kernel::ProactiveSettings::from_notebook_on_demand(
+                            "%/heartbeat.md",
+                        )),
+                        ..borril_kernel::TimeSettings::default()
+                    }),
+            )
+            .agent(
+                AgentDef::new("helper")
+                    .model("mock/m1")
+                    .instructions("HELPER"),
+            )
+            .build()
+            .await
+            .unwrap();
+        allow_spawns(&rt, &["boss", "helper"]);
+        let session = rt.session("boss", "alice");
+        session.run("delegate").await.unwrap();
+        let boss = router.requests_for("BOSS").last().cloned().unwrap();
+        let refused = result_for(&boss, "c_spawn").unwrap().to_string();
+        assert!(refused.contains("proactive checks"), "{path}: {refused}");
+        assert!(router.requests_for("HELPER").is_empty());
+        assert_eq!(session.notebook_get("heartbeat.md").await.unwrap(), None);
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn a_structured_reply_is_masked_in_the_notebook_as_in_the_result() {
     for saved in [false, true] {
         let router = Router::new(move |request: &ProjectedRequest| {
@@ -1917,6 +1962,37 @@ async fn plan_mode_set_while_the_subagent_runs_keeps_the_reply_out_of_the_notebo
         session.notebook_get("research/auth.md").await.unwrap(),
         None
     );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_odd_output_path_is_checked_against_the_document_it_names() {
+    let running: Arc<std::sync::OnceLock<Session>> = Arc::default();
+    let changing = running.clone();
+    let script = move |request: &ProjectedRequest| match (
+        request.layer1_persona.as_str(),
+        last_result(request),
+    ) {
+        ("BOSS", None) => spawn_to("helper", "/%/a.md"),
+        ("HELPER", _) => {
+            let session = changing.get().unwrap();
+            futures::executor::block_on(session.add_permission_rule(
+                borril_kernel::RuleScope::Conversation,
+                "write=deny".parse().unwrap(),
+            ))
+            .unwrap();
+            text(REPORT)
+        }
+        _ => text("boss done"),
+    };
+    let rules = ["spawn_subagent"];
+    let (router, rt, session) = ruled_runtime(PermissionMode::AllowAll, &rules, script).await;
+    assert!(running.set(session.clone()).is_ok());
+    session.run("delegate").await.unwrap();
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    let reply = result_for(&boss, "c_spawn").unwrap();
+    let note = reply["note"].as_str().unwrap();
+    assert!(note.contains("saving to %/%/a.md"), "{note}");
     rt.shutdown().await;
 }
 

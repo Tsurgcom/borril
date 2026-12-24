@@ -3374,7 +3374,20 @@ impl RuntimeInner {
                 reason.trim_end_matches('.')
             )
         })?;
+        if self.heartbeat_path(&ctx.root_instance_id).await.as_ref() == Some(&place.path) {
+            return Err(format!(
+                "%/{} holds the instructions of your proactive checks, so a subagent's reply \
+                 can't be saved there; use another path. The subagent did not run.",
+                place.path
+            ));
+        }
         Ok(Some(ReplyTarget { notebook, place }))
+    }
+
+    async fn heartbeat_path(&self, session: &InstanceId) -> Option<String> {
+        let template = self.template_spec(&session.template_id).await?;
+        let heartbeat = template.time.proactive.as_ref()?.heartbeat_doc.as_deref()?;
+        crate::notebook::normalize_path(heartbeat).ok()
     }
 
     async fn save_refusal(&self, ctx: &ActorContext, place: &ReservedPath) -> Option<String> {
@@ -3396,7 +3409,7 @@ impl RuntimeInner {
                 &ctx.root_instance_id,
                 &ctx.instance_id.template_id,
                 SPAWN_SUBAGENT_TOOL,
-                &json!({ OUTPUT_PATH: place.path }),
+                &json!({ OUTPUT_PATH: format!("%/{}", place.path) }),
             )
             .await?;
         match verdict {

@@ -29,12 +29,13 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Starting or resuming a subagent may take 30 minutes (`max_tool_timeout` in Rust) instead of the 30 seconds of an ordinary tool. A `tool_timeout` above `max_tool_timeout` now raises it.
 - A line that a command prints many times in a row is shown to the model once, followed by `[repeated N more times]`, in `bash` and `bash_output`.
 - `NotebookGrep` in Rust has a new field, `max_per_file`.
+- In Rust, `borril_kernel::Decision` has two new variants, `AskSave` and `DenySave`, and `PermissionSettings` has a new field, `saves`. A `match` without a wildcard arm and a struct literal without `..` need them.
 
 ### Fixed
 
 - Agents and subagents that write to one notebook document at the same time no longer overwrite each other's text. A document that changes while it is being moved is kept.
 - `/notebook pin` and `/notebook unpin` keep what the agent writes to the document at the same moment.
-- A notebook upload or write that is still under way when its session is deleted no longer survives the deletion.
+- A notebook write by the agent, or an upload by your app, that is still under way when its session is deleted no longer survives the deletion. One case is left: when several processes share a PostgreSQL database, an upload through one of them that lands just after another has deleted the session is kept.
 - Notebook text with a NUL character is refused with an error instead of failing the turn on PostgreSQL, and a message sent to a running turn may contain one.
 - provider-soup passes on the status of an error that a provider sends inside a successful answer, such as 401, instead of 502, which clients retry. An empty `error` beside an answer no longer counts as one.
 - provider-soup no longer asks for the same page of a model list again and again when a provider ignores the page it was asked for.
@@ -77,7 +78,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Python: requests held back by the daemon's limit on requests in flight are sent after a reconnect, as in TypeScript. They failed with "BorrilClient is not connected".
 - Command output that ends in a very long line, up to 1 MiB, shows both ends of that line instead of nothing, and is no longer cut inside a character. A longer line is replaced by a note with its size.
 - An unfinished terminal escape sequence no longer hides the rest of a command's output.
-- `glob` returns the newest 1000 files instead of the first 1000 it found, and `grep` says when it skipped text files over 16 MiB.
+- `glob` returns the newest 1000 files instead of the first 1000 it found, stops after 20 seconds in a very large tree and says that the list is truncated, and `grep` says when it skipped text files over 16 MiB.
 
 ## [0.4.1] - 2026-12-24
 

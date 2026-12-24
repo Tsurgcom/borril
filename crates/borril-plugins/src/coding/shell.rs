@@ -557,10 +557,12 @@ impl Job {
         let running = self.state() == JobState::Running;
         let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
         let skipped = out.read_to.saturating_sub(out.dropped);
-        let missed = out.dropped.saturating_sub(out.read_to);
+        let mut missed = out.dropped.saturating_sub(out.read_to);
         let mut bytes: Vec<u8> = out.text.iter().skip(skipped).copied().collect();
         if missed > 0 {
-            bytes.drain(..clean_start(&bytes));
+            let partial = clean_start(&bytes);
+            bytes.drain(..partial);
+            missed += partial;
         }
         if running && let Some(last) = bytes.iter().rposition(|b| *b == b'\n') {
             let held = bytes.len() - last - 1;
@@ -1848,6 +1850,32 @@ mod tests {
                 || l == "TOKEN=***"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn dropped_output_and_the_partial_line_after_it_are_counted() {
+        let (state, _) = tokio::sync::watch::channel(super::JobState::Running);
+        let job = super::Job {
+            id: "bg_1".into(),
+            command: "build".into(),
+            pgid: 0,
+            output: std::sync::Mutex::new(super::Output {
+                text: std::collections::VecDeque::new(),
+                dropped: 0,
+                read_to: 0,
+            }),
+            state,
+            reported: std::sync::Mutex::new(false),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            started: std::time::Instant::now(),
+        };
+        let line = "a line of the build log\n";
+        let printed = line.repeat(super::JOB_BUFFER_BYTES / line.len() + 100);
+        job.append(printed.as_bytes());
+        let (text, missed) = job.take_new_output();
+        assert!(text.starts_with(line), "{}", &text[..60]);
+        assert_eq!(missed + text.len(), printed.len());
+        assert_eq!(job.take_new_output(), (String::new(), 0));
     }
 
     fn rsa_key(body_bytes: usize) -> String {

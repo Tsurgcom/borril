@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const DEFAULT_GREP_RESULTS: usize = 250;
 const MAX_GREP_RESULTS: usize = 2000;
@@ -19,6 +19,7 @@ const MAX_CONTEXT: usize = 10;
 const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_NAMED_FILES: usize = 20;
 const SNIFFED_BYTES: u64 = 8192;
+pub(crate) const MAX_GLOB_TIME: Duration = Duration::from_secs(20);
 
 pub(crate) fn walker(base: &Path, include_ignored: bool) -> WalkBuilder {
     let mut builder = WalkBuilder::new(base);
@@ -83,6 +84,7 @@ pub(crate) fn glob(
     raw: Option<&str>,
     include_ignored: bool,
     protected: &dyn Fn(&Path) -> bool,
+    limit: Duration,
 ) -> Result<Value, ToolError> {
     let resolved = project.resolve(raw.unwrap_or("."))?;
     let base = &resolved.real;
@@ -93,8 +95,14 @@ pub(crate) fn glob(
         )));
     }
     let glob = matcher(pattern)?;
+    let started = Instant::now();
+    let mut stopped = false;
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in walker(base, include_ignored).build() {
+        if started.elapsed() >= limit {
+            stopped = true;
+            break;
+        }
         let Ok(entry) = entry else { continue };
         if !entry
             .file_type()
@@ -113,11 +121,11 @@ pub(crate) fn glob(
         found.push((modified, entry.into_path()));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let truncated = found.len() > MAX_ENTRIES;
+    let truncated = stopped || found.len() > MAX_ENTRIES;
     found.truncate(MAX_ENTRIES);
     let files: Vec<String> = found.iter().map(|(_, p)| project.show(p)).collect();
     let mut result = json!({ "files": files, "truncated": truncated });
-    if found.is_empty() && !include_ignored {
+    if found.is_empty() && !include_ignored && !stopped {
         let probe_root = static_glob_prefix(pattern)
             .map(|prefix| base.join(prefix))
             .filter(|candidate| candidate.exists())
@@ -128,6 +136,7 @@ pub(crate) fn glob(
         if let Some(probe) = probe_root {
             let has_ignored = walker(&probe, true)
                 .build()
+                .take_while(|_| started.elapsed() < limit)
                 .filter_map(Result::ok)
                 .any(|e| {
                     e.file_type().is_some_and(|t| t.is_file() || t.is_symlink())
@@ -373,4 +382,34 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn glob_reports_a_walk_that_ran_out_of_time_as_truncated() {
+        let dir = std::env::temp_dir().join(format!("borril-glob-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        let project = Project {
+            root: super::super::paths::canonical_root(&dir),
+            protected: Vec::new(),
+            guarded: Vec::new(),
+            sealed: Arc::default(),
+            guard: None,
+            rev_key: [0; 32],
+        };
+        for (limit, files, truncated) in [
+            (MAX_GLOB_TIME, json!(["a.txt"]), false),
+            (Duration::ZERO, json!([]), true),
+        ] {
+            let found = glob(&project, "*.txt", None, false, &|_| false, limit).unwrap();
+            assert_eq!(found["files"], files, "{found}");
+            assert_eq!(found["truncated"], truncated, "{found}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
