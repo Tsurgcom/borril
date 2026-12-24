@@ -77,7 +77,11 @@ uv add borril==0.4.1
 
 <Language only="typescript">
 
-The release files you [install](/docs/installation#typescript-sdk) are the pin: `package.json` names them by release. Keep the package and the daemon's file on the same release, and commit the lockfile.
+Pin the package to a release and commit the lockfile. The package brings the daemon of the same release:
+
+```bash
+npm install --save-exact borril@0.4.0
+```
 
 </Language>
 
