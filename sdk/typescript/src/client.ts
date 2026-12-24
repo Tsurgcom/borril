@@ -188,6 +188,11 @@ export interface ProviderCapabilities {
    * provider's cache cannot be timed.
    */
   readonly idleCompactionTtlMs: number | null;
+  /**
+   * How long the provider keeps a prompt sent with its longer cache lifetime, in milliseconds, or
+   * `null` when none is known.
+   */
+  readonly extendedCacheTtlMs: number | null;
   /** Most cache breakpoints one request may carry. */
   readonly maxCacheBreakpoints: number;
   /** Whether system messages may appear in the middle of a conversation. */
@@ -1476,6 +1481,7 @@ function modelRef(raw: Wire): ModelRef {
 function registeredProvider(raw: Wire): RegisteredProvider {
   const capabilities = object(raw, "capabilities");
   const idleTtlSecs = numberOrNull(capabilities, "idle_compaction_ttl_secs");
+  const extendedTtlSecs = numberOrNull(capabilities, "extended_cache_ttl_secs");
   return {
     id: string(raw, "id"),
     kind: string(raw, "kind"),
@@ -1486,6 +1492,7 @@ function registeredProvider(raw: Wire): RegisteredProvider {
       cacheMode: string(capabilities, "cache_mode"),
       defaultCacheTtlMs: number(capabilities, "default_cache_ttl_secs") * 1000,
       idleCompactionTtlMs: idleTtlSecs === null ? null : idleTtlSecs * 1000,
+      extendedCacheTtlMs: extendedTtlSecs === null ? null : extendedTtlSecs * 1000,
       maxCacheBreakpoints: number(capabilities, "max_cache_breakpoints"),
       supportsMidConvoSystemDeltas: capabilities.supports_mid_convo_system_deltas === true,
       supportsIncrementalTools: capabilities.supports_incremental_tools === true,

@@ -930,7 +930,11 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(body["text"]["format"]["type"], "json_schema");
     assert_eq!(body["text"]["format"]["strict"], true);
-    assert_eq!(body["prompt_cache_retention"], "24h");
+    assert_eq!(body["prompt_cache_key"], "planner:me");
+    assert!(
+        body.get("prompt_cache_retention").is_none(),
+        "GPT-5.6 and later have no such lifetime"
+    );
     assert_eq!(body["tools"][0]["strict"], true);
     assert_eq!(body["tools"][1]["strict"], false);
 
@@ -1633,12 +1637,20 @@ fn configs_redact_secrets_in_debug_and_capabilities_consult_catalog() {
         ant.capabilities("claude-opus-5-5").idle_compaction_ttl_secs,
         Some(300)
     );
+    assert_eq!(
+        ant.capabilities("claude-opus-5-5").extended_cache_ttl_secs,
+        Some(3600)
+    );
 
     let oai = OpenAiResponsesProvider::with_catalog(resp_cfg, catalog.clone());
     assert_eq!(oai.capabilities("gpt-6.2-sol").default_cache_ttl_secs, 1800);
     assert_eq!(
         oai.capabilities("gpt-6.2-sol").idle_compaction_ttl_secs,
         Some(1800)
+    );
+    assert_eq!(
+        oai.capabilities("gpt-6.2-sol").extended_cache_ttl_secs,
+        None
     );
 
     let gemini = OpenAiCompatProvider::with_catalog(compat_cfg, catalog.clone());

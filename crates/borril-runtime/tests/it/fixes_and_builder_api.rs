@@ -67,6 +67,7 @@ fn mock_caps() -> ProviderCapabilities {
         cache_mode: CacheMode::ImplicitPrefix,
         default_cache_ttl_secs: 300,
         idle_compaction_ttl_secs: Some(300),
+        extended_cache_ttl_secs: None,
         max_cache_breakpoints: 4,
         supports_mid_convo_system_deltas: false,
         supports_incremental_tools: false,

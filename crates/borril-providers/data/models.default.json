@@ -29,7 +29,8 @@
     "cache_mode": "ExplicitBreakpoints",
     "utility_model": "claude-haiku-5-5",
     "cache_ttl_secs": 300,
-    "idle_compaction_ttl_secs": 300
+    "idle_compaction_ttl_secs": 300,
+    "extended_cache_ttl_secs": 3600
    },
    "model_defaults": {
     "context_window": 1000000,

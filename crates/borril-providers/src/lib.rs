@@ -57,6 +57,9 @@ pub struct ProviderCapabilities {
     /// compaction is timed against. `None` means the provider's cache cannot be timed, and idle
     /// agents are not compacted.
     pub idle_compaction_ttl_secs: Option<u32>,
+    /// How long the provider keeps a prompt sent with [`CacheRetention::Extended`]. `None` when
+    /// no longer lifetime is known for it.
+    pub extended_cache_ttl_secs: Option<u32>,
     pub max_cache_breakpoints: u8,
     pub supports_mid_convo_system_deltas: bool,
     pub supports_incremental_tools: bool,
@@ -308,6 +311,7 @@ impl ScriptedProvider {
             cache_mode: CacheMode::ExplicitBreakpoints,
             default_cache_ttl_secs: 300,
             idle_compaction_ttl_secs: Some(300),
+            extended_cache_ttl_secs: None,
             max_cache_breakpoints: 4,
             supports_mid_convo_system_deltas: true,
             supports_incremental_tools: true,

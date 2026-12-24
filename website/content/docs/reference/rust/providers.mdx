@@ -109,6 +109,7 @@ pub trait ModelProvider: Send + Sync {
 | `cache_mode` | `CacheMode`: `ExplicitBreakpoints`, `ImplicitPrefix`, `ExplicitHandle` or `LocalSlot` |
 | `default_cache_ttl_secs` | `u32` |
 | `idle_compaction_ttl_secs` | `Option<u32>`: the cache lifetime idle compaction is timed against. `None` turns idle compaction off. |
+| `extended_cache_ttl_secs` | `Option<u32>`: how long the provider keeps a prompt sent with `CacheRetention::Extended`. `None` when no longer lifetime is known for it. |
 | `max_cache_breakpoints` | `u8` |
 | `supports_ws_continuation`, `supports_mid_convo_system_deltas`, `supports_incremental_tools` | `bool` |
 

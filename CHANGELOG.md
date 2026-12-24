@@ -32,6 +32,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `NotebookGrep` in Rust has a new field, `max_per_file`.
 - In Rust, `borril_kernel::Decision` has two new variants, `AskSave` and `DenySave`, and `PermissionSettings` has a new field, `saves`. A `match` without a wildcard arm and a struct literal without `..` need them.
 - Rust: `EntryMetadata` has a new public field, `carried`, for what a compaction keeps of the messages it dropped. Code that builds the struct field by field needs it.
+- Rust: `ProviderCapabilities` has a new field, `extended_cache_ttl_secs`, for how long a provider keeps a prompt when asked for its longer cache lifetime. Code that builds the struct field by field needs it.
+- Rust: the OpenAI Responses adapter no longer sends `prompt_cache_retention: "24h"` when a host asks for `CacheRetention::Extended`. GPT-5.6 and later replaced that parameter. For an older model, set it in `extra_body`.
 
 ### Fixed
 

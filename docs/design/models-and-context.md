@@ -18,6 +18,8 @@ The permission judge also uses the utility role, unless a template names a judge
 
 **Why.** Harnesses that add a hidden model slot for every helper task become impossible to reason about for cost or behaviour. Any further model use belongs outside the kernel, in something that subscribes to events. With a warm cache the history is read at the cache price, a tenth to a twentieth of fresh input, so the summary costs about as much as two ordinary turns and sees every message verbatim. That is cheaper than summarizing a transcript on the same model. A small utility model reading a transcript costs less still, but it sees truncated messages, and the summary shapes every turn until the next compaction. With a cold cache, resending would pay full price for the entire history, five to twenty-five times the warm cost. The capped transcript bounds that cost and keeps small models below their long-prompt price tier. On a cheap utility model it costs about a cent instead of tens of cents on the serving model, and most hosts never name one, so the catalog supplies it.
 
+**Longer cache lifetimes.** A provider's longer lifetime is a number in the catalog, next to its normal one. Only Anthropic's one-hour lifetime is listed. The OpenAI adapter asks for none: GPT-5.6 and later replaced the `24h` retention it used to send, and their 12-hour lifetime costs 2.5 times the input price and isn't extended by reads. A host that wants one sets it in the provider's `extra_body`.
+
 **Code.** [crates/borril-runtime/src/compaction.rs](../../crates/borril-runtime/src/compaction.rs), [crates/borril-providers/src/catalog.rs](../../crates/borril-providers/src/catalog.rs)
 
 ## The host or the user switches a conversation's model

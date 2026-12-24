@@ -899,6 +899,12 @@ impl Default for ModelCatalog {
 
 static SHARED_BUILTIN_CATALOG: OnceLock<ModelCatalog> = OnceLock::new();
 
+pub(crate) struct CacheLifetimes {
+    pub default_secs: u32,
+    pub idle_compaction_secs: Option<u32>,
+    pub extended_secs: Option<u32>,
+}
+
 impl ModelCatalog {
     pub fn builtin_shared() -> Self {
         SHARED_BUILTIN_CATALOG
@@ -1027,18 +1033,18 @@ impl ModelCatalog {
         Some(guard.materialize_provider(key, patch))
     }
 
-    pub(crate) fn cache_ttls(&self, provider_id: &str) -> (u32, Option<u32>) {
-        let Some(info) = self.provider(provider_id) else {
-            return (300, None);
-        };
-        let ttl = |key| {
-            info.option_u64(key)
+    pub(crate) fn cache_lifetimes(&self, provider_id: &str) -> CacheLifetimes {
+        let info = self.provider(provider_id);
+        let secs = |key| {
+            info.as_ref()?
+                .option_u64(key)
                 .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
         };
-        (
-            ttl("cache_ttl_secs").unwrap_or(300),
-            ttl("idle_compaction_ttl_secs"),
-        )
+        CacheLifetimes {
+            default_secs: secs("cache_ttl_secs").unwrap_or(300),
+            idle_compaction_secs: secs("idle_compaction_ttl_secs"),
+            extended_secs: secs("extended_cache_ttl_secs"),
+        }
     }
 
     pub fn providers(&self) -> Vec<ProviderInfo> {
