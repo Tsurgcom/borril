@@ -121,7 +121,7 @@ Node.js looks for the package from the agent file's directory upwards. Run the c
 ### Different handshake
 
 ```text
-the agent's SDK speaks a different handshake than borril 0.3.0; upgrade the SDK, or this borril with `borril upgrade`; in a Python project, `uv run borril` runs the one that came with its SDK
+the agent's SDK speaks a different handshake than borril 0.3.1; upgrade the SDK, or this borril with `borril upgrade`; in a Python project, `uv run borril` runs the one that came with its SDK
 ```
 
 The `borril` on your `PATH` and the project's SDK come from releases too far apart. Upgrade the older one, or run the project's own:
@@ -155,7 +155,7 @@ To chat without the binary, set `BORRIL_REPL=line`.
 <Language only="python">
 
 ```text
-FileNotFoundError: this borril package has no bundled `borrild` (no wheel is built for this platform, or it was installed from source) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0`, or set BORRILD_BIN
+FileNotFoundError: this borril package has no bundled `borrild` (no wheel is built for this platform, or it was installed from source) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.1`, or set BORRILD_BIN
 ```
 
 The SDK was installed without its daemon, for example from a source checkout. Do one of these:
@@ -169,7 +169,7 @@ The SDK was installed without its daemon, for example from a source checkout. Do
 <Language only="typescript">
 
 ```text
-BorrilNotFoundError: this borril package has no bundled `borrild` (none is built for this platform, or its optional dependencies were not installed) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0`, or set BORRILD_BIN
+BorrilNotFoundError: this borril package has no bundled `borrild` (none is built for this platform, or its optional dependencies were not installed) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.1`, or set BORRILD_BIN
 ```
 
 The SDK was installed without the package that carries the daemon for your machine, or npm skipped it. Do one of these:
@@ -185,7 +185,7 @@ If you install `borrild` yourself, make sure it is on the `PATH` of the process 
 ### Daemon too old or too new
 
 ```text
-BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0.16) is too old for borril SDK 0.3.0 (protocol 0.16..0.18); restart it with borrild 0.3.0, installed by `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0`
+BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0.16) is too old for borril SDK 0.3.1 (protocol 0.16..0.18); restart it with borrild 0.3.1, installed by `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.1`
 ```
 
 Run the command at the end of the error. It updates whichever side is behind.

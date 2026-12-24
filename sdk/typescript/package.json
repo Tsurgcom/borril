@@ -1,6 +1,6 @@
 {
   "name": "borril",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Thin async TypeScript and JavaScript SDK for the Borril embeddable AI agent core (stdio & local UDS)",
   "keywords": [
     "agent",

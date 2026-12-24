@@ -32,7 +32,7 @@ Tests run against a scripted provider instead of a live model, and coding agents
 
 ## Install
 
-Install the `borril` CLI and the `borrild` daemon on Linux (macOS builds arrive in 0.3.1):
+Install the `borril` CLI and the `borrild` daemon on Linux or macOS:
 
 ```sh
 curl -fsSL https://borril.com/install.sh | sh

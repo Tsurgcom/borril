@@ -70,6 +70,14 @@ jobs:
           arch: ${{ matrix.arch }}
           tag: ${{ needs.gate.outputs.tag }}
 
+  macos-binaries:
+    name: macOS binaries
+    needs: [gate, ci]
+    uses: ./.github/workflows/macos.yml
+    with:
+      ref: ${{ github.sha }}
+      tag: ${{ needs.gate.outputs.tag }}
+
   image:
     name: Image (${{ matrix.arch }})
     needs: [gate, ci]
@@ -140,7 +148,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [gate, binaries, image-manifest, website, python-build, python-wheels, npm-packages]
+    needs: [gate, binaries, macos-binaries, image-manifest, website, python-build, python-wheels, npm-packages]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -216,7 +224,7 @@ jobs:
 
   python-wheels:
     name: Python platform wheels
-    needs: [gate, binaries, python-build]
+    needs: [gate, binaries, macos-binaries, python-build]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -263,6 +271,8 @@ jobs:
           count() { find "$RUNNER_TEMP/wheels" -name "$1" | wc -l; }
           test "$(count '*manylinux*_x86_64.whl')" = 1
           test "$(count '*manylinux*_aarch64.whl')" = 1
+          test "$(count '*macosx_12_0_x86_64.whl')" = 1
+          test "$(count '*macosx_12_0_arm64.whl')" = 1
           test "$(count '*.whl')" = "$(find "$RUNNER_TEMP/wheel-in" -name "borril-$TAG-*.tar.gz" | wc -l)"
 
       - name: Install the x86-64 wheel in a clean environment and run an agent turn
@@ -280,7 +290,7 @@ jobs:
 
   npm-packages:
     name: npm packages
-    needs: [gate, binaries]
+    needs: [gate, binaries, macos-binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -324,6 +334,8 @@ jobs:
           test -f "$RUNNER_TEMP/npm-packages/borril-$VERSION.tgz"
           test -f "$RUNNER_TEMP/npm-packages/borril-linux-x64-$VERSION.tgz"
           test -f "$RUNNER_TEMP/npm-packages/borril-linux-arm64-$VERSION.tgz"
+          test -f "$RUNNER_TEMP/npm-packages/borril-darwin-x64-$VERSION.tgz"
+          test -f "$RUNNER_TEMP/npm-packages/borril-darwin-arm64-$VERSION.tgz"
 
       - name: Install the x86-64 packages in an empty project and run an agent turn
         run: BORRIL_TEST_NPM_PACKAGES="$RUNNER_TEMP/npm-packages" node --test sdk/typescript/tests/platform_packages.test.ts

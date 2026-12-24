@@ -135,7 +135,7 @@ A `borrild` on your `PATH` takes precedence over the one built in your checkout.
 Requires a recent stable Rust toolchain. Add the crates to your project:
 
 ```bash
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borril-runtime
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 borril-runtime
 cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
@@ -149,7 +149,7 @@ The workspace also includes `borril-providers` (model adapters and `ScriptedProv
 
 ## Command line
 
-Install the standalone `borril` CLI and `borrild` daemon on Linux (x86-64 or ARM64). macOS builds arrive in 0.3.1.
+To install the standalone `borril` CLI and `borrild` daemon on Linux or macOS (Intel or ARM64):
 
 ```bash
 curl -fsSL https://borril.com/install.sh | sh
@@ -164,7 +164,7 @@ The installer verifies the download against `SHA256SUMS`, installs both binaries
 Requires `curl`, `tar`, `awk`, and either `sha256sum` or `shasum`. Pass flags after `sh -s --`.
 
 ```bash
-curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
+curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.1
 ```
 
 | Option | Environment variable | Meaning |
@@ -179,14 +179,14 @@ curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
 </Accordion>
 </Accordions>
 
-Already have uv? `uv tool install borril` installs the same `borril` command from PyPI. Upgrade it with `uv tool upgrade borril`.
+Already have uv? `uv tool install borril` installs the same `borril` command from PyPI on Linux and macOS. Upgrade it with `uv tool upgrade borril`.
 
 ## Container image
 
-To run `borrild` in Docker or another container runtime, pull the official image (tagged `0.3.0` and `latest`):
+To run `borrild` in Docker or another container runtime, pull the official image (tagged `0.3.1` and `latest`):
 
 ```bash
-docker pull ghcr.io/tsurgcom/borrild:0.3.0
+docker pull ghcr.io/tsurgcom/borrild:0.3.1
 ```
 
 The image starts `borrild` in the production profile and listens on `/run/borril/borril.sock`. You'll need to mount or configure a database before running it. See [Deploy borrild](/docs/guides/deployment) for a full example.
@@ -226,7 +226,7 @@ borril doctor
 ```
 
 ```text title="Output"
-borril 0.3.0 (protocol 0.18)
+borril 0.3.1 (protocol 0.18)
   python     python3 (Python 3.12.3, borril SDK protocol 0.18)
   node       node (Node.js 24.12.0, no borril SDK in this directory)
   profile    development (from default)
