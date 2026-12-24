@@ -2,6 +2,8 @@ use crate::runtime::{BorrilRuntime, RuntimeError};
 use borril_kernel::{InstanceId, ZoneOffset};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Returns the current wall-clock time as milliseconds since the Unix epoch.
@@ -10,6 +12,21 @@ pub fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The clock that prompt-cache lifetimes and pauses are measured with: the wall clock, moved
+/// forward by tests.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CacheClock(Arc<AtomicU64>);
+
+impl CacheClock {
+    pub(crate) fn now_ms(&self) -> u64 {
+        now_epoch_ms().saturating_add(self.0.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn advance(&self, ms: u64) {
+        self.0.fetch_add(ms, Ordering::Relaxed);
+    }
 }
 
 /// Returns the UTC date of a time in milliseconds since the Unix epoch, as `YYYY-MM-DD`.

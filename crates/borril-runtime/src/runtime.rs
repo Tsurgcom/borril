@@ -26,6 +26,7 @@ use crate::store::{
 };
 use crate::subagent::{ActiveSubagentEntry, ProxiedInteractionMap, WarmForkSnapshot};
 use crate::telemetry::TelemetryExporter;
+use crate::time::CacheClock;
 use crate::tools::{
     BorrilCallToolHandler, BorrilLoadSkillHandler, BorrilReadArtifactHandler,
     BorrilSpawnSubagentHandler, BorrilToolSearchHandler, BorrilVaultRecallHandler,
@@ -381,6 +382,7 @@ pub(crate) struct RuntimeInner {
     shutting_down: AtomicBool,
     pub(crate) tasks: TaskTracker,
     recovery_cancel: CancellationToken,
+    pub(crate) cache_clock: CacheClock,
     recovery_notify: Arc<Notify>,
     templates_changed: Notify,
     pub(crate) client_tokens_revoked: watch::Sender<()>,
@@ -1406,6 +1408,7 @@ impl RuntimeInner {
             boot_id: self.boot_id.clone(),
             config: self.config.clone(),
             runtime: Arc::downgrade(self),
+            cache_clock: self.cache_clock.clone(),
             reload: reload.clone(),
             timezone: timezone.clone(),
             permission_mode: permission_mode.clone(),
@@ -1613,6 +1616,7 @@ impl BorrilRuntime {
                     shutting_down: AtomicBool::new(false),
                     tasks: TaskTracker::new(),
                     recovery_cancel: CancellationToken::new(),
+                    cache_clock: CacheClock::default(),
                     recovery_notify: Arc::new(Notify::new()),
                     templates_changed: Notify::new(),
                     client_tokens_revoked: watch::Sender::new(()),
@@ -1741,9 +1745,15 @@ impl BorrilRuntime {
                     break;
                 };
                 let runtime = Self { inner };
-                runtime.sweep_idle_compactions_at(now_epoch_ms()).await;
+                let now_ms = runtime.inner.cache_clock.now_ms();
+                runtime.sweep_idle_compactions_at(now_ms).await;
             }
         });
+    }
+
+    #[doc(hidden)]
+    pub fn advance_cache_clock(&self, by: Duration) {
+        self.inner.cache_clock.advance(by.as_millis() as u64);
     }
 
     #[doc(hidden)]

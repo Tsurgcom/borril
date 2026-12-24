@@ -39,6 +39,7 @@ use crate::store::{
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
 use crate::subagent::{PrefixGateRole, WarmForkSnapshot};
 use crate::telemetry::{GenAiSpan, TelemetryExporter, now_unix_nano};
+use crate::time::CacheClock;
 use crate::tools::{
     OutputHygiene, ScopedToolRegistry, ToolBatchOptions, VerifierGateHandler,
     execute_tool_batch_with_options, review_tool_calls, run_cancellable_tool_with_timeout,
@@ -705,6 +706,7 @@ pub struct ActorHandles {
     pub boot_id: String,
     pub config: Arc<StdMutex<RuntimeConfig>>,
     pub(crate) runtime: Weak<RuntimeInner>,
+    pub(crate) cache_clock: CacheClock,
     pub(crate) reload: Arc<AtomicBool>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
     pub(crate) permission_mode: Arc<StdMutex<Option<PermissionMode>>>,
@@ -1233,11 +1235,15 @@ fn idle_compaction_deadline(cached_at_ms: u64, ttl_secs: u32) -> (u64, u64) {
     )
 }
 
-fn proactive_check_cache_warm(cached_at_ms: Option<u64>, caps: &ProviderCapabilities) -> bool {
+fn proactive_check_cache_warm(
+    cached_at_ms: Option<u64>,
+    now_ms: u64,
+    caps: &ProviderCapabilities,
+) -> bool {
     let ttl_secs = caps
         .idle_compaction_ttl_secs
         .unwrap_or(caps.default_cache_ttl_secs);
-    !prompt_cache_cold(cached_at_ms, now_epoch_ms(), ttl_secs)
+    !prompt_cache_cold(cached_at_ms, now_ms, ttl_secs)
 }
 
 struct StartingTurn {
@@ -2199,7 +2205,8 @@ impl<'a> ActorDriver<'a> {
                 else {
                     return false;
                 };
-                if now_epoch_ms().saturating_add(IDLE_COMPACTION_MISSED_MARGIN_MS)
+                let now_ms = self.handles.cache_clock.now_ms();
+                if now_ms.saturating_add(IDLE_COMPACTION_MISSED_MARGIN_MS)
                     >= cache_expires_at_ms.min(expires_at_ms)
                 {
                     return false;
@@ -2592,7 +2599,7 @@ impl<'a> ActorDriver<'a> {
                 use_fallback,
                 spend_limit,
             } => {
-                let started_at_ms = now_epoch_ms();
+                let started_at_ms = self.handles.cache_clock.now_ms();
                 if let Some(prev) = self.exec.active_stream.take() {
                     prev.cancel_gracefully().await;
                 }
@@ -3367,7 +3374,7 @@ impl<'a> ActorDriver<'a> {
                         conversation_provider.id(),
                         &conversation_model.model,
                     ),
-                    now_epoch_ms(),
+                    self.handles.cache_clock.now_ms(),
                     conversation_caps.default_cache_ttl_secs,
                     conversation_caps.max_context_tokens.max(transcript_window),
                     retry_transcript.is_some(),
@@ -6536,7 +6543,7 @@ fn proactive_request(
     let model = &state.template.model_policy.primary.model;
     let caps = provider.capabilities(model);
     let cached_at_ms = conversation_cached_at(state, last_model_call, provider.id(), model);
-    let warm = proactive_check_cache_warm(cached_at_ms, &caps);
+    let warm = proactive_check_cache_warm(cached_at_ms, handles.cache_clock.now_ms(), &caps);
     let cache_retention = if warm || caps.cache_mode != CacheMode::ExplicitBreakpoints {
         CacheRetention::Standard
     } else {

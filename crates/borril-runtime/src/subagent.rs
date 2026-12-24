@@ -2793,7 +2793,7 @@ impl ChildLoop {
                     use_fallback,
                     spend_limit,
                 } => {
-                    let started_at_ms = now_epoch_ms();
+                    let started_at_ms = self.rt.cache_clock.now_ms();
                     if let Some(prev) = self.active_stream.take() {
                         prev.cancel_gracefully().await;
                     }
@@ -3179,7 +3179,7 @@ impl ChildLoop {
                 conversation_provider.id(),
                 &conversation_model.model,
             ),
-            now_epoch_ms(),
+            self.rt.cache_clock.now_ms(),
             conversation_caps.default_cache_ttl_secs,
             conversation_caps.max_context_tokens.max(transcript_window),
             retry_transcript.is_some(),
