@@ -4,6 +4,20 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- `borril agent`, and any tool with a shell policy, ask about shell commands that ran unasked: `git config` calls that change a setting, paths outside the project after a `cd` that may not have worked, a download piped into a shell on the next line, and a redirect to a file whose name starts with a digit. An allow rule such as `bash(echo *)` no longer covers a second command that quoting hid. This matters most where commands run without the sandbox, as on macOS or with `--no-sandbox`.
+- Deny rules and the commands that always ask, such as `git push`, are recognised after quoted text or a here-document that contains an apostrophe, and next to an input redirect. They were missed there.
+- `git remote show` and a `printf` that sets a variable ask. The first contacts the remote's address.
+- A long or deeply nested shell command can't block the daemon while its permissions are checked.
+- The coding plugin's `bash` runs commands without `CDPATH` and the shell option `cdable_vars`, so `cd` goes to the folder that was checked.
+- `borril run`, `borril repl` and an `agent.repl()` that opens the native terminal run the hooks registered on `agent.client`. Both SDKs dropped them there, with the gates, tools, providers, prices and callbacks added to the client, so a `before_tool` hook that denies a call in your app did not stop it.
+- A hook added to a connected client applies to agents started on it afterwards, and after a reconnect hooks reach the daemon before any agent does.
+- Arguments changed while approving a call (`ResumeDecision.edit`) go through the `before_tool` hooks, and a secret they would send off the machine is asked about. Deny rules and plan mode already applied to them.
+- Storing a memory (`vault_insert`, `vaultInsert`, `vault.insert`) under an ID that another user's memory has is an error. It used to delete the other user's memory. The same ID for the same user still replaces the entry.
+- On SQLite, replacing a memory removes its old words from the search index. They stayed there even after the user was deleted. The first start after the upgrade rebuilds the index once.
+- TypeScript: two agents on one client whose tools share a name but are different instances of a class are refused, as in Python. All calls ran on the instance registered last, so one customer's agent could read with another's. Give the tools different names.
+
 ### Added
 
 - `provider-soup enable` starts provider-soup now and whenever you log in, and `provider-soup disable` undoes both. `borril` uses the one that is running. Update provider-soup to get this.
@@ -11,10 +25,18 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ### Changed
 
+- `cd src; cat ../README.md` asks, because the `cd` may fail. `cd src && cat ../README.md` still runs. `git config --file` and `--blob` ask too, because they can print a file your read rules protect.
+- A shell command over 64 KiB, or with more than 64 directory changes, always asks, and a rule such as `bash(cat *)` doesn't allow it.
+- `borril` refuses a Python file that leaves its agent running, and says so. Start the agent under `if __name__ == "__main__":`.
+- Rust: `BorrilStore` has a new method, `suspended_turn_id`, with a default body. A store of your own compiles unchanged; implement the method there to get the first fix below.
 - provider-soup keeps your providers' keys in the operating system's keychain, and in a file only you can read when there is no keychain. The new version moves the keys you already saved when it starts. Update provider-soup to get this.
 
 ### Fixed
 
+- Answering an approval, or cancelling the turn that waits for it, finds the right turn after a failed proactive check or after old events were pruned. The answer's stream could name another turn and never end, and the cancellation did nothing.
+- Python: `close()` ends a reconnect that is under way. The client could connect again after `close()` had returned and take the host slot. `connect()` during a reconnect replaces it.
+- An error that keeps an agent from starting in the native terminal is raised by `agent.repl()` instead of being dropped.
+- A recall query that contains a NUL character works on SQLite, as it does on Postgres.
 - OpenCode Go works through provider-soup again. It refuses requests without a session ID (`MissingSessionID`), and provider-soup now sends one for each conversation. Update provider-soup to get this. `borril` tells it which conversation a request belongs to, so the ID stays the same after a compaction.
 
 ## [0.4.0] - 2026-12-24
