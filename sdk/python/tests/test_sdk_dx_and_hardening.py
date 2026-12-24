@@ -977,6 +977,39 @@ asyncio.run(main())
             )
             await same.start()
 
+    async def test_agents_sharing_a_client_never_run_each_others_tool_instance(
+        self,
+    ) -> None:
+        class Tenant:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def lookup(self) -> str:
+                """Look up the tenant."""
+                return self.name
+
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            name="shop",
+            tools=[Tenant("shop").lookup],
+            provider=ProviderSpec.scripted("anthropic", [[("lookup", {})], "ok"]),
+            borrild_bin=BORRILD_BIN,
+        ) as shop:
+            bank = Agent(
+                model="anthropic/claude-sonnet-5-5",
+                name="bank",
+                tools=[Tenant("bank").lookup],
+                client=shop.client,
+            )
+            with self.assertRaisesRegex(ValueError, "'lookup'"):
+                await bank.start()
+            seen = [
+                event.content
+                async for event in shop.stream("look it up")
+                if isinstance(event, ToolResult)
+            ]
+        self.assertEqual(seen, ["shop"])
+
     async def test_an_empty_scripted_provider_connects_and_answers_nothing(
         self,
     ) -> None:

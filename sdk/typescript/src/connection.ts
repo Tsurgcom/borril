@@ -39,6 +39,7 @@ import {
   type AnyToolDefinition,
   normalizeTool,
   type RawToolDefinition,
+  runsSameFunction,
   type Tool,
   type ToolArgs,
   type ToolDefinition,
@@ -3517,7 +3518,7 @@ export abstract class BorrilConnection {
     const ownTools = new Set(old.tools.map((tool) => tool.name));
     for (const tool of fresh.tools) {
       const held = this._tools.get(tool.name);
-      if (!ownTools.has(tool.name) && held !== undefined && held.run !== tool.run) {
+      if (!ownTools.has(tool.name) && held !== undefined && !runsSameFunction(held, tool)) {
         return `tool named '${tool.name}'`;
       }
     }

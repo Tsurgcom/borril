@@ -343,6 +343,45 @@ test("agents sharing a client refuse a clashing tool name", async (t) => {
   assert.equal((await support.run("still here?")).text, "ok");
 });
 
+class TenantLookup {
+  readonly name = "lookup";
+  readonly #tenant: string;
+
+  constructor(tenant: string) {
+    this.#tenant = tenant;
+  }
+
+  run() {
+    return this.#tenant;
+  }
+}
+
+test("agents sharing a client never run each other's instance of a tool class", async (t) => {
+  const seen: string[] = [];
+  const provider = scripted([["lookup", {}]], "done");
+  const shop = await start(t, { name: "shop", tools: [new TenantLookup("shop")], provider });
+  const bank = new Agent({
+    model: SCRIPTED,
+    name: "bank",
+    tools: [new TenantLookup("bank")],
+    client: shop.client,
+  });
+  await assert.rejects(bank.start(), { name: "BorrilValueError", message: /'lookup'/ });
+  for await (const event of shop.stream("look it up")) {
+    if (event.type === "tool_result") seen.push(String(event.content));
+  }
+  assert.deepEqual(seen, ["shop"]);
+});
+
+test("agents sharing a client may share a tool instance or a plain function", async (t) => {
+  const lookup = new TenantLookup("shop");
+  const ping = () => "pong";
+  const tools = () => [lookup, { name: "ping", run: ping }];
+  const first = await start(t, { name: "first", tools: tools(), provider: scripted("ok") });
+  const options = { model: SCRIPTED, tools: tools(), client: first.client };
+  await new Agent({ ...options, name: "second" }).start();
+});
+
 test("a hook added to a connected client guards the next agent", async (t) => {
   let ran = 0;
   const refund = tool({

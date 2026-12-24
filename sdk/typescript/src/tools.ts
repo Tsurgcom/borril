@@ -532,6 +532,25 @@ export function normalizeTool(source: ToolSource): AnyTool {
   return isTool(source) ? source : new Tool<unknown, unknown>(source);
 }
 
+function isPlain(value: unknown): boolean {
+  const prototype = isObject(value) ? Object.getPrototypeOf(value) : undefined;
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * Returns whether a call does the same on either tool.
+ *
+ * Instances of one class share its `run` but may each hold state of their own, private fields
+ * included. A plain definition holds nothing but options, so its `run` alone decides.
+ *
+ * @internal
+ */
+export function runsSameFunction(first: AnyTool, second: AnyTool): boolean {
+  if (first.run !== second.run) return false;
+  if (first._receiver === second._receiver) return true;
+  return isPlain(first._receiver) && isPlain(second._receiver);
+}
+
 /**
  * Returns whether a value is a `Tool`, from any copy of this package.
  *

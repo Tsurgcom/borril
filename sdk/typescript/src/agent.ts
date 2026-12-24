@@ -61,7 +61,7 @@ import { resolveSkills, type Skill, type SkillSource } from "./skills.ts";
 import type { Subagent, SubagentResult } from "./subagents.ts";
 import { TerminalPrinter } from "./terminal.ts";
 import type { Duration, TimeSettings } from "./timekeeping.ts";
-import { type AnyTool, normalizeTool, type ToolSource } from "./tools.ts";
+import { type AnyTool, normalizeTool, runsSameFunction, type ToolSource } from "./tools.ts";
 import {
   type BorrilEvent,
   BorrilRpcError,
@@ -2666,7 +2666,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
       const current = owners.get(tool.name);
       if (
         existing !== undefined &&
-        existing.run !== tool.run &&
+        !runsSameFunction(existing, tool) &&
         current !== owner &&
         current !== (this as object)
       ) {
