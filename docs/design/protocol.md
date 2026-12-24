@@ -144,6 +144,16 @@ A separately installed `borril` must not decide a project's daemon either. It st
 
 **Code.** [sdk/python/borril/client.py](../../sdk/python/borril/client.py), [sdk/typescript/src/connection.ts](../../sdk/typescript/src/connection.ts)
 
+## Hooks are in force before an agent is, and silence is not consent
+
+**Decision.** An SDK registers its hooks before any agent, on every connect and reconnect, and sends hooks added to a connected client when the next agent starts on it. A reconnect repeats the last `register_hooks` call and adds the handlers registered since. A `before_tool` handler that returns nothing denies the call, unless its policy for errors is `allow`.
+
+**Why.** The daemon lets a tool call through when it knows no hook for it, and registering an agent can resume a stored turn at once. In the other order a restarted daemon runs that turn's tools without the guard. A handler that returns nothing has usually forgotten its verdict, and a guard that fails open in that case fails exactly when nobody notices.
+
+**Consequences.** A handler that only observes calls must return `{"action": "allow"}`. The other hooks take silence as "no change", because none of them decides whether a call runs.
+
+**Code.** [sdk/python/borril/client.py](../../sdk/python/borril/client.py), [sdk/typescript/src/connection.ts](../../sdk/typescript/src/connection.ts), [crates/borrild/src/bridge.rs](../../crates/borrild/src/bridge.rs)
+
 ## A tool result keeps its meaning or says that the tool ran
 
 **Decision.** Both SDKs write the common values of their language that JSON lacks in one obvious form: dates as ISO 8601 strings, enums as their values, dataclasses, Pydantic models, class instances and maps as objects, sets as arrays, and a TypeScript bigint as a string. A result that still has no JSON form fails the call with an error that says the tool ran and only its result could not be returned.
