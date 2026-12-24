@@ -983,8 +983,8 @@ async fn fork_copies_notebook_independently_and_subagents_share_session_notebook
                 "sp",
                 "spawn_subagent",
                 json!({
-                    "agent": "researcher",
-                    "task": "Read %/uploads/data.log and write %/findings.md"
+                    "template_id": "researcher",
+                    "brief": "Read %/uploads/data.log and write %/findings.md"
                 }),
             )])),
             ScriptedTurn::Immediate(calls(&[
@@ -1011,9 +1011,16 @@ async fn fork_copies_notebook_independently_and_subagents_share_session_notebook
                 .subagents(["researcher"])
                 .notebook(NotebookConfig::default().route_uploads_over_bytes(Some(64))),
         )
-        .agent(AgentDef::new("researcher").model("mock/m1").with_notebook())
+        .agent(
+            AgentDef::new("researcher")
+                .model("mock/m1")
+                .instructions("RESEARCHER")
+                .with_notebook(),
+        )
         .build()
         .await
+        .unwrap();
+    rt.set_template_permission_mode("coordinator", PermissionMode::AllowAll)
         .unwrap();
 
     let session = rt.session("coordinator", "ada");
@@ -1033,19 +1040,15 @@ async fn fork_copies_notebook_independently_and_subagents_share_session_notebook
         .await
         .unwrap();
 
-    let requests = provider.seen_requests();
-    let subagent_req = requests
-        .iter()
-        .find(|r| {
-            r.layer3_messages.iter().any(|m| {
-                serde_json::to_string(m)
-                    .unwrap()
-                    .contains("Read %/uploads/data.log")
-            })
-        })
-        .expect("subagent request");
+    let all_requests = provider.seen_requests();
+    assert_eq!(ok(&all_requests, "sp")["status"], "completed");
+    let requests: Vec<ProjectedRequest> = all_requests
+        .into_iter()
+        .filter(|r| r.layer1_persona == "RESEARCHER")
+        .collect();
+    assert_eq!(requests.len(), 2, "the subagent reads, writes and answers");
     assert!(
-        subagent_req
+        requests[0]
             .layer2_session_context
             .as_deref()
             .unwrap_or("")
