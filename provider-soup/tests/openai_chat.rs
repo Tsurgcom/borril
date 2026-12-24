@@ -439,6 +439,15 @@ fn a_bad_request_names_the_field() {
             json!({"model": "m", "messages": [], "functions": []}),
             "functions",
         ),
+        (
+            json!({"model": "m", "messages": [], "logprobs": true}),
+            "logprobs",
+        ),
+        (json!({"model": "m", "messages": [], "new": 1}), "new"),
+        (
+            with(json!({"role": "assistant", "audio": {"id": "a"}})),
+            "messages[0].audio",
+        ),
         (with(json!({"role": "robot"})), "messages[0].role"),
         (
             with(json!({"role": "tool", "content": "x"})),
