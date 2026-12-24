@@ -11,7 +11,7 @@ use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, FrameLog,
     HeadMoveReport, HostEvent, InstanceId, JUDGE_INTERACTION_KIND, OnSteerPolicy,
     PendingInteraction, PendingToolCall, PermissionMode, ResumePoint, SenderRef, SteerMessage,
-    SuspendedSnapshot, TokenUsage, ToolCallSlot, TurnOutcome,
+    SuspendedSnapshot, TokenUsage, ToolCallSlot, ToolReceipt, TrustLevel, TurnOutcome,
 };
 use futures::FutureExt;
 use serde_json::json;
@@ -68,6 +68,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         mailbox_poison_pill_dead_letters_after_max_attempts,
         a_clean_stop_never_counts_toward_poison_but_a_crash_does,
         an_interrupted_turn_resumes_unless_an_undeclared_call_is_open,
+        a_receipt_settles_its_call_until_a_turn_end_commits,
         approval_snapshot_survives_interruption_until_cleared,
         recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled,
         a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch,
@@ -327,9 +328,23 @@ async fn dispatch<S: BorrilStore + ?Sized>(store: &S, due: &DueSchedule) -> Enqu
         .unwrap()
 }
 
+fn receipt(turn_id: &str, call_id: &str, content: serde_json::Value) -> ToolReceipt {
+    ToolReceipt {
+        turn_id: turn_id.into(),
+        call_id: call_id.into(),
+        content,
+        trust: TrustLevel::UntrustedExternal,
+        created_at_ms: 1_000,
+    }
+}
+
 async fn assert_nothing_stored<S: BorrilStore + ?Sized>(store: &S, ids: &[InstanceId]) {
     for id in ids {
         let name = id.canonical();
+        assert!(
+            store.load_tool_receipts(id).await.unwrap().is_empty(),
+            "{name}"
+        );
         assert!(!store.instance_exists(id).await.unwrap(), "{name}");
         assert!(
             store.inspect_instance(id).await.unwrap().is_none(),
@@ -1299,6 +1314,14 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
             .await
             .unwrap();
         store
+            .put_tool_receipt_fenced(
+                instance,
+                lease.fence,
+                &receipt("t2", "c1", json!({ "for": instance.key })),
+            )
+            .await
+            .unwrap();
+        store
             .release_lease_fenced(instance, lease.fence, "hibernated", 4)
             .await
             .unwrap();
@@ -1352,6 +1375,10 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
         .map(|s| s.content.as_str())
         .collect();
     assert_eq!(steers, ["unread"]);
+    assert_eq!(
+        export.tool_receipts,
+        [receipt("t2", "c1", json!({ "for": "erased" }))]
+    );
     let state = export.state.as_ref().unwrap();
     assert_eq!(state.permission_mode, Some(PermissionMode::Plan));
     assert_eq!(state.model_override, Some(chosen));
@@ -2948,6 +2975,112 @@ async fn finished_outcomes<S: BorrilStore + ?Sized>(
             _ => None,
         })
         .collect()
+}
+
+async fn a_receipt_settles_its_call_until_a_turn_end_commits<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "receipts");
+    store
+        .enqueue_mailbox(&id, &sample_envelope("t", 1_000), None)
+        .await
+        .unwrap();
+    let first = store
+        .claim_and_hydrate(&id, "boot-1", 30_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(&id, first.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_frame_fenced(
+            &id,
+            first.fence,
+            &[tool_call_entry(1, "t", "c1")],
+            &[],
+            None,
+            30_000,
+            1_001,
+        )
+        .await
+        .unwrap();
+    let kept = receipt("t", "c1", json!({ "n": 2 }));
+    for content in [json!({ "n": 1 }), json!({ "n": 2 })] {
+        store
+            .put_tool_receipt_fenced(&id, first.fence, &receipt("t", "c1", content))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.load_tool_receipts(&id).await.unwrap(),
+        [(kept.clone(), false)],
+        "a later receipt replaces the earlier one"
+    );
+    store
+        .release_lease_on_crash_fenced(&id, first.fence, 1_002, true)
+        .await
+        .unwrap();
+    assert!(
+        finished_outcomes(&store, &id).await.is_empty(),
+        "a call with a receipt doesn't end the turn"
+    );
+
+    let store = restart(backend, store, location).await;
+    let second = store
+        .claim_and_hydrate(&id, "boot-2", 30_000, 40_000)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            store
+                .put_tool_receipt_fenced(&id, first.fence, &receipt("t", "c1", json!("late")))
+                .await,
+            Err(StoreError::FenceLost { .. })
+        ),
+        "a stale fence can't write a receipt"
+    );
+    store
+        .pop_mailbox_fenced(&id, second.fence)
+        .await
+        .unwrap()
+        .expect("the turn is delivered again");
+    store
+        .append_frame_fenced(
+            &id,
+            second.fence,
+            &[tool_call_entry(2, "t", "c2")],
+            &[],
+            None,
+            30_000,
+            40_001,
+        )
+        .await
+        .unwrap();
+    store
+        .release_lease_on_crash_fenced(&id, second.fence, 40_002, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        finished_outcomes(&store, &id).await,
+        [FailureCode::RecoveryRequired],
+        "a call without a receipt still ends the turn"
+    );
+    assert_eq!(
+        store.load_tool_receipts(&id).await.unwrap(),
+        [(kept, true)],
+        "the receipt waits for the session to load again"
+    );
+
+    let third = store
+        .claim_and_hydrate(&id, "boot-3", 30_000, 80_000)
+        .await
+        .unwrap();
+    run_turn(&store, &id, third.fence, 3, "t-next", 80_001).await;
+    assert!(store.load_tool_receipts(&id).await.unwrap().is_empty());
 }
 
 async fn an_interrupted_turn_resumes_unless_an_undeclared_call_is_open<B: ConformanceBackend>(

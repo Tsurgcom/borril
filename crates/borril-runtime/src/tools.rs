@@ -6,6 +6,7 @@ use crate::context::ActorContext;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterToolInput, BeforeToolDecision, BeforeToolInput, HookHandler};
 use crate::live_permissions::LivePermissions;
+use crate::receipt::ReceiptSink;
 use crate::runtime::RuntimeInner;
 use crate::schema::{format_validation_error, validate_json_schema};
 use crate::store::{ArtifactRecord, BorrilStore};
@@ -1691,13 +1692,16 @@ async fn run_single_tool_call(
     let start_ns = now_unix_nano();
     let call_id = call.call_id.clone();
     let tool_name = call.tool_name.clone();
+    let receipts = ReceiptSink::new(store.clone(), hygiene.clone(), &ctx, &call_id, call.trust);
+    let mut call_ctx = ctx.clone();
+    call_ctx.receipts = receipts.clone();
     let run = AssertUnwindSafe(run_tool_call(
         handler,
         store,
         hygiene,
         hooks,
         telemetry.clone(),
-        ctx.clone(),
+        call_ctx,
         key_locks,
         call,
         now_ms,
@@ -1709,9 +1713,11 @@ async fn run_single_tool_call(
         return finished;
     }
     tracing::error!(tool = %tool_name, call_id = %call_id, "tool call panicked");
-    let outcome = ToolExecutionOutcome::Error {
-        message: format!("tool '{tool_name}' crashed; it may have partly run"),
-    };
+    let outcome = receipts
+        .settle(ToolExecutionOutcome::Error {
+            message: format!("tool '{tool_name}' crashed. {MAY_HAVE_RUN}"),
+        })
+        .await;
     finish_tool_telemetry(
         telemetry.as_ref(),
         opts.event_bus.as_ref(),
@@ -1878,6 +1884,7 @@ async fn run_tool_call(
                 limit,
             )
             .await;
+            let raw = call_ctx.receipts.settle(raw).await;
 
             if let Some(ref hook) = hooks {
                 let input = AfterToolInput {

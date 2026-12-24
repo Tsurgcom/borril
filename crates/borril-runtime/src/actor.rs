@@ -26,6 +26,7 @@ use crate::proactive::{
     FailureReply, ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
     proactive_event_for_host_event,
 };
+use crate::receipt::{ReceiptSink, note_receipts_before_a_stop, recovered_receipts};
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{
     BorrilStore, LiveTurnStatus, StoreError, TRACE_CHAT_CLEARED, TRACE_MODEL_CALL,
@@ -1550,6 +1551,13 @@ impl<'a> ActorDriver<'a> {
         }
         let event = prepare_cancel_event(state, reason, self.handles, self.exec);
         refresh_tool_policies(state, self.handles, self.exec).await;
+        note_receipts_before_a_stop(
+            self.handles.store.as_ref(),
+            state,
+            &event,
+            self.exec.active_tool_cancel.as_ref(),
+        )
+        .await;
         let effects = borril_kernel::step(state, event);
         sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
         self.drive_effects(state, effects, handoff).await
@@ -4002,6 +4010,13 @@ async fn run_instance_actor_inner(
         }
     });
 
+    for event in recovered_receipts(handles.store.as_ref(), &state.id).await {
+        let effects = borril_kernel::step(&mut state, event);
+        if driver.drive_effects(&mut state, effects, false).await {
+            return;
+        }
+    }
+
     let recovered = retry_store_op(|| handles.store.load_pending_steers(&state.id))
         .await
         .unwrap_or_else(|e| {
@@ -4402,6 +4417,13 @@ async fn run_instance_actor_inner(
         };
 
         refresh_tool_policies(&mut state, &handles, &mut *driver.exec).await;
+        note_receipts_before_a_stop(
+            handles.store.as_ref(),
+            &mut state,
+            &event,
+            driver.exec.active_tool_cancel.as_ref(),
+        )
+        .await;
         let effects = borril_kernel::step(&mut state, event);
 
         sync_live_turn(&state, &handles.live_turn, Some(driver.exec));
@@ -5607,7 +5629,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(call_id.clone())
                     {
-                        let spec_ctx = ActorContext::new(
+                        let mut spec_ctx = ActorContext::new(
                             instance_id.clone(),
                             root_instance_id.clone(),
                             fence,
@@ -5628,6 +5650,13 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         let spec_store = store.clone();
                         let spec_hygiene = hygiene.clone();
                         let spec_telemetry = telemetry.clone();
+                        spec_ctx.receipts = ReceiptSink::new(
+                            store.clone(),
+                            hygiene.clone(),
+                            &spec_ctx,
+                            &call_id,
+                            spec_trust,
+                        );
                         let handle = tokio::spawn(async move {
                             let tool_start_ns = now_unix_nano();
                             let limit = crate::tools::call_timeout(
@@ -5644,7 +5673,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                 limit,
                             )
                             .await;
-                            let sanitized = match raw {
+                            let sanitized = match spec_ctx.receipts.settle(raw).await {
                                 ToolExecutionOutcome::Ok {
                                     content,
                                     profile_patch,

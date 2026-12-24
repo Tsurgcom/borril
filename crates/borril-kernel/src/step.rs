@@ -27,7 +27,7 @@ use crate::tool_call::ResolvedToolCall;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
     OnSteerPolicy, PendingInteraction, ResumeDecision, SenderRef, StopReason, StreamMode,
-    TemplateSpec, TokenUsage, TrustLevel, TurnOutcome,
+    TemplateSpec, TokenUsage, ToolReceipt, TrustLevel, TurnOutcome,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -73,6 +73,11 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         KernelEvent::SteersRecovered { turn_id, steers } => {
             handle_steers_recovered(state, turn_id, steers)
         }
+        KernelEvent::ReceiptsRecovered {
+            turn_id,
+            receipts,
+            turn_ended,
+        } => handle_receipts_recovered(state, &turn_id, receipts, turn_ended),
         KernelEvent::HostResume {
             interaction_id,
             decision,
@@ -1410,6 +1415,68 @@ fn handle_steers_recovered(
         fence: state.fence,
         entries,
     }]
+}
+
+fn open_calls_at_the_end(state: &InstanceState, turn_id: &str) -> Vec<PendingToolCall> {
+    let mut settled = std::collections::HashSet::new();
+    for entry in state.frame.entries().iter().rev() {
+        match &entry.kind {
+            _ if entry.turn_id != turn_id => break,
+            FrameEntryKind::ToolResult(result) => {
+                settled.insert(result.call_id.as_str());
+            }
+            FrameEntryKind::AssistantToolCalls { calls, .. } => {
+                return calls
+                    .iter()
+                    .filter(|call| !settled.contains(call.call_id.as_str()))
+                    .cloned()
+                    .collect();
+            }
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+fn handle_receipts_recovered(
+    state: &mut InstanceState,
+    turn_id: &str,
+    receipts: Vec<ToolReceipt>,
+    turn_ended: bool,
+) -> Vec<Effect> {
+    if let Some(turn) = state.active_turn.as_mut() {
+        if turn.turn_id == turn_id {
+            turn.receipts = receipts;
+        }
+        return Vec::new();
+    }
+    if state.suspended.is_some() {
+        return Vec::new();
+    }
+    let mut effects = Vec::new();
+    let mut entries = Vec::new();
+    for call in open_calls_at_the_end(state, turn_id) {
+        let Some(result) = ToolCallResult::from_receipts(&call, &receipts) else {
+            continue;
+        };
+        if !turn_ended {
+            effects.push(Effect::EmitHostEvent(HostEvent::ToolSettled {
+                turn_id: turn_id.to_string(),
+                call_id: result.call_id.clone(),
+                tool_name: result.tool_name.clone(),
+                result: result.content.clone(),
+                is_error: false,
+            }));
+        }
+        entries.push(push_tool_result(state, turn_id, result, true));
+    }
+    if !entries.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries,
+        });
+    }
+    effects
 }
 
 pub(crate) fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u32 {
@@ -2919,6 +2986,7 @@ fn handle_time_budget_elapsed(
 
     let template = state.template.clone();
     let turn = state.active_turn.as_mut().unwrap();
+    let receipts = std::mem::take(&mut turn.receipts);
     let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase else {
         return Vec::new();
     };
@@ -2926,25 +2994,29 @@ fn handle_time_budget_elapsed(
     if slots.iter().any(ToolCallSlot::is_running) {
         effects.push(Effect::CancelToolBatch { batch_id });
     }
+    let refused = |call: &PendingToolCall, text: &str| {
+        ToolCallResult::error(call, json!(text), Some(DenialSource::Policy))
+    };
     for slot in slots.iter_mut() {
-        let (call, text) = match slot {
+        let stopped = match slot {
             ToolCallSlot::Settled(_) => continue,
             ToolCallSlot::Running(call) => {
                 let tool_name = resolve_call_policy(&template, call)
                     .map_or_else(|_| call.tool_name.clone(), |resolved| resolved.name);
+                let result = ToolCallResult::from_receipts(call, &receipts)
+                    .unwrap_or_else(|| refused(call, TIME_BUDGET_TOOL_STOPPED));
                 effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
                     turn_id: turn_id.to_string(),
                     call_id: call.call_id.clone(),
                     tool_name,
-                    is_error: true,
-                    result: json!(TIME_BUDGET_TOOL_STOPPED),
+                    is_error: result.is_error,
+                    result: result.content.clone(),
                     details: None,
                 }));
-                (call, TIME_BUDGET_TOOL_STOPPED)
+                result
             }
-            ToolCallSlot::AwaitingResume { call, .. } => (call, TIME_BUDGET_TOOL_REFUSAL),
+            ToolCallSlot::AwaitingResume { call, .. } => refused(call, TIME_BUDGET_TOOL_REFUSAL),
         };
-        let stopped = ToolCallResult::error(call, json!(text), Some(DenialSource::Policy));
         *slot = ToolCallSlot::Settled(stopped);
     }
     turn.activity_generation += 1;
@@ -4642,9 +4714,13 @@ fn persist_cancelled_slots(
     for slot in slots {
         let result = match slot {
             ToolCallSlot::Settled(r) => r,
-            ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
-                ToolCallResult::aborted(&c, CANCELLED_BY_USER_REASON, DenialSource::User)
-            }
+            ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => state
+                .active_turn
+                .as_ref()
+                .and_then(|turn| ToolCallResult::from_receipts(&c, &turn.receipts))
+                .unwrap_or_else(|| {
+                    ToolCallResult::aborted(&c, CANCELLED_BY_USER_REASON, DenialSource::User)
+                }),
         };
         entries.push(push_tool_result(state, turn_id, result, true));
     }

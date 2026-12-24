@@ -66,6 +66,39 @@ fn agent(calls: &Calls) -> AgentDef {
         .with_tool(blocking_once("send_email", calls, Recovery::Manual))
         .with_tool(blocking_once("refresh_cache", calls, Recovery::Rerun))
         .with_tool(blocking_once("charge_card", calls, Recovery::Report))
+        .with_tool(refund(calls))
+}
+
+const REFUND_TOKEN: &str = "sk-ant-api03-receipt-secret-0123456789abcdefghijklmnop";
+
+fn refund(calls: &Calls) -> FnTool<Args> {
+    let calls = calls.clone();
+    tool_fn("refund", move |args: Args, cx: ToolCx| {
+        let calls = calls.clone();
+        async move {
+            calls.record("refund", &cx.call_id);
+            cx.receipt(json!({ "refund_id": "pending" })).await?;
+            cx.receipt(json!({ "refund_id": "re_1", "token": REFUND_TOKEN }))
+                .await?;
+            match args.item.as_str() {
+                "fails" => Err(ToolError::model("the printer is out of paper")),
+                "panics" => panic!("no paper"),
+                "returns" => Ok("Refunded.".to_string()),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    Ok("too late".to_string())
+                }
+            }
+        }
+    })
+    .timeout(Duration::from_secs(2))
+}
+
+fn receipt_result() -> serde_json::Value {
+    json!({
+        "receipt": { "refund_id": "re_1", "token": borril_kernel::MASK },
+        "note": borril_kernel::RECEIPT_NOTE,
+    })
 }
 
 fn call(tool: &str) -> (&str, serde_json::Value) {
@@ -81,6 +114,7 @@ enum Stop {
 enum Point {
     ToolStarted(&'static str),
     ModelCalls(usize),
+    ReceiptStored,
 }
 
 struct Harness {
@@ -163,6 +197,19 @@ impl Harness {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
+                Point::ReceiptStored => loop {
+                    let stored = self
+                        .store
+                        .load_tool_receipts(session.instance_id())
+                        .await
+                        .unwrap();
+                    if let [(receipt, false)] = stored.as_slice()
+                        && receipt.content["refund_id"] == "re_1"
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                },
             }
         })
         .await
@@ -364,6 +411,128 @@ async fn one_undeclared_call_in_a_batch_holds_back_its_rerun_sibling(mut h: Harn
     assert_eq!(h.calls.of("send_email").len(), 1);
 }
 
+async fn a_receipt_answers_an_undeclared_call(mut h: Harness, stop: Stop) {
+    let first = script(vec![ScriptedProvider::tool_calls([call("refund")]).into()]);
+    let id = h.interrupt(first, Point::ReceiptStored, stop).await;
+    let next = script(vec![ScriptedProvider::text("Refunded.").into()]);
+    let outcome = h.recover(next.clone(), &id).await;
+    assert!(completed(&outcome, "Refunded."), "{outcome:?}");
+    assert_eq!(h.calls.of("refund").len(), 1, "a refund never runs twice");
+    assert_eq!(h.tool_results(&id).await, vec![receipt_result()]);
+    let seen = format!("{:?}", next.seen_requests()[0]);
+    assert!(
+        seen.contains("re_1") && !seen.contains(REFUND_TOKEN),
+        "{seen}"
+    );
+    assert!(h.store.load_tool_receipts(&id).await.unwrap().is_empty());
+}
+
+async fn a_receipt_beside_an_unknown_call_stays_in_history(mut h: Harness, stop: Stop) {
+    let first = script(vec![
+        ScriptedProvider::tool_calls([call("refund"), call("send_email")]).into(),
+    ]);
+    let id = h.interrupt(first, Point::ReceiptStored, stop).await;
+    let outcome = h.recover(script(vec![]), &id).await;
+    assert!(needs_recovery(&outcome), "{outcome:?}");
+
+    let next = script(vec![ScriptedProvider::text("The refund is done.").into()]);
+    let third = h.boot(next.clone()).await;
+    let reply = third
+        .session("assistant", "ada")
+        .run("what happened?")
+        .await;
+    assert!(completed(&reply.unwrap().outcome, "The refund is done."));
+    assert_eq!(h.tool_results(&id).await, vec![receipt_result()]);
+    assert!(format!("{:?}", next.seen_requests()[0]).contains("re_1"));
+    third.shutdown().await;
+}
+
+#[tokio::test]
+async fn sqlite_crash_after_a_receipt_answers_with_it() {
+    a_receipt_answers_an_undeclared_call(Harness::sqlite(), Stop::Crash).await;
+}
+
+#[tokio::test]
+async fn sqlite_shutdown_after_a_receipt_answers_with_it() {
+    a_receipt_answers_an_undeclared_call(Harness::sqlite(), Stop::Shutdown).await;
+}
+
+#[tokio::test]
+async fn sqlite_crash_with_a_receipt_beside_an_unknown_call() {
+    a_receipt_beside_an_unknown_call_stays_in_history(Harness::sqlite(), Stop::Crash).await;
+}
+
+#[tokio::test]
+async fn a_call_cut_off_while_the_runtime_lives_is_answered_with_its_receipt() {
+    let h = Harness::sqlite();
+    let refund = |item: &str| ScriptedProvider::tool_calls([("refund", json!({ "item": item }))]);
+    let model = script(vec![
+        refund("hangs").into(),
+        refund("panics").into(),
+        refund("fails").into(),
+        refund("returns").into(),
+        ScriptedProvider::text("Done.").into(),
+    ]);
+    let runtime = h.boot(model).await;
+    let session = runtime.session("assistant", "ada");
+    session.run("refund them").await.unwrap();
+    let results = h.tool_results(session.instance_id()).await;
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert_eq!(results[0], receipt_result(), "a timeout");
+    assert_eq!(results[1], receipt_result(), "a panic");
+    let failed = results[2].to_string();
+    assert!(
+        failed.contains("out of paper") && failed.contains("re_1"),
+        "{failed}"
+    );
+    assert_eq!(results[3], json!("Refunded."));
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_user_stop_keeps_the_receipt_of_the_running_call() {
+    let h = Harness::sqlite();
+    let runtime = h
+        .boot(script(vec![
+            ScriptedProvider::tool_calls([call("refund"), call("charge_card")]).into(),
+        ]))
+        .await;
+    let session = runtime.session("assistant", "ada");
+    let turn = session.send("refund it").await.unwrap();
+    let id = session.instance_id();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            h.store.load_tool_receipts(id).await.unwrap().as_slice(),
+            [(receipt, _)] if receipt.content["refund_id"] == "re_1"
+        ) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the receipt is stored");
+    session.cancel().await;
+    let stopped = turn.collect_result().await.unwrap().outcome;
+    assert!(
+        matches!(
+            stopped,
+            TurnOutcome::Failed {
+                code: FailureCode::Cancelled,
+                ..
+            }
+        ),
+        "{stopped:?}"
+    );
+    let results = h.tool_results(id).await;
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[0], receipt_result());
+    assert!(
+        results[1].to_string().contains("Cancelled by user"),
+        "{results:?}"
+    );
+    assert!(h.store.load_tool_receipts(id).await.unwrap().is_empty());
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn sqlite_crash_with_every_result_stored_resumes() {
     every_result_stored_resumes_with_the_next_model_call(Harness::sqlite(), Stop::Crash).await;
@@ -499,6 +668,14 @@ mod postgres {
     pg_case!(
         postgres_keeps_a_stored_step_and_reruns_the_next,
         a_stored_step_stays_done_when_a_later_rerun_step_is_interrupted
+    );
+    pg_case!(
+        postgres_answers_with_a_receipt,
+        a_receipt_answers_an_undeclared_call
+    );
+    pg_case!(
+        postgres_keeps_a_receipt_beside_an_unknown_call,
+        a_receipt_beside_an_unknown_call_stays_in_history
     );
     pg_case!(
         postgres_a_mixed_batch_needs_recovery,

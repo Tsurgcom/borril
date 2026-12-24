@@ -8530,6 +8530,180 @@ fn invariant_15d_a_report_call_gets_an_interrupted_result_and_the_turn_goes_on()
     );
 }
 
+fn receipt(call_id: &str) -> ToolReceipt {
+    ToolReceipt {
+        turn_id: "t1".into(),
+        call_id: call_id.into(),
+        content: json!({"refund": "re_1"}),
+        trust: TrustLevel::UntrustedExternal,
+        created_at_ms: 1_000,
+    }
+}
+
+fn settled_by_receipt(effects: &[Effect]) -> Vec<ToolCallResult> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::PersistFrameAppend { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|entry| match &entry.kind {
+            FrameEntryKind::ToolResult(result) if entry.metadata.interrupted => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn invariant_15g_a_receipt_settles_an_undeclared_call_and_the_turn_goes_on() {
+    let (state, _) = interrupted_after_intent(None);
+    let mut next = restarted(&state);
+    let recovered = |receipts| KernelEvent::ReceiptsRecovered {
+        turn_id: "t1".into(),
+        receipts,
+        turn_ended: false,
+    };
+    let effects = step(&mut next, recovered(vec![receipt("c1"), receipt("other")]));
+    let results = settled_by_receipt(&effects);
+    assert_eq!(results.len(), 1, "{effects:?}");
+    assert_eq!(results[0].call_id, "c1");
+    assert!(!results[0].is_error);
+    assert_eq!(results[0].trust, TrustLevel::UntrustedExternal);
+    assert_eq!(
+        results[0].content,
+        json!({"receipt": {"refund": "re_1"}, "note": RECEIPT_NOTE})
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::EmitHostEvent(HostEvent::ToolSettled { call_id, is_error: false, .. })
+            if call_id == "c1"
+    )));
+    assert!(step(&mut next, recovered(vec![receipt("c1")])).is_empty());
+
+    let effects = step(&mut next, pop(sample_envelope("t1", "ask")));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CallModel { .. })),
+        "{effects:?}"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::ExecuteToolBatch { .. }))
+    );
+}
+
+#[test]
+fn invariant_15h_a_receipt_of_an_ended_turn_is_kept_in_history_without_an_event() {
+    let (state, _) = interrupted_after_intent(None);
+    let mut next = restarted(&state);
+    let effects = step(
+        &mut next,
+        KernelEvent::ReceiptsRecovered {
+            turn_id: "t1".into(),
+            receipts: vec![receipt("c1")],
+            turn_ended: true,
+        },
+    );
+    assert_eq!(settled_by_receipt(&effects).len(), 1);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+
+    let mut later = restarted(&state);
+    step(&mut later, pop(sample_envelope("t1", "ask")));
+    later.active_turn = None;
+    step(&mut later, pop(sample_envelope("t2", "next")));
+    later.active_turn = None;
+    let effects = step(
+        &mut later,
+        KernelEvent::ReceiptsRecovered {
+            turn_id: "t1".into(),
+            receipts: vec![receipt("c1")],
+            turn_ended: true,
+        },
+    );
+    assert!(
+        effects.is_empty(),
+        "a result never lands after later messages: {effects:?}"
+    );
+}
+
+#[test]
+fn invariant_15i_a_stop_answers_a_running_call_with_its_receipt() {
+    let start = 2_000_000;
+    for stop in [
+        KernelEvent::CancelRequested {
+            reason: CancelReason::UserStop {
+                scope: CancelScope::Turn,
+            },
+        },
+        KernelEvent::TimeBudgetElapsed {
+            turn_id: "t1".into(),
+            batch_id: 1,
+            now_ms: start + 600_000,
+        },
+    ] {
+        let mut state = budget_state(std::time::Duration::from_secs(600));
+        let effects = step(
+            &mut state,
+            pop_in(timed_envelope("t1", "Work", start), None),
+        );
+        let effects = step(
+            &mut state,
+            KernelEvent::ModelCompleted {
+                request_id: first_call_model_id(&effects),
+                response: tool_response(vec![
+                    PendingToolCall::new("c1", "check_sympy", json!({})),
+                    PendingToolCall::new("c2", "check_sympy", json!({"b": 2})),
+                ]),
+                now_ms: start + 10_000,
+            },
+        );
+        let batch_id = first_batch_id(&effects);
+        step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+        let noted = step(
+            &mut state,
+            KernelEvent::ReceiptsRecovered {
+                turn_id: "t1".into(),
+                receipts: vec![receipt("c1")],
+                turn_ended: false,
+            },
+        );
+        assert!(noted.is_empty(), "the calls still run: {noted:?}");
+        let stop = match stop {
+            KernelEvent::TimeBudgetElapsed {
+                turn_id, now_ms, ..
+            } => KernelEvent::TimeBudgetElapsed {
+                turn_id,
+                batch_id,
+                now_ms,
+            },
+            cancel => cancel,
+        };
+        let effects = step(&mut state, stop);
+        assert!(effects.contains(&Effect::CancelToolBatch { batch_id }));
+        let results: Vec<_> = state
+            .frame
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                FrameEntryKind::ToolResult(result) => {
+                    Some((result.call_id.as_str(), result.is_error, &result.content))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        let (call_id, is_error, content) = results[0];
+        assert_eq!((call_id, is_error), ("c1", false));
+        assert!(content.to_string().contains("re_1"), "{content}");
+        assert_eq!((results[1].0, results[1].1), ("c2", true));
+    }
+}
+
 #[test]
 fn invariant_15e_a_declaration_withdrawn_before_the_restart_needs_recovery() {
     let (state, _) = interrupted_after_intent(Some(Recovery::Rerun));

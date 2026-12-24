@@ -1432,6 +1432,24 @@ impl BorrilStore for LaggingStore {
         self.inner.load_pending_steers(instance_id).await
     }
 
+    async fn put_tool_receipt_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        receipt: &borril_kernel::ToolReceipt,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner
+            .put_tool_receipt_fenced(instance_id, expected_fence, receipt)
+            .await
+    }
+
+    async fn load_tool_receipts(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(borril_kernel::ToolReceipt, bool)>, borril_runtime::store::StoreError> {
+        self.inner.load_tool_receipts(instance_id).await
+    }
+
     async fn set_instance_model(
         &self,
         instance_id: &InstanceId,

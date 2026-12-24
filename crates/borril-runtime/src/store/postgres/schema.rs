@@ -271,6 +271,18 @@ CREATE INDEX IF NOT EXISTS idx_notebook_pinned
     ON notebook_files (instance_id) WHERE pinned;
 "#;
 
+const SCHEMA_V23: &str = r#"
+CREATE TABLE IF NOT EXISTS tool_receipts (
+    instance_id   TEXT COLLATE "C" NOT NULL,
+    turn_id       TEXT COLLATE "C" NOT NULL,
+    call_id       TEXT COLLATE "C" NOT NULL,
+    content_json  TEXT NOT NULL,
+    trusted       BOOLEAN NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    PRIMARY KEY (instance_id, turn_id, call_id)
+);
+"#;
+
 const SPEND_LEDGER_BACKFILL: &str = "INSERT INTO spend_ledger (key, at_ms, cost_microdollars)
      SELECT substr(r.instance_id, length(r.template_id) + 2), t.created_at_ms,
             SUM(t.cost_microdollars)::bigint
@@ -482,6 +494,9 @@ pub(super) async fn migrate(
     }
     if current < 22 {
         tx.batch_execute(SCHEMA_V22).await.map_err(map_pg_err)?;
+    }
+    if current < 23 {
+        tx.batch_execute(SCHEMA_V23).await.map_err(map_pg_err)?;
     }
     if let Some(step) = injected_step
         && current < SCHEMA_VERSION

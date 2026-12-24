@@ -14,7 +14,8 @@ pub(crate) use shared::{
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, Limit, ModelRef,
-    PendingInteraction, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
+    PendingInteraction, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, ToolReceipt,
+    TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -899,6 +900,9 @@ pub struct InstanceExport {
     /// Steers the running turn has accepted and not yet added to `history`, oldest first.
     #[serde(default)]
     pub pending_steers: Vec<SteerMessage>,
+    /// Receipts that calls of the running turn left, oldest first.
+    #[serde(default)]
+    pub tool_receipts: Vec<ToolReceipt>,
     pub events: Vec<DurableEventRecord>,
     pub vault: Vec<VaultEntry>,
     /// Notebook documents with their content, in path order.
@@ -1302,6 +1306,24 @@ pub trait BorrilStore: Send + Sync {
         &self,
         instance_id: &InstanceId,
     ) -> Result<Vec<(String, SteerMessage)>, StoreError>;
+
+    /// Stores what a running tool call recorded about its effect, replacing an earlier
+    /// receipt of the same call. Committing the instance's next turn end removes its receipts
+    /// in the same transaction.
+    ///
+    /// Recovery counts a call with a receipt as settled, so it doesn't end the turn.
+    async fn put_tool_receipt_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        receipt: &ToolReceipt,
+    ) -> Result<(), StoreError>;
+
+    /// Lists the instance's receipts, oldest first, each with whether its turn has ended.
+    async fn load_tool_receipts(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(ToolReceipt, bool)>, StoreError>;
 
     /// Stores or clears the permission mode a session runs in, overriding its template default.
     ///

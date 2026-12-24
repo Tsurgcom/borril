@@ -5,7 +5,7 @@ use crate::permissions::{JudgeDecision, PermissionSettings};
 use crate::types::{
     CompactionReason, ContentPart, ContextFragment, CoreProfile, DenialSource, HostNotice,
     InstanceId, PendingInteraction, ProfilePatch, ReasoningBlock, SenderRef, SteerMessage,
-    TemplateSpec, TokenUsage, TrustLevel, TurnOutcome,
+    TemplateSpec, TokenUsage, ToolReceipt, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -153,6 +153,19 @@ impl ToolCallResult {
             serde_json::json!({ "aborted": reason }),
             Some(denial_source),
         )
+    }
+
+    /// Returns the result of a call that left one of `receipts` and then ended without a result.
+    pub fn from_receipts(call: &PendingToolCall, receipts: &[ToolReceipt]) -> Option<Self> {
+        let receipt = receipts.iter().find(|r| r.call_id == call.call_id)?;
+        Some(Self::new(
+            call.call_id.clone(),
+            call.tool_name.clone(),
+            ToolReceipt::result_content(receipt.content.clone()),
+            false,
+            receipt.trust,
+            None,
+        ))
     }
 
     /// Replaces the recorded raw length, for a result measured by its tool.
@@ -388,6 +401,8 @@ pub struct TurnState {
     pub time_used_before_ms: u64,
     /// The call a person's answer resumed, with the principal that answered it.
     pub answered_by: Option<(String, String)>,
+    /// What the running calls recorded, for a stop that gives them no result.
+    pub receipts: Vec<ToolReceipt>,
 }
 
 impl TurnState {
@@ -416,6 +431,7 @@ impl TurnState {
             clock_ms: 0,
             time_used_before_ms: 0,
             answered_by: None,
+            receipts: Vec::new(),
         }
     }
 
@@ -462,6 +478,7 @@ impl TurnState {
             clock_ms: 0,
             time_used_before_ms: snapshot.time_used_ms,
             answered_by: None,
+            receipts: Vec::new(),
         }
     }
 }

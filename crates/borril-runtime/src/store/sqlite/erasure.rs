@@ -6,9 +6,10 @@ use super::{
 pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
 use crate::store::shared::{
     ARTIFACT_COLUMNS, EXPORT_EVENT_COLUMNS, EXPORT_MESSAGE_COLUMNS, EXPORT_STATE_COLUMNS,
-    EXPORT_STEER_COLUMNS, FRAME_COLUMNS, NOTEBOOK_DOC_COLUMNS, VAULT_COLUMNS,
+    EXPORT_STEER_COLUMNS, FRAME_COLUMNS, NOTEBOOK_DOC_COLUMNS, RECEIPT_COLUMNS, VAULT_COLUMNS,
     export_event_from_row, export_message_from_row, export_state_from_row, export_steer_from_row,
-    hidden_history_seqs, non_empty_export, notebook_doc_from_row, vault_namespace,
+    hidden_history_seqs, non_empty_export, notebook_doc_from_row, receipt_from_row,
+    vault_namespace,
 };
 use crate::store::{ExportedSubagent, InstanceDeletion, InstanceExport, StoreError};
 use borril_kernel::InstanceId;
@@ -286,6 +287,7 @@ pub(super) fn delete_instance(
         deletion.history_entries += delete("DELETE FROM frame_entries WHERE instance_id = ?1", id)?;
         deletion.messages += delete("DELETE FROM mailbox WHERE instance_id = ?1", id)?;
         deletion.messages += delete("DELETE FROM pending_steers WHERE instance_id = ?1", id)?;
+        rows += delete("DELETE FROM tool_receipts WHERE instance_id = ?1", id)?;
         deletion.events += delete("DELETE FROM durable_events WHERE instance_id = ?1", id)?;
         deletion.artifacts += delete("DELETE FROM artifacts WHERE instance_id = ?1", id)?;
         deletion.notebook_documents +=
@@ -389,6 +391,15 @@ fn export_one(
             ),
             id,
             |r| export_steer_from_row(r),
+        )?,
+        tool_receipts: load(
+            conn,
+            &format!(
+                "SELECT {RECEIPT_COLUMNS} FROM tool_receipts
+                 WHERE instance_id = ?1 ORDER BY created_at_ms ASC, call_id ASC"
+            ),
+            id,
+            |r| receipt_from_row(r),
         )?,
         events: load(
             conn,

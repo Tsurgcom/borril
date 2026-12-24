@@ -722,6 +722,35 @@ pub struct SteerMessage {
     pub sender: Option<String>,
 }
 
+/// What a tool recorded about a call's effect while the call still ran.
+///
+/// It says that the effect happened, so a call that ends without its result is answered with
+/// it instead of being treated as unknown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolReceipt {
+    /// The turn the call belongs to.
+    pub turn_id: String,
+    /// The call.
+    pub call_id: String,
+    /// What the model reads about the effect, with secrets already masked.
+    pub content: Value,
+    /// Whether the tool's output is trusted.
+    pub trust: TrustLevel,
+    /// When it was recorded, in milliseconds since the Unix epoch.
+    pub created_at_ms: u64,
+}
+
+impl ToolReceipt {
+    /// Returns the result the model gets for a call that left `content` as its receipt and
+    /// then ended without a result.
+    pub fn result_content(content: Value) -> Value {
+        serde_json::json!({ "receipt": content, "note": RECEIPT_NOTE })
+    }
+}
+
+/// What the model reads beside the receipt of a call that ended without its result.
+pub const RECEIPT_NOTE: &str = "The call was interrupted before it returned, but it had recorded this receipt: what the receipt says did happen, so don't do it again.";
+
 /// A notice the host adds to an instance's history for the model to read as a system notice.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostNotice {

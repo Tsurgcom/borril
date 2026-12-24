@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
     InstanceId, Limit, ModelRef, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage,
-    TurnOutcome,
+    ToolReceipt, TrustLevel, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -19,11 +19,7 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 use self::conn::{Pool, map_pg_err};
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
-    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS,
-    SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS,
-    TURN_TOOL_ENTRIES_FILTER, artifact_from_row, artifact_summary_from_row, cap_from_sql,
-    cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome,
-    interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 use crate::store::{
@@ -834,8 +830,7 @@ async fn reconcile_queued_tool_intents(
     for row in rows {
         let row_id: i64 = row.get(0);
         let turn_id = resolve_mailbox_turn_id(row_id, row.get(1), row.get(2));
-        let entries = turn_tool_entries(tx, id_str, &turn_id).await;
-        if interrupted_turn_of(id_str, &turn_id, entries)? != InterruptedTurn::RecoveryRequired {
+        if interrupted_turn_in(tx, id_str, &turn_id).await? != InterruptedTurn::RecoveryRequired {
             continue;
         }
         tx.execute(
@@ -861,6 +856,25 @@ async fn reconcile_queued_tool_intents(
     .await
     .map_err(map_pg_err)?;
     Ok(())
+}
+
+async fn interrupted_turn_in(
+    tx: &Transaction<'_>,
+    id_str: &str,
+    turn_id: &str,
+) -> Result<InterruptedTurn, StoreError> {
+    let receipts: Vec<String> = tx
+        .query(
+            "SELECT call_id FROM tool_receipts WHERE instance_id = $1 AND turn_id = $2",
+            &[&id_str, &turn_id],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let entries = turn_tool_entries(tx, id_str, turn_id).await;
+    interrupted_turn_of(id_str, turn_id, entries, &receipts)
 }
 
 async fn turn_tool_entries(
@@ -908,8 +922,7 @@ async fn reconcile_claimed_mailbox_rows(
         let tool_intent_recorded = row.get::<_, i64>(5) != 0;
         let turn_id = resolve_mailbox_turn_id(row_id, row.get(1), row.get(2));
         let verdict = if tool_intent_recorded {
-            let entries = turn_tool_entries(tx, id_str, &turn_id).await;
-            interrupted_turn_of(id_str, &turn_id, entries)?
+            interrupted_turn_in(tx, id_str, &turn_id).await?
         } else {
             InterruptedTurn::Resumable { open_calls: false }
         };
@@ -1778,7 +1791,8 @@ impl BorrilStore for PostgresStore {
         .map_err(map_pg_err)?;
         tx.execute(
             &format!(
-                "UPDATE instances
+                "WITH receipts AS (DELETE FROM tool_receipts WHERE instance_id = $1)
+                 UPDATE instances
                  SET core_profile_json = CASE WHEN core_profile_json = $2
                          THEN core_profile_json ELSE $2 END,
                      core_profile_baseline_json = CASE
@@ -3076,6 +3090,58 @@ impl BorrilStore for PostgresStore {
             }
         }
         self.pool.commit(tx).await
+    }
+
+    async fn put_tool_receipt_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        receipt: &ToolReceipt,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let content = serde_json::to_string(&receipt.content)?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        verify_active_fence(&tx, &id_str, expected_fence).await?;
+        tx.execute(
+            "INSERT INTO tool_receipts
+             (instance_id, turn_id, call_id, content_json, trusted, created_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (instance_id, turn_id, call_id) DO UPDATE SET
+                content_json = EXCLUDED.content_json, trusted = EXCLUDED.trusted,
+                created_at_ms = EXCLUDED.created_at_ms",
+            &[
+                &id_str,
+                &receipt.turn_id,
+                &receipt.call_id,
+                &content,
+                &(receipt.trust == TrustLevel::Trusted),
+                &(receipt.created_at_ms as i64),
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        self.pool.commit(tx).await
+    }
+
+    async fn load_tool_receipts(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(ToolReceipt, bool)>, StoreError> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {RECEIPT_COLUMNS}, {RECEIPT_TURN_ENDED} FROM tool_receipts
+                     WHERE instance_id = $1 ORDER BY created_at_ms, call_id"
+                ),
+                &[&instance_id.canonical()],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter()
+            .map(|row| Ok((receipt_from_row(row)?, row.flag(5)?)))
+            .collect()
     }
 
     async fn set_instance_permission_mode(

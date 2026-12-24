@@ -625,6 +625,24 @@ impl BorrilStore for FaultyStore {
     ) -> Result<Vec<(String, borril_kernel::SteerMessage)>, borril_runtime::store::StoreError> {
         self.inner.load_pending_steers(instance_id).await
     }
+
+    async fn put_tool_receipt_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        receipt: &borril_kernel::ToolReceipt,
+    ) -> Result<(), borril_runtime::store::StoreError> {
+        self.inner
+            .put_tool_receipt_fenced(instance_id, expected_fence, receipt)
+            .await
+    }
+
+    async fn load_tool_receipts(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(borril_kernel::ToolReceipt, bool)>, borril_runtime::store::StoreError> {
+        self.inner.load_tool_receipts(instance_id).await
+    }
     async fn set_instance_model(
         &self,
         instance_id: &InstanceId,
@@ -2212,6 +2230,7 @@ async fn m8_subagent_fanout_cap_and_hitl_proxy_timeout() {
         .unwrap();
 
     let parent_ctx = ActorContext {
+        receipts: Default::default(),
         plan_mode: false,
         approved_by_person: false,
         attended: false,
@@ -2422,7 +2441,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         uuid::Uuid::new_v4().simple()
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
-    assert_eq!(store_full.schema_version().await.unwrap(), 22);
+    assert_eq!(store_full.schema_version().await.unwrap(), 23);
     assert_eq!(store_full.synchronous(), SqliteSynchronous::Full);
     drop(store_full);
 
@@ -2724,6 +2743,7 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
 
     let root_id = InstanceId::new("root", "scope-test");
     let parent_ctx = ActorContext {
+        receipts: Default::default(),
         plan_mode: false,
         approved_by_person: false,
         attended: false,

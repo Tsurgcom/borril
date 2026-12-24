@@ -20,6 +20,7 @@ use crate::hooks::{
 use crate::judge::launch_judge;
 use crate::live_permissions::{LiveMode, LivePermissions};
 use crate::policy::{PinnedTools, ToolPolicies};
+use crate::receipt::{note_receipts_before_a_stop, recovered_receipts};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::shared::retry_store_op;
 use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
@@ -1877,6 +1878,13 @@ impl ChildLoop {
     }
 
     async fn drive_with(&mut self, state: &mut InstanceState) -> SubagentResult {
+        let receipts = recovered_receipts(self.rt.store.as_ref(), &self.instance_id).await;
+        for event in receipts {
+            let effects = self.step(state, event).await;
+            if let Flow::Done(result) = self.process(state, effects).await {
+                return result;
+            }
+        }
         let input = self.input.take().unwrap_or(ChildInput::Continue);
         let payload = match input {
             ChildInput::Pending => match state.suspended.as_ref() {
@@ -2287,6 +2295,13 @@ impl ChildLoop {
 
     async fn step(&mut self, state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         self.refresh_policies(state).await;
+        note_receipts_before_a_stop(
+            self.rt.store.as_ref(),
+            state,
+            &event,
+            self.active_tool_cancel.as_ref(),
+        )
+        .await;
         borril_kernel::step(state, event)
     }
 

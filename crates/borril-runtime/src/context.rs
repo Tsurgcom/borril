@@ -1,3 +1,4 @@
+use crate::receipt::ReceiptSink;
 use borril_kernel::{ExecutionTreeBudget, InstanceId};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,8 @@ pub struct ActorContext {
     /// Whether the host started the root turn this call serves, so a subagent started from it
     /// can ask a person to approve its calls.
     pub attended: bool,
+    /// Records what the call has done, for a call that is then cut off.
+    pub receipts: ReceiptSink,
 }
 
 impl ActorContext {
@@ -58,6 +61,7 @@ impl ActorContext {
             plan_mode,
             approved_by_person,
             attended: false,
+            receipts: ReceiptSink::default(),
         }
     }
 }

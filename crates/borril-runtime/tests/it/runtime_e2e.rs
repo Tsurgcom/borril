@@ -999,6 +999,7 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
     let parent_id = InstanceId::new("tutor", "parent_warm_1");
     rt.prewarm(&parent_id).await.unwrap();
     let synth_ctx = ActorContext {
+        receipts: Default::default(),
         plan_mode: false,
         approved_by_person: false,
         attended: false,
@@ -1031,6 +1032,7 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
     ));
 
     let deep_ctx = ActorContext {
+        receipts: Default::default(),
         plan_mode: false,
         approved_by_person: false,
         attended: false,
@@ -1057,6 +1059,7 @@ async fn e2e_subagent_cleanroom_warmfork_narrowing_budget_and_hitl_proxying() {
 
     let tiny_budget = Arc::new(ExecutionTreeBudget::new(1));
     let tiny_ctx = ActorContext {
+        receipts: Default::default(),
         plan_mode: false,
         approved_by_person: false,
         attended: false,
@@ -1279,6 +1282,7 @@ async fn e2e_subagent_batch_prefix_cache_gate_staggers_siblings_until_leader_ttf
 
     let batch_parent_id = InstanceId::new("tutor", "batch_parent");
     let parent_ctx = ActorContext {
+        receipts: Default::default(),
         plan_mode: false,
         approved_by_person: false,
         attended: false,

@@ -30,6 +30,10 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
         22,
         "per-instance notebook documents, so agents can persist, edit, search, and pin UTF-8 text documents inside the store",
     ),
+    (
+        23,
+        "receipts of running tool calls, so recovery can tell that an interrupted call took effect",
+    ),
 ];
 
 /// The schema this build reads and writes.

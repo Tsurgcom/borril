@@ -87,7 +87,7 @@ pub use types::{
     FailureCode, FragmentKind, FragmentRole, HostNotice, InputPreamble, InstanceId,
     InstructionBlock, InstructionSource, MAX_HOST_NOTICE_BYTES, MAX_NOTEBOOK_DIFF_BYTES,
     ModelPolicy, ModelRef, NotebookDiff, OnSteerPolicy, PendingInteraction, PortSpec, ProfilePatch,
-    PromptLayers, ReasoningBlock, ReasoningEffort, ResumeDecision, SenderRef, SkillSummary,
-    SpawnMode, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage, ToolSpec,
-    TrustLevel, TurnOutcome, validate_agent_name,
+    PromptLayers, RECEIPT_NOTE, ReasoningBlock, ReasoningEffort, ResumeDecision, SenderRef,
+    SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
+    ToolReceipt, ToolSpec, TrustLevel, TurnOutcome, validate_agent_name,
 };

@@ -1,5 +1,6 @@
 use crate::context::ActorContext;
 use crate::events::ToolProgress;
+use crate::receipt::ReceiptSink;
 use crate::schema::{format_validation_error, validate_json_schema};
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
@@ -115,12 +116,49 @@ pub struct ToolCx {
     /// A call that runs under a grant or a permission rule, even one a person added, leaves
     /// this unset, because nobody looked at it. Implies [`approved`](Self::approved).
     pub approved_by_person: bool,
+    receipts: ReceiptSink,
     pub(crate) fence: u64,
     known_secrets: Vec<String>,
     notebook: Option<crate::notebook::NotebookHandle>,
 }
 
 impl ToolCx {
+    /// Records that the call took effect, and returns once the record is durable.
+    ///
+    /// Call it right after an effect that must not happen twice, such as a payment, with what
+    /// the model should know about it. If the call is then cut off, by a restart, a timeout or
+    /// a panic, the model gets the receipt as the call's result and the turn goes on, whatever
+    /// the tool's [`recovery`](Tool::recovery) says. A call that returns gives its own result
+    /// as usual, and a call that fails gives its error with the receipt. A second receipt
+    /// replaces the first.
+    ///
+    /// A crash between the effect and the receipt still leaves the outcome unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Model`] when the receipt can't be serialized or stored. The effect
+    /// has still happened, so return a result that says so rather than failing the call.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::{ToolCx, ToolError};
+    /// use serde_json::json;
+    ///
+    /// async fn refund(order: String, cx: ToolCx) -> Result<String, ToolError> {
+    ///     let refund_id = format!("re_{order}");
+    ///     cx.receipt(json!({ "refund_id": refund_id })).await?;
+    ///     Ok(format!("Refunded {order} as {refund_id}."))
+    /// }
+    /// ```
+    pub async fn receipt(&self, content: impl Serialize) -> Result<(), ToolError> {
+        let content = serde_json::to_value(content)?;
+        self.receipts
+            .record(content)
+            .await
+            .map_err(ToolError::model)
+    }
+
     /// Applies the session's permission rules to `args` as if the model had called
     /// `tool_name` with them.
     ///
@@ -1184,6 +1222,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             approved,
             plan_mode: ctx.plan_mode,
             approved_by_person: approved && ctx.approved_by_person,
+            receipts: ctx.receipts.clone(),
             fence: ctx.fence,
             known_secrets: self
                 .known_secrets

@@ -7,7 +7,7 @@ use crate::time::{EpochFacts, ZoneOffset};
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, ContentPart, CoreProfile, Envelope,
     HostNotice, InstanceId, NotebookDiff, PendingInteraction, ProfilePatch, ReasoningBlock,
-    ResumeDecision, SteerMessage, StopReason, TokenUsage, TrustLevel, TurnOutcome,
+    ResumeDecision, SteerMessage, StopReason, TokenUsage, ToolReceipt, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -264,6 +264,18 @@ pub enum KernelEvent {
     SteersRecovered {
         turn_id: String,
         steers: Vec<SteerMessage>,
+    },
+    /// Receipts that calls of `turn_id` left and that have no result yet.
+    ///
+    /// After a restart it is sent before the turn starts again and before
+    /// [`SteersRecovered`](Self::SteersRecovered), and each receipt settles its call in
+    /// history. `turn_ended` is set when the turn won't start again, and then nothing is
+    /// announced for it. While the turn runs, it is sent right before a cancel or the end of
+    /// the time budget, which then answers the calls it stops with their receipts.
+    ReceiptsRecovered {
+        turn_id: String,
+        receipts: Vec<ToolReceipt>,
+        turn_ended: bool,
     },
     HostResume {
         interaction_id: String,

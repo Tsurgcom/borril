@@ -3,7 +3,7 @@
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, InstanceId,
     JUDGE_INTERACTION_KIND, Limit, ModelRef, PendingInteraction, PermissionMode, SteerMessage,
-    SuspendedSnapshot, TokenUsage, TurnOutcome,
+    SuspendedSnapshot, TokenUsage, ToolReceipt, TrustLevel, TurnOutcome,
 };
 use serde_json::Value;
 use std::borrow::Cow;
@@ -17,7 +17,7 @@ use crate::store::{
 
 pub(crate) use crate::events::host_event_turn_id as event_turn_id;
 
-pub(crate) const SCHEMA_VERSION: i32 = 22;
+pub(crate) const SCHEMA_VERSION: i32 = 23;
 
 pub(crate) const TRACE_MODEL_CALL: &str = "model_call";
 pub(crate) const TRACE_SUBAGENT_MODEL_CALL: &str = "subagent_model_call";
@@ -34,8 +34,9 @@ pub(crate) const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call'
 
 pub(crate) const LAST_MODEL_CALL_EVENTS: &str = "('model_call', 'proactive_check')";
 
-pub(crate) const INSTANCE_DATA_TABLES: [&str; 9] = [
+pub(crate) const INSTANCE_DATA_TABLES: [&str; 10] = [
     "pending_steers",
+    "tool_receipts",
     "frame_entries",
     "mailbox",
     "durable_events",
@@ -125,6 +126,13 @@ pub(crate) const EXPORT_MESSAGE_COLUMNS: &str = "status, attempts, envelope_json
 pub(crate) const EXPORT_EVENT_COLUMNS: &str = "event_seq, turn_id, event_json, created_at_ms";
 
 pub(crate) const EXPORT_STEER_COLUMNS: &str = "seq, content, timestamp_ms";
+
+pub(crate) const RECEIPT_COLUMNS: &str = "turn_id, call_id, content_json, trusted, created_at_ms";
+
+pub(crate) const RECEIPT_TURN_ENDED: &str = "NOT EXISTS (
+         SELECT 1 FROM mailbox m
+         WHERE m.instance_id = tool_receipts.instance_id AND m.turn_id = tool_receipts.turn_id
+           AND m.status IN ('queued', 'claimed'))";
 
 pub(crate) trait StoredRow {
     fn int(&self, idx: usize) -> Result<i64, StoreError>;
@@ -351,6 +359,20 @@ pub(crate) fn export_steer_from_row(row: &impl StoredRow) -> Result<SteerMessage
     })
 }
 
+pub(crate) fn receipt_from_row(row: &impl StoredRow) -> Result<ToolReceipt, StoreError> {
+    Ok(ToolReceipt {
+        turn_id: row.text(0)?,
+        call_id: row.text(1)?,
+        content: serde_json::from_str(&row.text(2)?)?,
+        trust: if row.flag(3)? {
+            TrustLevel::Trusted
+        } else {
+            TrustLevel::UntrustedExternal
+        },
+        created_at_ms: row.uint(4)?,
+    })
+}
+
 pub(crate) fn export_event_from_row(
     row: &impl StoredRow,
     instance_id: &str,
@@ -421,6 +443,7 @@ pub(crate) fn non_empty_export(export: InstanceExport) -> Option<InstanceExport>
         && export.history.is_empty()
         && export.messages.is_empty()
         && export.pending_steers.is_empty()
+        && export.tool_receipts.is_empty()
         && export.events.is_empty()
         && export.vault.is_empty()
         && export.notebook.is_empty()
@@ -505,6 +528,7 @@ pub(crate) fn interrupted_turn_of(
     instance_id: &str,
     turn_id: &str,
     entries: Result<Vec<FrameEntry>, StoreError>,
+    receipts: &[String],
 ) -> Result<InterruptedTurn, StoreError> {
     match entries {
         Err(StoreError::Serde(error)) => {
@@ -516,17 +540,18 @@ pub(crate) fn interrupted_turn_of(
             );
             Ok(InterruptedTurn::RecoveryRequired)
         }
-        entries => Ok(interrupted_turn(&entries?)),
+        entries => Ok(interrupted_turn(&entries?, receipts)),
     }
 }
 
-fn interrupted_turn(entries: &[FrameEntry]) -> InterruptedTurn {
+fn interrupted_turn(entries: &[FrameEntry], receipts: &[String]) -> InterruptedTurn {
     let settled: std::collections::HashSet<&str> = entries
         .iter()
         .filter_map(|entry| match &entry.kind {
             FrameEntryKind::ToolResult(res) => Some(res.call_id.as_str()),
             _ => None,
         })
+        .chain(receipts.iter().map(String::as_str))
         .collect();
     let mut open_calls = false;
     let mut intents = 0usize;

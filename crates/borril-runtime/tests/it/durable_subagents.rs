@@ -275,6 +275,7 @@ fn helper_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
 
 fn parent_ctx(parent: &InstanceId, call_id: &str) -> ActorContext {
     ActorContext {
+        receipts: Default::default(),
         plan_mode: false,
         approved_by_person: false,
         attended: false,

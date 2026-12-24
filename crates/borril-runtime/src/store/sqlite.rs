@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
     InstanceId, Limit, ModelRef, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage,
-    TurnOutcome,
+    ToolReceipt, TrustLevel, TurnOutcome,
 };
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params,
@@ -28,11 +28,7 @@ use std::sync::Arc;
 use super::shared::TRACE_MODEL_CALL;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
-    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS,
-    SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS,
-    TURN_TOOL_ENTRIES_FILTER, artifact_from_row, artifact_summary_from_row, cap_from_sql,
-    cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome,
-    interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 
@@ -1072,6 +1068,21 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
         .map_err(map_sql_err)?;
     }
 
+    if current_version < 23 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tool_receipts (
+                 instance_id   TEXT NOT NULL,
+                 turn_id       TEXT NOT NULL,
+                 call_id       TEXT NOT NULL,
+                 content_json  TEXT NOT NULL,
+                 trusted       INTEGER NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (instance_id, turn_id, call_id)
+             ) WITHOUT ROWID;",
+        )
+        .map_err(map_sql_err)?;
+    }
+
     if let Some(step) = injected_step {
         tx.execute_batch(step).map_err(map_sql_err)?;
     }
@@ -1496,8 +1507,7 @@ fn reconcile_queued_tool_intents(
     let mut events = Vec::new();
     for (row_id, turn_id, envelope) in rows {
         let turn_id = resolve_mailbox_turn_id(row_id, turn_id, &envelope);
-        let entries = turn_tool_entries(tx, id_str, &turn_id);
-        if interrupted_turn_of(id_str, &turn_id, entries)? != InterruptedTurn::RecoveryRequired {
+        if interrupted_turn_in(tx, id_str, &turn_id)? != InterruptedTurn::RecoveryRequired {
             continue;
         }
         tx.execute(
@@ -1520,6 +1530,22 @@ fn reconcile_queued_tool_intents(
         .map_err(map_sql_err)?;
     }
     Ok(())
+}
+
+fn interrupted_turn_in(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    turn_id: &str,
+) -> Result<InterruptedTurn, StoreError> {
+    let receipts = tx
+        .prepare("SELECT call_id FROM tool_receipts WHERE instance_id = ?1 AND turn_id = ?2")
+        .map_err(map_sql_err)?
+        .query_map(params![id_str, turn_id], |r| r.get::<_, String>(0))
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sql_err)?;
+    let entries = turn_tool_entries(tx, id_str, turn_id);
+    interrupted_turn_of(id_str, turn_id, entries, &receipts)
 }
 
 fn turn_tool_entries(
@@ -1576,8 +1602,7 @@ fn reconcile_claimed_mailbox_rows(
         let max_attempts = max_attempts_raw.max(1) as u32;
         let turn_id = resolve_mailbox_turn_id(row_id, turn_id, &env_json);
         let verdict = if tool_intent_recorded {
-            let entries = turn_tool_entries(tx, id_str, &turn_id);
-            interrupted_turn_of(id_str, &turn_id, entries)?
+            interrupted_turn_in(tx, id_str, &turn_id)?
         } else {
             InterruptedTurn::Resumable { open_calls: false }
         };
@@ -2674,6 +2699,11 @@ impl BorrilStore for SqliteStore {
                 "UPDATE mailbox SET status = ?3
                  WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
                 params![id_str, turn_id, mb_status],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute_cached(
+                "DELETE FROM tool_receipts WHERE instance_id = ?1",
+                params![id_str],
             )
             .map_err(map_sql_err)?;
 
@@ -3914,6 +3944,57 @@ impl BorrilStore for SqliteStore {
             }
             tx.commit().map_err(map_sql_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn put_tool_receipt_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        receipt: &ToolReceipt,
+    ) -> Result<(), StoreError> {
+        let id_str = instance_id.canonical();
+        let content = serde_json::to_string(&receipt.content)?;
+        let receipt = receipt.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
+            tx.execute_cached(
+                "INSERT OR REPLACE INTO tool_receipts
+                 (instance_id, turn_id, call_id, content_json, trusted, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id_str,
+                    receipt.turn_id,
+                    receipt.call_id,
+                    content,
+                    receipt.trust == TrustLevel::Trusted,
+                    receipt.created_at_ms as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)
+        })
+        .await
+    }
+
+    async fn load_tool_receipts(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<(ToolReceipt, bool)>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {RECEIPT_COLUMNS}, {RECEIPT_TURN_ENDED} FROM tool_receipts
+                     WHERE instance_id = ?1 ORDER BY created_at_ms, call_id"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt.query(params![id_str]).map_err(map_sql_err)?;
+            decode_rows(rows, |r| Ok((receipt_from_row(r)?, r.flag(5)?)))
         })
         .await
     }
