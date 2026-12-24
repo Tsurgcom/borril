@@ -697,6 +697,7 @@ pub struct ActorHandles {
     pub(crate) reload: Arc<AtomicBool>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
     pub(crate) permission_mode: Arc<StdMutex<Option<PermissionMode>>>,
+    pub(crate) abandoned_leases: AbandonedLeases,
 }
 
 impl ActorHandles {
@@ -1019,6 +1020,63 @@ pub(crate) type SpeculativeMap = HashMap<String, JoinHandle<ToolExecutionOutcome
 
 pub(crate) type SharedProviderSession = Arc<Mutex<Option<Box<dyn ProviderSession>>>>;
 
+/// Leases of this process that nothing runs under any more, because the store refused their
+/// release. The recovery sweep releases them when the store works again.
+#[derive(Clone, Default)]
+pub(crate) struct AbandonedLeases(Arc<StdMutex<HashMap<String, (InstanceId, u64)>>>);
+
+impl AbandonedLeases {
+    /// Runs `release`, and remembers the lease when the store refuses it.
+    pub(crate) async fn give_back<F, Fut>(&self, instance_id: &InstanceId, fence: u64, release: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), StoreError>>,
+    {
+        match retry_store_op(release).await {
+            Ok(()) | Err(StoreError::FenceLost { .. }) => {}
+            Err(error) => {
+                tracing::warn!(
+                    instance_id = %instance_id.canonical(),
+                    %error,
+                    "could not release a lease; the recovery sweep tries again"
+                );
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(instance_id.canonical(), (instance_id.clone(), fence));
+            }
+        }
+    }
+
+    pub(crate) async fn give_back_crashed(
+        &self,
+        store: &Arc<dyn BorrilStore>,
+        instance_id: &InstanceId,
+        fence: u64,
+    ) {
+        self.give_back(instance_id, fence, || {
+            store.release_lease_on_crash_fenced(instance_id, fence, now_epoch_ms(), true)
+        })
+        .await;
+    }
+
+    pub(crate) fn take(&self, instance_id: &InstanceId) -> Option<(InstanceId, u64)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&instance_id.canonical())
+    }
+
+    pub(crate) fn all(&self) -> Vec<InstanceId> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
 struct ResidentPanicCleanup {
     instance_id: InstanceId,
     key: String,
@@ -1026,6 +1084,7 @@ struct ResidentPanicCleanup {
     residency_gate: Arc<RwLock<()>>,
     residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     store: Arc<dyn BorrilStore>,
+    abandoned_leases: AbandonedLeases,
     live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
     cleaned: bool,
 }
@@ -1050,15 +1109,9 @@ impl ResidentPanicCleanup {
         }
         self.remove_now().await;
         *self.live_turn.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let _ = retry_store_op(|| {
-            self.store.release_lease_on_crash_fenced(
-                &self.instance_id,
-                self.fence,
-                now_epoch_ms(),
-                true,
-            )
-        })
-        .await;
+        self.abandoned_leases
+            .give_back_crashed(&self.store, &self.instance_id, self.fence)
+            .await;
     }
 }
 
@@ -1083,6 +1136,7 @@ impl Drop for ResidentPanicCleanup {
         let key = self.key.clone();
         let gate = self.residency_gate.clone();
         let store = self.store.clone();
+        let abandoned_leases = self.abandoned_leases.clone();
         let instance_id = self.instance_id.clone();
         let fence = self.fence;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1095,10 +1149,9 @@ impl Drop for ResidentPanicCleanup {
                         map.remove(&key);
                     }
                 }
-                let _ = retry_store_op(|| {
-                    store.release_lease_on_crash_fenced(&instance_id, fence, now_epoch_ms(), true)
-                })
-                .await;
+                abandoned_leases
+                    .give_back_crashed(&store, &instance_id, fence)
+                    .await;
             });
         }
     }
@@ -1332,7 +1385,7 @@ enum EffectStep {
 
 impl<'a> ActorDriver<'a> {
     async fn fail_turn_on_fatal_error(&mut self, state: &mut InstanceState, detail: &str) -> bool {
-        fail_turn_on_fatal_error(state, self.handles, self.exec, detail).await
+        fail_turn_on_fatal_error(state, self.handles, self.exec, self.cleanup, detail).await
     }
 
     async fn start_mailbox_turn(
@@ -2886,6 +2939,15 @@ impl<'a> ActorDriver<'a> {
                     )
                 })
                 .await;
+                if res.is_err()
+                    && let Some(rt) = self.handles.runtime.upgrade()
+                {
+                    for event in &answered {
+                        if let HostEvent::InteractionAnswered { interaction_id, .. } = event {
+                            rt.release_answer(&state.id, interaction_id);
+                        }
+                    }
+                }
                 match res {
                     Ok(()) => {
                         for event in answered {
@@ -3669,15 +3731,17 @@ impl<'a> ActorDriver<'a> {
                     && state.lifecycle != LifecycleState::Suspended
                     && self.exec.active_mailbox_row.take().is_some();
                 if handed_off_turn {
-                    let _ = retry_store_op(|| {
-                        self.handles.store.release_lease_on_crash_fenced(
-                            &state.id,
-                            state.fence,
-                            now_epoch_ms(),
-                            false,
-                        )
-                    })
-                    .await;
+                    self.handles
+                        .abandoned_leases
+                        .give_back(&state.id, state.fence, || {
+                            self.handles.store.release_lease_on_crash_fenced(
+                                &state.id,
+                                state.fence,
+                                now_epoch_ms(),
+                                false,
+                            )
+                        })
+                        .await;
                 } else {
                     if state.lifecycle != LifecycleState::Suspended
                         && let Some(row_id) = self.exec.active_mailbox_row.take()
@@ -3693,15 +3757,17 @@ impl<'a> ActorDriver<'a> {
                     } else {
                         "hibernated"
                     };
-                    let _ = retry_store_op(|| {
-                        self.handles.store.release_lease_fenced(
-                            &state.id,
-                            state.fence,
-                            target_lifecycle,
-                            now_epoch_ms(),
-                        )
-                    })
-                    .await;
+                    self.handles
+                        .abandoned_leases
+                        .give_back(&state.id, state.fence, || {
+                            self.handles.store.release_lease_fenced(
+                                &state.id,
+                                state.fence,
+                                target_lifecycle,
+                                now_epoch_ms(),
+                            )
+                        })
+                        .await;
                 }
                 sync_live_turn(state, &self.handles.live_turn, None);
                 drop(evict_guard);
@@ -3812,24 +3878,23 @@ pub async fn run_instance_actor(
     last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
-    cmd_rx: mpsc::Receiver<ActorCommand>,
+    mut cmd_rx: mpsc::Receiver<ActorCommand>,
     ctrl_rx: mpsc::UnboundedReceiver<ActorControlCommand>,
 ) {
     let instance_id = state.id.clone();
     let fence = state.fence;
-    let store = handles.store.clone();
-    let residents = handles.residents.clone();
-    let live_turn = handles.live_turn.clone();
     let key = instance_id.canonical();
+    let runtime = handles.runtime.clone();
 
     let mut cleanup = ResidentPanicCleanup {
         instance_id: instance_id.clone(),
         key: key.clone(),
         fence,
         residency_gate: residency_gate.clone(),
-        residents: residents.clone(),
-        store: store.clone(),
-        live_turn: live_turn.clone(),
+        residents: handles.residents.clone(),
+        store: handles.store.clone(),
+        abandoned_leases: handles.abandoned_leases.clone(),
+        live_turn: handles.live_turn.clone(),
         cleaned: false,
     };
 
@@ -3838,7 +3903,7 @@ pub async fn run_instance_actor(
         last_active_at_ms,
         handles,
         residency_gate,
-        cmd_rx,
+        &mut cmd_rx,
         ctrl_rx,
         &mut cleanup,
     ))
@@ -3853,6 +3918,20 @@ pub async fn run_instance_actor(
         cleanup.cleanup_on_crash().await;
         let _ = panic_payload;
     }
+
+    cmd_rx.close();
+    while let Some(cmd) = cmd_rx.recv().await {
+        if let ActorCommand::Resume {
+            interaction_id,
+            decision,
+            answerer,
+            ..
+        } = cmd
+            && let Some(runtime) = runtime.upgrade()
+        {
+            runtime.redeliver_answer(&instance_id, interaction_id, decision, answerer);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3861,7 +3940,7 @@ async fn run_instance_actor_inner(
     last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
-    mut cmd_rx: mpsc::Receiver<ActorCommand>,
+    cmd_rx: &mut mpsc::Receiver<ActorCommand>,
     mut ctrl_rx: mpsc::UnboundedReceiver<ActorControlCommand>,
     cleanup: &mut ResidentPanicCleanup,
 ) {
@@ -3889,7 +3968,7 @@ async fn run_instance_actor_inner(
         provider_session: &provider_session,
         fallback_session: &fallback_session,
         cleanup,
-        cmd_rx: &mut cmd_rx,
+        cmd_rx,
     };
 
     let bridge_tx = internal_tx.clone();
@@ -4263,8 +4342,6 @@ async fn run_instance_actor_inner(
             }
             ActorInternalEvent::FatalToolError { detail } => {
                 if driver.fail_turn_on_fatal_error(&mut state, &detail).await {
-                    driver.cleanup.remove_now().await;
-                    sync_live_turn(&state, &handles.live_turn, None);
                     return;
                 }
                 None
@@ -4530,47 +4607,102 @@ async fn fail_turn_on_store_error(
     tracing::error!(
         instance_id = %state.id.canonical(),
         error = %err,
-        "non-FenceLost store persistence error; failing turn and releasing lease cleanly"
+        "non-FenceLost store persistence error; failing turn and releasing its lease"
     );
     exec.cancel_all_inflight().await;
-    let finished = if let Some(turn) = state.active_turn.take() {
-        let outcome = TurnOutcome::Failed {
-            code: FailureCode::ModelFatal,
-            detail: format!("store persistence error: {err}"),
-            usage: turn.usage,
-        };
-        let _ = handles
-            .store
-            .commit_turn_fenced(
-                &state.id,
-                state.fence,
-                &turn.turn_id,
-                &outcome,
-                &state.core_profile,
-                state.core_profile_baseline.as_ref(),
-                handles.lease_ms,
-                now_epoch_ms(),
-            )
-            .await;
-        Some(HostEvent::TurnFinished {
-            turn_id: turn.turn_id,
-            outcome,
-        })
-    } else {
-        None
-    };
-    let _ = retry_store_op(|| {
-        handles
-            .store
-            .release_lease_fenced(&state.id, state.fence, "hibernated", now_epoch_ms())
-    })
-    .await;
+    let turn_id = state.active_turn.as_ref().map(|turn| turn.turn_id.clone());
+    let detail = format!("store persistence error: {err}");
+    let stored = store_failed_turn(state, handles, &detail).await;
+    handles
+        .abandoned_leases
+        .give_back_crashed(&handles.store, &state.id, state.fence)
+        .await;
     cleanup.remove_now().await;
     sync_live_turn(state, &handles.live_turn, None);
-    if let Some(finished) = finished {
-        handles.events.emit_host(finished);
+    let ending = match (stored, turn_id) {
+        (Ok(Some(outcome)), Some(turn_id)) => Some(HostEvent::TurnFinished { turn_id, outcome }),
+        (Err(_), Some(turn_id)) => stored_ending(handles, &state.id, &turn_id).await,
+        _ => None,
+    };
+    if let Some(ending) = ending {
+        handles.events.emit_host(ending);
     }
     true
+}
+
+/// Ends the running turn as failed in the store, and returns the outcome once it is there.
+///
+/// A turn whose end can't be stored has not ended: crash recovery decides what becomes of it.
+async fn store_failed_turn(
+    state: &mut InstanceState,
+    handles: &ActorHandles,
+    detail: &str,
+) -> Result<Option<TurnOutcome>, StoreError> {
+    let Some(turn) = state.active_turn.take() else {
+        return Ok(None);
+    };
+    let outcome = TurnOutcome::Failed {
+        code: FailureCode::ModelFatal,
+        detail: detail.to_string(),
+        usage: turn.usage,
+    };
+    retry_store_op(|| {
+        handles.store.commit_turn_fenced(
+            &state.id,
+            state.fence,
+            &turn.turn_id,
+            &outcome,
+            &state.core_profile,
+            state.core_profile_baseline.as_ref(),
+            handles.lease_ms,
+            now_epoch_ms(),
+        )
+    })
+    .await
+    .inspect_err(|error| {
+        tracing::error!(
+            instance_id = %state.id.canonical(),
+            turn_id = %turn.turn_id,
+            %error,
+            "could not store the end of a failed turn; recovery decides what becomes of it"
+        );
+    })?;
+    Ok(Some(outcome))
+}
+
+/// The event that ended or suspended a turn, when that is the last thing stored about it.
+async fn stored_ending(
+    handles: &ActorHandles,
+    instance_id: &InstanceId,
+    turn_id: &str,
+) -> Option<HostEvent> {
+    const RECENT: u64 = 16;
+    let info = handles
+        .store
+        .inspect_instance(instance_id)
+        .await
+        .ok()
+        .flatten()?;
+    let recent = handles
+        .store
+        .events_since(
+            instance_id,
+            info.latest_event_seq.saturating_sub(RECENT),
+            RECENT as usize,
+        )
+        .await
+        .ok()?;
+    recent
+        .into_iter()
+        .rev()
+        .find(|record| record.turn_id == turn_id)
+        .map(|record| record.event)
+        .filter(|event| {
+            matches!(
+                event,
+                HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
+            )
+        })
 }
 
 async fn run_after_turn_hook(
@@ -4593,33 +4725,25 @@ async fn fail_turn_on_fatal_error(
     state: &mut InstanceState,
     handles: &ActorHandles,
     exec: &mut ActorExecutionState,
+    cleanup: &mut ResidentPanicCleanup,
     detail: &str,
 ) -> bool {
     exec.cancel_all_inflight().await;
-    if let Some(turn) = state.active_turn.take() {
-        let outcome = TurnOutcome::Failed {
-            code: FailureCode::ModelFatal,
-            detail: detail.to_string(),
-            usage: turn.usage,
-        };
-        let _ = retry_store_op(|| {
-            handles.store.commit_turn_fenced(
-                &state.id,
-                state.fence,
-                &turn.turn_id,
-                &outcome,
-                &state.core_profile,
-                state.core_profile_baseline.as_ref(),
-                handles.lease_ms,
-                now_epoch_ms(),
-            )
-        })
-        .await;
-        run_after_turn_hook(handles, &state.id, &turn.turn_id, &outcome).await;
-        handles.events.emit_host(HostEvent::TurnFinished {
-            turn_id: turn.turn_id,
-            outcome,
-        });
+    let turn_id = state.active_turn.as_ref().map(|turn| turn.turn_id.clone());
+    let Ok(stored) = store_failed_turn(state, handles, detail).await else {
+        handles
+            .abandoned_leases
+            .give_back_crashed(&handles.store, &state.id, state.fence)
+            .await;
+        cleanup.remove_now().await;
+        sync_live_turn(state, &handles.live_turn, None);
+        return true;
+    };
+    if let Some((turn_id, outcome)) = turn_id.zip(stored) {
+        run_after_turn_hook(handles, &state.id, &turn_id, &outcome).await;
+        handles
+            .events
+            .emit_host(HostEvent::TurnFinished { turn_id, outcome });
         exec.active_mailbox_row = None;
         exec.turn_started_ms = None;
         state.mark_idle(now_epoch_ms());

@@ -68,6 +68,7 @@ Actors, schedules, proactive wakes, plugins, memory, busy messages, commands and
 - [Slash commands are a per-template registry, recognised only where the host says so](runtime.md#slash-commands-are-a-per-template-registry-recognised-only-where-the-host-says-so)
 - [Sessions get an opt-in store-backed notebook](runtime.md#sessions-get-an-opt-in-store-backed-notebook)
 - [Event channels hold only unread events](runtime.md#event-channels-hold-only-unread-events)
+- [A turn has ended only when the store says so](runtime.md#a-turn-has-ended-only-when-the-store-says-so)
 
 ## [Permissions](permissions.md)
 

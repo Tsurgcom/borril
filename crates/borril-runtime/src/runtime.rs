@@ -391,6 +391,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) deleting: StdMutex<HashMap<String, usize>>,
     pub(crate) deleting_agents: StdMutex<HashMap<String, usize>>,
     pub(crate) boot_event_cursor: StdMutex<Option<u64>>,
+    pub(crate) abandoned_leases: crate::actor::AbandonedLeases,
 }
 
 impl RuntimeInner {
@@ -466,6 +467,45 @@ impl RuntimeInner {
             .is_some_and(|answered| answered.interaction_id == interaction_id)
         {
             answers.remove(&key);
+        }
+    }
+
+    /// Sends an answer that a leaving resident did not read to the next one, or forgets it so
+    /// that it can be given again.
+    pub(crate) fn redeliver_answer(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+        interaction_id: String,
+        decision: ResumeDecision,
+        answerer: borril_kernel::Answerer,
+    ) {
+        let rt = self.clone();
+        let instance_id = instance_id.clone();
+        self.tasks.spawn(async move {
+            let sent = rt
+                .send_command_with_retry(&instance_id, |guard| ActorCommand::Resume {
+                    interaction_id: interaction_id.clone(),
+                    decision: decision.clone(),
+                    answerer: answerer.clone(),
+                    _residency_guard: guard,
+                })
+                .await;
+            if let Err(error) = sent {
+                tracing::warn!(
+                    instance_id = %instance_id.canonical(),
+                    %error,
+                    "an answer did not reach its turn; it can be given again"
+                );
+                rt.release_answer(&instance_id, &interaction_id);
+            }
+        });
+    }
+
+    async fn release_abandoned_lease(&self, instance_id: &InstanceId) {
+        if let Some((id, fence)) = self.abandoned_leases.take(instance_id) {
+            self.abandoned_leases
+                .give_back_crashed(&self.store, &id, fence)
+                .await;
         }
     }
 
@@ -568,6 +608,7 @@ impl RuntimeInner {
         instance_id: &InstanceId,
         lease_ms: u64,
     ) -> Result<crate::store::HydratedInstance, StoreError> {
+        self.release_abandoned_lease(instance_id).await;
         crate::store::shared::retry_store_op(|| {
             self.store
                 .claim_and_hydrate(instance_id, &self.boot_id, lease_ms, now_epoch_ms())
@@ -1304,6 +1345,7 @@ impl RuntimeInner {
             reload: reload.clone(),
             timezone: timezone.clone(),
             permission_mode: permission_mode.clone(),
+            abandoned_leases: self.abandoned_leases.clone(),
         };
 
         {
@@ -1539,6 +1581,7 @@ impl BorrilRuntime {
                     deleting: StdMutex::new(HashMap::new()),
                     deleting_agents: StdMutex::new(HashMap::new()),
                     boot_event_cursor: StdMutex::new(None),
+                    abandoned_leases: Default::default(),
                 }
             }),
         };
@@ -2857,15 +2900,21 @@ impl BorrilRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert(before);
+        let abandoned = self.inner.abandoned_leases.all();
+        for id in &abandoned {
+            self.inner.release_abandoned_lease(id).await;
+        }
         let exclusive = self.inner.config_snapshot().exclusive_store;
         let reaped = self
             .inner
             .store
             .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms(), exclusive)
             .await?;
-        if !reaped.is_empty() {
+        let mut recovered: Vec<String> = abandoned.iter().map(InstanceId::canonical).collect();
+        recovered.extend(reaped.iter().cloned());
+        if !recovered.is_empty() {
             self.inner
-                .publish_recovered_proactive_turns(before, &reaped)
+                .publish_recovered_proactive_turns(before, &recovered)
                 .await;
         }
         Ok(reaped)
@@ -4970,6 +5019,80 @@ impl BorrilRuntime {
 
     pub async fn shutdown(&self) {
         let _ = self.shutdown_with_timeout(Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(test)]
+mod late_answer_tests {
+    use super::*;
+    use crate::prelude::*;
+    use borril_providers::ScriptedProvider;
+
+    #[derive(serde::Deserialize, JsonSchema)]
+    struct NoArgs {}
+
+    #[tokio::test]
+    async fn an_answer_sent_to_a_leaving_resident_reaches_its_turn() {
+        let note = tool_fn("write_note", |_: NoArgs, _: ToolCx| async move {
+            Ok::<_, ToolError>("wrote it")
+        })
+        .permission(Permission::Ask);
+        let runtime = BorrilRuntime::builder()
+            .provider(Arc::new(ScriptedProvider::new(
+                "scripted",
+                vec![
+                    ScriptedProvider::tool_calls([("write_note", serde_json::json!({}))]),
+                    ScriptedProvider::text("noted"),
+                ],
+            )))
+            .agent(
+                AgentDef::new("assistant")
+                    .model("scripted/model")
+                    .with_tool(note),
+            )
+            .build()
+            .await
+            .unwrap();
+        let id = InstanceId::new("assistant", "ada");
+        runtime
+            .dispatch(&id, "ask", Value::String("note it".into()), None, None)
+            .await
+            .unwrap();
+        let leaving = runtime.inner.acquire_instance_lock(&id).await;
+        let interaction = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let info = runtime.inspect(&id).await.unwrap();
+                if let Some(interaction) = info.and_then(|info| info.suspended_interaction) {
+                    return interaction;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the turn asks for approval");
+        assert!(runtime.is_resident(&id).await);
+        let turn_id = runtime
+            .resume_with_meta(&id, interaction.interaction_id, ResumeDecision::Approve)
+            .await
+            .unwrap()
+            .turn_id;
+        drop(leaving);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let records = runtime.events_since(&id, 0, 100).await.unwrap();
+                if records.iter().any(|record| {
+                    record.turn_id == turn_id
+                        && matches!(record.event, HostEvent::TurnFinished { .. })
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the answered turn ends");
+        runtime.shutdown().await;
     }
 }
 

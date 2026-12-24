@@ -1855,18 +1855,24 @@ impl ChildLoop {
             } else {
                 "hibernated"
             };
-            let _ = retry_store_op(|| {
+            self.give_back_lease(state.fence, lifecycle).await;
+        }
+        self.progress.emit(result.status.as_str());
+        result
+    }
+
+    async fn give_back_lease(&self, fence: u64, lifecycle: &str) {
+        self.rt
+            .abandoned_leases
+            .give_back(&self.instance_id, fence, || {
                 self.rt.store.release_lease_fenced(
                     &self.instance_id,
-                    state.fence,
+                    fence,
                     lifecycle,
                     now_epoch_ms(),
                 )
             })
             .await;
-        }
-        self.progress.emit(result.status.as_str());
-        result
     }
 
     async fn drive_with(&mut self, state: &mut InstanceState) -> SubagentResult {
@@ -1876,15 +1882,7 @@ impl ChildLoop {
                 Some(snapshot) => {
                     self.turn_id = snapshot.turn_id.clone();
                     let interaction = snapshot.interaction.clone();
-                    let _ = retry_store_op(|| {
-                        self.rt.store.release_lease_fenced(
-                            &self.instance_id,
-                            state.fence,
-                            "suspended",
-                            now_epoch_ms(),
-                        )
-                    })
-                    .await;
+                    self.give_back_lease(state.fence, "suspended").await;
                     self.holding_lease = false;
                     let effects = match self.resume_after_decision(state, interaction).await {
                         Ok(effects) => effects,

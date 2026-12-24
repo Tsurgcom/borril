@@ -133,3 +133,13 @@ An accepted steer is persisted, fenced by the lease, before the client hears tha
 **Consequences.** Capacity and lag behaviour are unchanged: a subscriber that falls behind is told how many events it missed. A send takes a short lock. `EventBus` and `EventSubscription` expose `borril_runtime::event_channel` types instead of Tokio's.
 
 **Code.** [crates/borril-runtime/src/event_channel.rs](../../crates/borril-runtime/src/event_channel.rs), [crates/borril-runtime/src/watch.rs](../../crates/borril-runtime/src/watch.rs)
+
+## A turn has ended only when the store says so
+
+**Decision.** A turn's end is announced after it is stored, never instead. When the store refuses a write during a turn, the runtime tries to store the turn as failed. If that fails too, it announces nothing and gives the lease back under crash rules, so the turn resumes, runs again or ends with `RecoveryRequired` as it would after a crash. A lease whose release also fails is remembered, and the recovery sweep releases it once the store works. An answer to an approval counts as given only once it is stored: when storing it fails, or it reaches a session that is unloading, it goes to the next load or can be given again.
+
+**Why.** A host that was told a turn failed may retry the work, and the same turn running again after that repeats it. A lease nobody owns and nobody releases stops the session until it expires. A remembered answer that was never stored blocked its approval until the process restarted.
+
+**Consequences.** During a store outage a turn's stream can end without an outcome, and the outcome arrives as an event when recovery stores it.
+
+**Code.** [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/tests/it/store_outage.rs](../../crates/borril-runtime/tests/it/store_outage.rs)
