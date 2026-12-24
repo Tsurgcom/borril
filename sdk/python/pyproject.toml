@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "borril"
-version = "0.4.0"
+version = "0.4.1"
 description = "Embed durable AI agents in your Python application, with typed tools and sessions that survive restarts"
 readme = "README.md"
 requires-python = ">=3.10"

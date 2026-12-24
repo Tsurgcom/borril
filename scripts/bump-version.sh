@@ -43,7 +43,7 @@ for path in (Path("Cargo.lock"), Path("sdk/python/uv.lock")):
     update(path, rf'^(name = "borril[a-z-]*"\nversion = "){version}(?=")', new)
 
 for path in [Path("README.md"), *Path("website/content/docs").rglob("*.mdx"), *Path("skills/borril").rglob("*.md")]:
-    update(path, rf'(borrild? |"(?:borril_)?version":\s*"){version}\b', new, required=False)
+    update(path, rf'(borrild? |borril SDK |"(?:borril_)?version":\s*"){version}\b', new, required=False)
     update(path, rf'(--release v|such as `v|Borril v|--help` \(v|ghcr\.io/tsurgcom/borrild:|tagged `|releases/download/v|borril-(?=\d+\.\d+\.\d+-py3-none-any\.whl)|--tag v|tag = "v|borril==){version}(?![.\w])',
            new, required=False)
 
