@@ -8226,7 +8226,8 @@ mod tests {
             let mut cursor = 1;
             let page = replay.page(&mut cursor, false, catching_up).await;
             assert!(page == OutboxPage::Finished);
-            let WireFrame::Notification { method, params } = reliable_rx.recv().await.unwrap().frame
+            let WireFrame::Notification { method, params } =
+                reliable_rx.recv().await.unwrap().frame
             else {
                 panic!("expected a notification");
             };

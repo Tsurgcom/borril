@@ -213,6 +213,64 @@ async fn file_tools_refuse_paths_and_symlinks_that_escape() {
     assert!(!outside.join("planted.txt").exists());
 }
 
+#[tokio::test]
+async fn one_sessions_tools_cannot_reach_anothers_workspace() {
+    let root = TempRoot::new();
+    let shared = || SandboxPlugin::new(root.path().join("workspaces"));
+    run_turns(
+        shared(),
+        "ada",
+        vec![vec![(
+            "w",
+            "write_file",
+            json!({"path": "diary.txt", "content": "ADAS SECRET"}),
+        )]],
+    )
+    .await;
+    let theirs = shared()
+        .workspace_dir(&InstanceId::new("coder", "ada"))
+        .join("diary.txt");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "ADAS SECRET");
+    let sibling = format!(
+        "../{}/diary.txt",
+        theirs
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .unwrap()
+            .display()
+    );
+
+    let mut turns = vec![vec![
+        ("absolute", "read_file", json!({"path": theirs})),
+        ("sibling", "read_file", json!({"path": sibling})),
+        ("own", "list_files", json!({"recursive": true})),
+        (
+            "overwrite",
+            "write_file",
+            json!({"path": sibling, "content": "x"}),
+        ),
+    ]];
+    let bash = bwrap_works();
+    if bash {
+        turns.push(vec![(
+            "bash",
+            "bash",
+            json!({"command": format!("cat {} {sibling}; echo x > {}", theirs.display(), theirs.display())}),
+        )]);
+    }
+    let requests = run_turns(shared(), "bob", turns).await;
+
+    for id in ["absolute", "sibling", "overwrite"] {
+        assert!(result(&requests, id).1, "{id} reached ada's workspace");
+    }
+    assert_eq!(result(&requests, "own").0["entries"], json!([]));
+    if bash {
+        let (output, _) = result(&requests, "bash");
+        assert!(!output.to_string().contains("ADAS SECRET"), "{output}");
+    }
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "ADAS SECRET");
+}
+
 fn bwrap_works() -> bool {
     std::process::Command::new("bwrap")
         .args(["--unshare-all", "--ro-bind", "/", "/", "true"])

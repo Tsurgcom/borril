@@ -1580,3 +1580,90 @@ async fn read_artifact_supports_regex_query_and_tail_bytes() {
     assert!(combo_err, "combining byte_offset and tail_bytes must fail");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn one_sessions_tools_cannot_reach_anothers_artifacts_or_notebook() {
+    let read_artifact = |call: &'static str, artifact: &str| {
+        (call, "read_artifact", json!({ "artifact_id": artifact }))
+    };
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[(
+                "w",
+                "write",
+                json!({ "path": "diary.md", "content": "ADAS SECRET\n" }),
+            )])),
+            ScriptedTurn::Immediate(done("noted")),
+            ScriptedTurn::Immediate(calls(&[
+                read_artifact("by_id", "art_ada"),
+                read_artifact("by_bookmark", "ada-report"),
+                read_artifact("unknown", "art_nobody"),
+                ("read", "read", json!({ "path": "diary.md" })),
+                ("list", "list", json!({ "depth": 2 })),
+                ("grep", "grep", json!({ "pattern": "SECRET" })),
+            ])),
+            ScriptedTurn::Immediate(done("found nothing")),
+        ],
+    ));
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("assistant")
+                .model("mock/m1")
+                .notebook(NotebookConfig::default())
+                .tools([borril_runtime::builtins::READ_ARTIFACT_TOOL]),
+        )
+        .build()
+        .await
+        .unwrap();
+    let ada = rt.session("assistant", "ada");
+    ada.run("write it down").await.unwrap();
+    borril_runtime::BorrilStore::store_artifact(
+        store.as_ref(),
+        &borril_runtime::store::ArtifactRecord {
+            artifact_id: "art_ada".into(),
+            instance_id: ada.instance_id().canonical(),
+            turn_id: "t0".into(),
+            bookmark_key: Some("ada-report".into()),
+            content_type: "text/plain".into(),
+            byte_len: 11,
+            sha256: "00".into(),
+            content: "ADAS SECRET".into(),
+            created_at_ms: 1,
+            trusted: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    rt.session("assistant", "bob")
+        .run("look around")
+        .await
+        .unwrap();
+
+    let requests = &provider.seen_requests()[3..];
+    let (unknown, is_error) = tool_result(requests, "unknown");
+    assert!(is_error);
+    for (call, name) in [("by_id", "art_ada"), ("by_bookmark", "ada-report")] {
+        let (denied, is_error) = tool_result(requests, call);
+        assert!(is_error);
+        assert_eq!(
+            denied.to_string().replace(name, "art_nobody"),
+            unknown.to_string(),
+            "the answer tells that {name} exists"
+        );
+    }
+    for call in ["read", "list", "grep"] {
+        let (seen, _) = tool_result(requests, call);
+        assert!(!seen.to_string().contains("ADAS SECRET"), "{call}: {seen}");
+        assert!(
+            call == "read" || !seen.to_string().contains("diary"),
+            "{seen}"
+        );
+    }
+    assert!(tool_result(requests, "read").1);
+    rt.shutdown().await;
+}

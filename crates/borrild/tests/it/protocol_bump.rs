@@ -656,6 +656,48 @@ async fn artifact_get_is_refused_for_another_keys_artifact() {
 }
 
 #[tokio::test]
+async fn a_scoped_client_cannot_answer_or_cancel_another_keys_turn_through_its_own_session() {
+    let (sock, shutdown, mut host) = daemon(vec![answer("hi"), pay(), answer("paid")]).await;
+    dispatch(&mut host, "alice", "hi").await;
+    finished(&mut host, "alice", 1).await;
+    let turn = dispatch(&mut host, "bob", "pay").await;
+    let interaction = suspended(&mut host, "bob").await;
+    let mut alice = Conn::open(&sock, json!({"scope": {"keys": ["alice"]}})).await;
+
+    for (method, params) in [
+        (
+            "instance.resume",
+            json!({"instance_id": inst("bob"), "interaction_id": interaction, "decision": {"kind": "approve"}}),
+        ),
+        (
+            "instance.cancel",
+            json!({"instance_id": inst("bob"), "turn_id": turn}),
+        ),
+    ] {
+        let err = alice.rpc(method, params).await.unwrap_err();
+        assert_eq!(err.code, OUT_OF_SCOPE_CODE, "{method}: {err:?}");
+    }
+    let err = alice
+        .rpc(
+            "instance.resume",
+            json!({"instance_id": inst("alice"), "interaction_id": interaction, "decision": {"kind": "approve"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INTERACTION_NOT_PENDING_CODE, "{err:?}");
+    let cancelled = alice
+        .rpc(
+            "instance.cancel",
+            json!({"instance_id": inst("alice"), "turn_id": turn}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled["cancelled"], false);
+    assert_eq!(suspended(&mut host, "bob").await, interaction);
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn a_scope_is_refused_below_0_16_and_echoed_from_it() {
     let (sock, shutdown, _host) = daemon(vec![]).await;
     let (_, old) = Conn::hello(

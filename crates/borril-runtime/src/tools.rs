@@ -762,17 +762,14 @@ impl ToolHandler for BorrilReadArtifactHandler {
             }
             Err(e) => Err(e),
         };
-        match loaded {
+        let owned = loaded.map(|found| {
+            found.filter(|art| {
+                art.instance_id == ctx.instance_id.canonical()
+                    || art.instance_id == ctx.root_instance_id.canonical()
+            })
+        });
+        match owned {
             Ok(Some(art)) => {
-                if art.instance_id != ctx.instance_id.canonical()
-                    && art.instance_id != ctx.root_instance_id.canonical()
-                {
-                    return ToolExecutionOutcome::Error {
-                        message: format!(
-                            "artifact '{artifact_id}' does not belong to this instance"
-                        ),
-                    };
-                }
                 let total = art.content.len();
                 let out = if let Some(q) = query {
                     let (matches_text, match_count, truncated) = match search_artifact_content(
