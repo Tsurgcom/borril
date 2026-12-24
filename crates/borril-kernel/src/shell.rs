@@ -142,6 +142,7 @@ enum Join {
 #[derive(Debug, Default)]
 struct Part {
     words: Vec<String>,
+    text: Vec<String>,
     outputs: Vec<String>,
     inputs: Vec<String>,
     join: Join,
@@ -155,32 +156,113 @@ enum Target {
     In,
 }
 
+struct Source {
+    chars: Vec<char>,
+    at: usize,
+}
+
+impl Source {
+    fn raw(&mut self) -> Option<char> {
+        let c = self.chars.get(self.at).copied()?;
+        self.at += 1;
+        Some(c)
+    }
+
+    fn peek(&mut self) -> Option<char> {
+        while self.chars[self.at..].starts_with(&['\\', '\n']) {
+            self.at += 2;
+        }
+        self.chars.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        self.peek()?;
+        self.raw()
+    }
+
+    fn at_word_end(&mut self) -> bool {
+        self.peek()
+            .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')'))
+    }
+
+    fn take_descriptor(&mut self) -> bool {
+        self.peek();
+        let start = self.at;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.at += 1;
+        }
+        if self.at > start && self.at_word_end() {
+            return true;
+        }
+        self.at = start;
+        false
+    }
+
+    fn take_dash(&mut self) -> bool {
+        self.peek();
+        let start = self.at;
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.at += 1;
+        }
+        if self.peek() == Some('-') {
+            self.at += 1;
+            return true;
+        }
+        self.at = start;
+        false
+    }
+}
+
 struct Parser {
     parts: Vec<Part>,
     part: Part,
     word: String,
     in_word: bool,
+    quoted: bool,
     vouched: bool,
+    operator: String,
     target: Option<Target>,
 }
 
 impl Parser {
     fn end_word(&mut self) {
+        self.quoted = false;
         if !self.in_word {
             return;
         }
         let word = std::mem::take(&mut self.word);
         self.in_word = false;
-        match self.target.take() {
-            Some(Target::Out) => {
-                if word != "/dev/null" {
-                    self.vouched = false;
-                }
-                self.part.outputs.push(word);
-            }
-            Some(Target::In) => self.part.inputs.push(word),
-            None => self.part.words.push(word),
+        let Some(target) = self.target.take() else {
+            self.part.text.push(word.clone());
+            self.part.words.push(word);
+            return;
+        };
+        let harmless = matches!(target, Target::Out) && word == "/dev/null";
+        if !harmless {
+            self.vouched = false;
+            self.part.text.push(format!("{}{word}", self.operator));
         }
+        match target {
+            Target::Out => self.part.outputs.push(word),
+            Target::In => self.part.inputs.push(word),
+        }
+    }
+
+    fn start_redirect(&mut self) -> String {
+        let mut descriptor = String::new();
+        let digits = self.word.chars().all(|c| c.is_ascii_digit());
+        if self.in_word && !self.quoted && digits && self.target.is_none() {
+            descriptor = std::mem::take(&mut self.word);
+            self.in_word = false;
+            if descriptor.len() > 1 {
+                self.vouched = false;
+            }
+        }
+        self.end_word();
+        if self.target.is_some() {
+            self.vouched = false;
+        }
+        descriptor
     }
 
     fn end_part(&mut self, next: Join) {
@@ -189,8 +271,7 @@ impl Parser {
             self.vouched = false;
         }
         if let Some(first) = self.part.words.first()
-            && first.contains('=')
-            && !first.starts_with('=')
+            && (first.contains([' ', '\t', '\n']) || first.contains('=') && !first.starts_with('='))
         {
             self.vouched = false;
         }
@@ -222,109 +303,104 @@ fn parse(command: &str) -> Parsed {
         part: Part::default(),
         word: String::new(),
         in_word: false,
+        quoted: false,
         vouched: true,
+        operator: String::new(),
         target: None,
     };
-    let mut chars = command.chars().peekable();
+    let mut chars = Source {
+        chars: command.chars().collect(),
+        at: 0,
+    };
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
                 p.in_word = true;
-                let mut closed = false;
-                for d in chars.by_ref() {
-                    if d == '\'' {
-                        closed = true;
-                        break;
+                p.quoted = true;
+                loop {
+                    match chars.raw() {
+                        Some('\'') => break,
+                        Some(d) => p.word.push(d),
+                        None => {
+                            p.vouched = false;
+                            break;
+                        }
                     }
-                    p.word.push(d);
-                }
-                if !closed {
-                    p.vouched = false;
                 }
             }
             '"' => {
                 p.in_word = true;
-                let mut closed = false;
-                while let Some(d) = chars.next() {
-                    match d {
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        '$' | '`' => {
+                p.quoted = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some(d @ ('$' | '`')) => {
                             p.vouched = false;
                             p.word.push(d);
                         }
-                        '\\' => {
-                            if let Some(e) = chars.next()
-                                && e != '\n'
-                            {
-                                p.word.push(e);
+                        Some('\\') => {
+                            let escaped = chars.raw();
+                            if !matches!(escaped, Some('$' | '`' | '"' | '\\')) {
+                                p.word.push('\\');
                             }
+                            p.word.extend(escaped);
                         }
-                        _ => p.word.push(d),
+                        Some(d) => p.word.push(d),
+                        None => {
+                            p.vouched = false;
+                            break;
+                        }
                     }
                 }
-                if !closed {
-                    p.vouched = false;
+            }
+            '\\' => {
+                p.in_word = true;
+                p.quoted = true;
+                match chars.raw() {
+                    Some(e) => p.word.push(e),
+                    None => p.vouched = false,
                 }
             }
-            '\\' => match chars.next() {
-                Some('\n') => {}
-                None => p.in_word = true,
-                Some(e) => {
-                    p.in_word = true;
-                    p.word.push(e);
-                }
-            },
-            '$' | '`' | '(' | ')' | '{' | '}' => {
+            '$' | '`' | '(' | ')' | '{' | '}' | '\0' => {
                 p.vouched = false;
                 p.in_word = true;
                 p.word.push(c);
             }
             '<' => {
+                p.vouched = false;
                 if matches!(chars.peek(), Some('(') | Some('<')) {
-                    p.vouched = false;
                     p.in_word = true;
                     p.word.push(c);
                     continue;
                 }
-                if p.in_word && p.word.chars().all(|d| d.is_ascii_digit()) {
-                    p.word.clear();
-                    p.in_word = false;
-                } else {
-                    p.end_word();
-                }
-                p.vouched = false;
+                p.start_redirect();
+                p.operator = "<".into();
                 p.target = Some(Target::In);
             }
             '>' => {
-                if p.in_word && p.word.chars().all(|d| d.is_ascii_digit()) {
-                    p.word.clear();
-                    p.in_word = false;
-                } else {
-                    p.end_word();
+                let descriptor = p.start_redirect();
+                p.operator = format!("{descriptor}>");
+                let special = matches!(chars.peek(), Some('>') | Some('|'));
+                if special {
+                    p.operator.extend(chars.next());
                 }
-                if matches!(chars.peek(), Some('>') | Some('|')) {
-                    chars.next();
-                }
-                if chars.peek() == Some(&'(') {
+                if chars.peek() == Some('(') {
                     p.vouched = false;
                     p.in_word = true;
                     p.word.push('>');
                     continue;
                 }
-                if chars.peek() == Some(&'&') {
-                    chars.next();
-                    let mut dup = false;
-                    while chars
-                        .peek()
-                        .is_some_and(|d| d.is_ascii_digit() || *d == '-')
-                    {
-                        chars.next();
-                        dup = true;
+                if chars.peek() == Some('&') {
+                    p.operator.extend(chars.next());
+                    if special {
+                        p.vouched = false;
                     }
-                    if dup {
+                    let spaced = matches!(chars.peek(), Some(' ' | '\t'));
+                    if chars.take_dash() {
+                        p.vouched &= !spaced && chars.at_word_end();
+                        continue;
+                    }
+                    if chars.take_descriptor() {
                         continue;
                     }
                 }
@@ -333,10 +409,14 @@ fn parse(command: &str) -> Parsed {
             '&' => match chars.peek() {
                 Some('>') => {
                     chars.next();
-                    if chars.peek() == Some(&'>') {
-                        chars.next();
-                    }
                     p.end_word();
+                    if p.target.is_some() {
+                        p.vouched = false;
+                    }
+                    p.operator = "&>".into();
+                    if chars.peek() == Some('>') {
+                        p.operator.extend(chars.next());
+                    }
                     p.target = Some(Target::Out);
                     p.part.background_in_sh = true;
                 }
@@ -362,11 +442,7 @@ fn parse(command: &str) -> Parsed {
             }
             ';' | '\n' => p.end_part(Join::Next),
             '#' if !p.in_word => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
-                        break;
-                    }
-                }
+                while chars.raw().is_some_and(|d| d != '\n') {}
                 p.end_part(Join::Next);
             }
             ' ' | '\t' => p.end_word(),
@@ -381,6 +457,26 @@ fn parse(command: &str) -> Parsed {
         parts: p.parts,
         vouched: p.vouched,
     }
+}
+
+/// Splits a shell command into its simple commands, each as its words joined by one space,
+/// and says whether the split can be trusted.
+///
+/// The split is not trusted when the command uses substitutions, expansions, redirections
+/// other than to `/dev/null` or between output streams, subshells, braces, here-documents or
+/// leading variable assignments, names a program with a blank in it, or has an unclosed quote.
+pub fn split_command(command: &str) -> (Vec<String>, bool) {
+    let parsed = parse(command);
+    let mut parts: Vec<String> = parsed
+        .parts
+        .iter()
+        .filter(|part| !part.text.is_empty())
+        .map(|part| part.text.join(" "))
+        .collect();
+    if parts.is_empty() {
+        parts.push(String::new());
+    }
+    (parts, parsed.vouched)
 }
 
 fn loosened(command: &str) -> String {
@@ -2611,7 +2707,7 @@ mod tests {
             let command = format!("echo a{blank}#; git push origin main");
             let found = class(&command, false);
             assert!(!found.safe && found.floor.is_some(), "{command:?}");
-            let (parts, _) = crate::rules::split_command(&command);
+            let (parts, _) = split_command(&command);
             assert_eq!(parts.len(), 2, "{command:?}");
         }
     }
@@ -2962,6 +3058,82 @@ mod tests {
             "cd src; touch x",
         ] {
             assert_eq!(class(command, true).floor, None, "{command}");
+        }
+    }
+
+    #[test]
+    fn words_are_read_exactly_as_bash_reads_them() {
+        for command in [
+            "echo evil >&001_init.sql",
+            "echo x >&2x",
+            "echo x >&-x",
+            "echo x >&2-",
+            "echo x >&2#x",
+            "echo x >&2\\\nx",
+            "echo x >>&2",
+            "echo x 12>/dev/null",
+            "git branch '1'>/dev/null",
+            "git branch \\2>/dev/null",
+            "git branch 99>/dev/null",
+            "git branch \"\">/dev/null",
+            "echo x\\",
+            "'ls x'",
+        ] {
+            assert!(!class(command, true).safe, "{command:?}");
+        }
+        for command in [
+            "echo x >&2",
+            "echo x>&2;ls",
+            "echo x >&2|cat",
+            "ls 2>&1 | head -3",
+            "ls 2>&-",
+            "ls 2>/dev/null 1>&2",
+            "ls &>/dev/null",
+            "ls \\\n src",
+        ] {
+            assert!(class(command, false).safe, "{command:?}");
+        }
+        let words = |command: &str| {
+            parse(command)
+                .parts
+                .iter()
+                .map(|part| part.words.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words("a \"b\\c\\\\d\\\"e\""), [["a", "b\\c\\d\"e"]]);
+        assert_eq!(words("a '1'>/dev/null"), [["a", "1"]]);
+        assert_eq!(words("a 1>/dev/null"), [["a"]]);
+        assert_eq!(words("a \"\""), [["a", ""]]);
+        assert_eq!(words("a \\\\\nb"), [vec!["a", "\\"], vec!["b"]]);
+        assert_eq!(
+            class("cd .. &\\\n& cat .ssh/id_rsa", false).reads,
+            ["/home/me/.ssh/id_rsa"]
+        );
+    }
+
+    #[test]
+    fn a_redirect_split_over_two_lines_is_still_a_redirect() {
+        for command in [
+            "echo x >&\\\n build.rs",
+            "cat a >&\\\n src/main.rs",
+            "echo a 2>&\\\n f",
+            "echo a >\\\n&\\\n\\\n f",
+            "echo a >&\\\n1f",
+            "echo a >\\\n f",
+            "echo a &\\\n>\\\n f",
+        ] {
+            assert!(!class(command, true).safe, "{command:?}");
+            let (_, vouched) = split_command(command);
+            assert!(!vouched, "{command:?}");
+        }
+        for command in [
+            "echo 'x=1' >&\\\n .borril/config.toml",
+            "git log -1 >&\\\n ~/.bashrc",
+        ] {
+            assert!(class(command, true).floor.is_some(), "{command:?}");
+        }
+        for command in ["ls 2>&\\\n1", "ls 2>\\\n&1", "ls >&\\\n2 | head -3"] {
+            assert!(class(command, false).safe, "{command:?}");
         }
     }
 

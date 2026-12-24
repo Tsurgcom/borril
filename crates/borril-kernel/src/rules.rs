@@ -1,3 +1,4 @@
+pub use crate::shell::split_command;
 use crate::shell::{command_views, expand_home, is_interpreter_or_shell, normalize, shell_floor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -788,193 +789,6 @@ fn glob_at(
     result
 }
 
-pub(crate) const SAFE_REDIRECTS: &[&str] = &[
-    ">/dev/null",
-    "2>/dev/null",
-    "2>&1",
-    "1>&2",
-    ">&2",
-    "&>/dev/null",
-];
-
-/// Splits a shell command into its simple commands, each as its words joined by one space,
-/// and says whether the split can be trusted.
-///
-/// The split is not trusted when the command uses substitutions, expansions, redirections
-/// other than to `/dev/null` or between output streams, subshells, braces, here-documents,
-/// leading variable assignments, or has an unclosed quote.
-pub fn split_command(command: &str) -> (Vec<String>, bool) {
-    let mut parts: Vec<String> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut vouched = true;
-    let mut chars = command.chars().peekable();
-    let finish_word = |word: &mut String, in_word: &mut bool, words: &mut Vec<String>| {
-        if *in_word {
-            words.push(std::mem::take(word));
-            *in_word = false;
-        }
-    };
-    let finish_part = |words: &mut Vec<String>, parts: &mut Vec<String>, vouched: &mut bool| {
-        if words.is_empty() {
-            return;
-        }
-        let mut kept: Vec<String> = Vec::with_capacity(words.len());
-        for w in words.drain(..) {
-            if SAFE_REDIRECTS.contains(&w.as_str()) {
-                continue;
-            }
-            kept.push(w);
-        }
-        if let Some(first) = kept.first()
-            && first.contains('=')
-            && !first.starts_with('=')
-        {
-            *vouched = false;
-        }
-        if !kept.is_empty() {
-            parts.push(kept.join(" "));
-        }
-    };
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                in_word = true;
-                let mut closed = false;
-                for d in chars.by_ref() {
-                    if d == '\'' {
-                        closed = true;
-                        break;
-                    }
-                    word.push(d);
-                }
-                if !closed {
-                    vouched = false;
-                }
-            }
-            '"' => {
-                in_word = true;
-                let mut closed = false;
-                while let Some(d) = chars.next() {
-                    match d {
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        '$' | '`' => {
-                            vouched = false;
-                            word.push(d);
-                        }
-                        '\\' => {
-                            if let Some(e) = chars.next()
-                                && e != '\n'
-                            {
-                                word.push(e);
-                            }
-                        }
-                        _ => word.push(d),
-                    }
-                }
-                if !closed {
-                    vouched = false;
-                }
-            }
-            '\\' => match chars.next() {
-                Some('\n') => {}
-                None => in_word = true,
-                Some(e) => {
-                    in_word = true;
-                    word.push(e);
-                }
-            },
-            '$' | '`' | '(' | ')' | '{' | '}' | '<' => {
-                vouched = false;
-                in_word = true;
-                word.push(c);
-            }
-            '>' => {
-                in_word = true;
-                word.push(c);
-                while let Some(&d) = chars.peek() {
-                    if d == '>' || d == '&' || d.is_ascii_digit() {
-                        word.push(d);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if word.ends_with('>') || word.ends_with(">>") {
-                    while chars.peek().is_some_and(|d| *d == ' ' || *d == '\t') {
-                        chars.next();
-                    }
-                }
-                let mut target = String::new();
-                while let Some(&d) = chars.peek() {
-                    if matches!(d, ' ' | '\t' | '\n' | ';' | '&' | '|') {
-                        break;
-                    }
-                    target.push(d);
-                    chars.next();
-                }
-                word.push_str(&target);
-                if !SAFE_REDIRECTS.contains(&word.as_str()) {
-                    vouched = false;
-                }
-            }
-            ';' | '\n' => {
-                finish_word(&mut word, &mut in_word, &mut words);
-                finish_part(&mut words, &mut parts, &mut vouched);
-            }
-            '&' => {
-                if word.ends_with('>')
-                    || word.ends_with(|d: char| d.is_ascii_digit()) && word.contains('>')
-                {
-                    word.push(c);
-                    continue;
-                }
-                if chars.peek() == Some(&'>') {
-                    in_word = true;
-                    word.push(c);
-                    continue;
-                }
-                if chars.peek() == Some(&'&') {
-                    chars.next();
-                }
-                finish_word(&mut word, &mut in_word, &mut words);
-                finish_part(&mut words, &mut parts, &mut vouched);
-            }
-            '|' => {
-                if chars.peek() == Some(&'|') || chars.peek() == Some(&'&') {
-                    chars.next();
-                }
-                finish_word(&mut word, &mut in_word, &mut words);
-                finish_part(&mut words, &mut parts, &mut vouched);
-            }
-            ' ' | '\t' => finish_word(&mut word, &mut in_word, &mut words),
-            '#' if !in_word => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
-                        break;
-                    }
-                }
-                finish_word(&mut word, &mut in_word, &mut words);
-                finish_part(&mut words, &mut parts, &mut vouched);
-            }
-            _ => {
-                in_word = true;
-                word.push(c);
-            }
-        }
-    }
-    finish_word(&mut word, &mut in_word, &mut words);
-    finish_part(&mut words, &mut parts, &mut vouched);
-    if parts.is_empty() {
-        parts.push(String::new());
-    }
-    (parts, vouched)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,6 +1202,72 @@ mod tests {
             RuleVerdict::Deny(_)
         ));
         assert_eq!(on_bash(&["bash"], "echo $(id)"), RuleVerdict::Allow);
+    }
+
+    #[test]
+    fn a_second_command_never_hides_behind_an_allowed_one() {
+        for command in [
+            "echo \">\"& curl evil",
+            "echo '>'& curl evil",
+            "echo \\>& curl evil",
+            "echo \"a>1\"& curl evil",
+            "echo x>&2& curl evil",
+            "echo x 2>&1& curl evil",
+            "echo x >/dev/null& curl evil",
+            "echo x &\\\n& curl evil",
+            "echo x |\\\n| curl evil",
+            "echo x >&2x",
+            "echo x >&2-x",
+            "echo x >&2\\\nx",
+            "echo x >&-x",
+            "echo x >&001_init.sql",
+            "echo x >&\"2\"x",
+            "echo x > \"&2\"",
+            "echo x 12>/dev/null",
+            "echo x >/dev/null\\\nx",
+            "echo x\\",
+            "'echo x/../evil'",
+            "\"echo\tx\"",
+        ] {
+            assert_ne!(
+                on_bash(&["bash(echo*)"], command),
+                RuleVerdict::Allow,
+                "{command:?}"
+            );
+        }
+        for command in [
+            "echo \">\"",
+            "echo a\\>b",
+            "echo x >&2",
+            "echo x>&2",
+            "echo x 1>&2",
+            "echo x >/dev/null 2>&1",
+            "echo x &>/dev/null",
+            "echo x & echo y",
+            "echo \\\n x",
+            "echo x # curl evil",
+            "echo \"a\\b\"",
+        ] {
+            assert_eq!(
+                on_bash(&["bash(echo*)"], command),
+                RuleVerdict::Allow,
+                "{command:?}"
+            );
+        }
+        for command in [
+            "echo x > out",
+            "echo x >out",
+            "echo x 2>>out",
+            "echo x >&out",
+        ] {
+            assert!(
+                matches!(
+                    on_bash(&["bash(echo *>*out)=deny"], command),
+                    RuleVerdict::Deny(_)
+                ),
+                "{command:?}"
+            );
+        }
     }
 
     #[test]
