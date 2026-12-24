@@ -380,10 +380,16 @@ impl PeerRpcHub {
             .filter(|(_, conn)| !conn.closed.load(Ordering::Acquire))
             .map(|(&cid, _)| cid)
             .collect();
-        let chosen = self
-            .pools()
-            .choose(pool, &live, needs)
-            .ok_or_else(RpcError::host_disconnected)?;
+        let chosen = {
+            let mut pools = self.pools();
+            match pools.choose(pool, &live, needs) {
+                Some(chosen) => chosen,
+                None if pools.is_serving(pool, &live) => {
+                    return Err(RpcError::not_in_pool(pool, needs));
+                }
+                None => return Err(RpcError::host_disconnected()),
+            }
+        };
         let load = Arc::new(PoolLoad::new(self.pools.clone(), chosen));
         let mut peer = peers
             .get(&chosen)

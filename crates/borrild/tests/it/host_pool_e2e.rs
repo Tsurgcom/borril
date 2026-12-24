@@ -537,6 +537,54 @@ async fn a_member_with_a_different_tool_set_is_refused_unless_it_takes_over() {
 }
 
 #[tokio::test]
+async fn a_tool_only_a_departed_release_had_is_never_sent_to_an_old_worker() {
+    let mut refund = tool_call("r1");
+    if let ProviderEvent::ToolCallReady { name, .. } = &mut refund[0] {
+        *name = "refund".into();
+    }
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![refund, tool_call("w1"), text("done")],
+    ));
+    let (shutdown, sock) = start(provider).await;
+    let (calls_tx, mut calls) = mpsc::unbounded_channel();
+    let mut old = join(&sock, 0, &[], &calls_tx).await;
+    let mut deploy = Conn::open(
+        &sock,
+        json!({"role": "host", "pool": "web", "takeover": true}),
+    )
+    .await
+    .unwrap();
+    deploy.register(&["work", "refund"]).await.unwrap();
+    drop(deploy);
+
+    let mut client = Conn::open(&sock, json!({"role": "client"})).await.unwrap();
+    for _ in 0..500 {
+        let stats = client.rpc("daemon.stats", json!({})).await.unwrap();
+        if stats["host_pools"][0]["members"].as_array().unwrap().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let turns = run_turn(&mut client, "shop:ana").await;
+    let call = take_calls(&mut calls, 1).await.remove(0);
+    assert!(call.call_id.ends_with("::w1"), "{}", call.call_id);
+    old.reply(&call).await;
+    all_completed(&mut client, turns).await;
+    let page = client
+        .rpc("instance.history", json!({"instance_id": "shop:ana"}))
+        .await
+        .unwrap();
+    assert!(
+        page.to_string()
+            .contains("no connected member of host pool 'web' serves the current tool 'refund'"),
+        "{page}"
+    );
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
 async fn a_pool_and_a_lone_host_never_share_a_daemon_silently() {
     let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
     let (shutdown, sock) = start(provider).await;

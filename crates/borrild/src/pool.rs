@@ -15,7 +15,7 @@ pub enum PoolItem {
 }
 
 impl PoolItem {
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Tool(name) => format!("tool '{name}'"),
             Self::Template(id) => format!("agent '{id}'"),
@@ -125,6 +125,7 @@ impl HostPools {
                 Some((_, def)) => {
                     definitions.insert(item, Arc::clone(def));
                 }
+                None if matches!(item, PoolItem::Tool(_)) => {}
                 None => {
                     definitions.remove(&item);
                 }
@@ -300,6 +301,13 @@ impl HostPools {
         *turn = turn.wrapping_add(1);
         *self.in_flight.entry(chosen).or_insert(0) += 1;
         Some(chosen)
+    }
+
+    /// Whether a member of `pool` that is among `live` takes calls at all.
+    pub fn is_serving(&self, pool: &str, live: &BTreeSet<u64>) -> bool {
+        self.members
+            .iter()
+            .any(|(cid, m)| m.pool == pool && m.ready && !m.refused && live.contains(cid))
     }
 
     fn release(&mut self, conn_id: u64) {

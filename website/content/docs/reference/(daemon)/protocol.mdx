@@ -1227,7 +1227,7 @@ If the host connection closes while callbacks are pending, they fail with `-3200
 | `-32601` | Method not found | Unknown method. |
 | `-32602` | Invalid params | Params are missing, mistyped, or unknown on a strict method. |
 | `-32603` | Internal error | The runtime or the store failed. |
-| `-32001` | Host disconnected | The host connection closed before it answered a callback, or there is no host. |
+| `-32001` | Host disconnected | The host connection closed before it answered a callback, there is no host, or no member of the [host pool](#host-pools) serves the tool. |
 | `-32002` | Validation | The request is understood but refused: a bad value, an unknown agent, a role that may not call the method, or an unsupported version. |
 | `-32003` | Response too large | The response would exceed 16 MiB. |
 | `-32004` | Unauthorized | A method before `host.hello`, a role above what the socket allows, or a TCP connection without the right `auth_token`. |

@@ -136,6 +136,17 @@ impl RpcError {
         }
     }
 
+    pub(crate) fn not_in_pool(pool: &str, needs: &[crate::pool::PoolItem]) -> Self {
+        let needed: Vec<String> = needs.iter().map(|item| item.label()).collect();
+        Self {
+            message: format!(
+                "no connected member of host pool '{pool}' serves the current {}",
+                needed.join(" and ")
+            ),
+            ..Self::host_disconnected()
+        }
+    }
+
     pub fn validation(msg: impl Into<String>) -> Self {
         Self {
             code: -32002,

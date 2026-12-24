@@ -39,6 +39,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Cancelling a queued message no longer cancels the hooks of the turn that runs before it, and whoever follows the queued message gets `turn.failed` with `Cancelled` instead of waiting for a turn that never starts.
 - Following a turn that waited for an approval and was answered goes on to its real end. It used to stop at the old suspension, or wait forever when it was followed again by its idempotency key.
 - `api_key` works for `llama_cpp` and `ollama` providers registered by an app, which ignored it. In the CLI, `api_key_env` works for `openai_chat`, `gemini`, `deepseek` and `openrouter` providers. A provider of those four kinds is refused when its variable holds no key, instead of failing at the first model call.
+- In a host pool, a call to a tool that only a stopped worker had fails with an error that says so, instead of going to a worker without the tool.
 
 ## [0.4.1] - 2026-12-24
 
