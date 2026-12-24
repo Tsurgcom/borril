@@ -1733,9 +1733,12 @@ mod tests {
             assert_eq!(run("cd a >/dev/null && pwd -P"), inside.to_string_lossy());
             assert_eq!(run("cd PLACE >/dev/null 2>&1 || echo stayed"), "stayed");
             assert_eq!(
-                run("echo no*; false | true || echo failed; echo $BASH_ENV"),
+                run("false | true || echo failed; echo $BASH_ENV"),
                 "failed\n/dev/null"
             );
+            let reads_bashopts = run("echo ${BASH_VERSINFO[0]}") != "3";
+            let unmatched = if reads_bashopts { "" } else { "no*" };
+            assert_eq!(run("echo no*"), unmatched);
         }
         let _ = std::fs::remove_dir_all(base);
     }
