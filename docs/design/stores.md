@@ -14,6 +14,8 @@
 
 **Why.** SQLite serialises every write behind one connection, and a straight port of its read-then-write steps to a pooled Postgres would race. Row locks keep the same fence and exactly-once rules without SERIALIZABLE retry loops, and they still hold when several workers share the database later. Instance updates write the lease, core profile and host-truth baseline only when they change, and per-turn rows are appended, so a turn's writes do not grow with history. NUL bytes, which Postgres text rejects, are kept in artifacts by storing them as bytes and replaced with U+FFFD in recall entries and summaries.
 
+**Consequences.** A failed operation is repeated only when it was not applied. A connection that breaks during a `COMMIT` leaves that open, and repeating a commit that went through recorded an answer twice, refused the runtime its own lease, or left a claimed message unanswered. So each writing transaction reads its transaction ID just before it commits, which costs one round trip, and after a lost answer the store asks Postgres on a new connection whether that transaction committed. If Postgres can't say within five seconds, the operation fails as not repeatable and the turn is recovered from what is stored. Statements that run outside a transaction are not covered, and the runtime repeats only those among them that do no harm twice.
+
 **Code.** [crates/borril-runtime/src/store/postgres.rs](../../crates/borril-runtime/src/store/postgres.rs), [crates/borril-runtime/src/store/postgres/schema.rs](../../crates/borril-runtime/src/store/postgres/schema.rs)
 
 ## Writes scale with new data, and hibernated agents write nothing

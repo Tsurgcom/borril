@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
-use tokio_postgres::{Client, Config};
+use tokio_postgres::{Client, Config, SimpleQueryMessage, Transaction};
 
 use crate::store::StoreError;
 
@@ -340,6 +340,76 @@ impl Pool {
             _permit: permit,
         })
     }
+}
+
+const COMMIT_OUTCOME_WAIT: Duration = Duration::from_secs(5);
+const COMMIT_OUTCOME_POLL: Duration = Duration::from_millis(50);
+
+impl Pool {
+    /// Commits a transaction. When the connection is lost before the server answers, asks the
+    /// server on another connection whether the commit happened.
+    ///
+    /// Callers repeat an operation that fails with [`StoreError::Busy`], so that error is
+    /// returned only for a transaction that was not applied.
+    pub(super) async fn commit(&self, tx: Transaction<'_>) -> Result<(), StoreError> {
+        let written = first_value(
+            &tx.simple_query("SELECT txid_current_if_assigned()")
+                .await
+                .map_err(map_pg_err)?,
+        )
+        .and_then(|xid| xid.parse::<i64>().ok());
+        let Err(error) = tx.commit().await else {
+            return Ok(());
+        };
+        match written.filter(|_| lost_before_answer(&error)) {
+            Some(xid) => self.settle_commit(xid, &error).await,
+            None => Err(map_pg_err(error)),
+        }
+    }
+
+    async fn settle_commit(
+        &self,
+        xid: i64,
+        error: &tokio_postgres::Error,
+    ) -> Result<(), StoreError> {
+        let deadline = tokio::time::Instant::now() + COMMIT_OUTCOME_WAIT;
+        while let Ok(status) =
+            tokio::time::timeout_at(deadline, transaction_status(&self.target, xid)).await
+        {
+            match status.as_deref() {
+                Some("committed") => return Ok(()),
+                Some("aborted") => return Err(StoreError::Busy(describe(error))),
+                _ => tokio::time::sleep(COMMIT_OUTCOME_POLL).await,
+            }
+        }
+        Err(StoreError::Db(format!(
+            "the connection was lost during a commit, and PostgreSQL did not say whether it was applied: {}",
+            describe(error)
+        )))
+    }
+}
+
+async fn transaction_status(target: &ConnectTarget, xid: i64) -> Option<String> {
+    let (client, _driver) = connect(target).await.ok()?;
+    let rows = client
+        .simple_query(&format!("SELECT txid_status({xid})"))
+        .await
+        .ok()?;
+    first_value(&rows).map(str::to_string)
+}
+
+fn first_value(messages: &[SimpleQueryMessage]) -> Option<&str> {
+    messages.iter().find_map(|message| match message {
+        SimpleQueryMessage::Row(row) => row.get(0),
+        _ => None,
+    })
+}
+
+fn lost_before_answer(error: &tokio_postgres::Error) -> bool {
+    error.as_db_error().is_none_or(|db| {
+        let code = db.code();
+        *code == SqlState::ADMIN_SHUTDOWN || *code == SqlState::CRASH_SHUTDOWN
+    })
 }
 
 pub(super) struct PooledClient<'a> {

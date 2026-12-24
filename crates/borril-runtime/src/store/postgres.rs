@@ -436,7 +436,7 @@ impl PostgresStore {
             .await
             .map(|r| r.get::<_, i64>(0).max(0) as usize)
             .unwrap_or(0);
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(EnqueueResult {
             row_id,
             turn_id,
@@ -1310,7 +1310,7 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         let frame_entries = frames
             .iter()
             .map(frame_from_row)
@@ -1377,7 +1377,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn enqueue_mailbox(
@@ -1417,7 +1417,7 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         let Some(row) = claimed else {
             return Ok(None);
         };
@@ -1447,7 +1447,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn append_frame_fenced(
@@ -1508,7 +1508,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn pending_mailbox_count(&self, instance_id: &InstanceId) -> Result<u64, StoreError> {
@@ -1603,7 +1603,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn persist_suspension_fenced(
@@ -1646,7 +1646,7 @@ impl BorrilStore for PostgresStore {
             now_ms,
         )
         .await?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn clear_suspension_fenced(
@@ -1683,7 +1683,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn append_durable_event_fenced(
@@ -1712,7 +1712,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(assigned)
     }
 
@@ -1740,7 +1740,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn commit_turn_fenced(
@@ -1809,7 +1809,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn advance_checkpoint_fenced(
@@ -1848,7 +1848,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn release_lease_fenced(
@@ -1885,7 +1885,7 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?;
         }
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn events_since(
@@ -1985,7 +1985,7 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?;
         let reaped = take_lease_of(&tx, rows, now_ms).await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(reaped)
     }
 
@@ -2047,7 +2047,7 @@ impl BorrilStore for PostgresStore {
             return Ok(false);
         }
         insert_vault_entry(&tx, entry).await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(true)
     }
 
@@ -2114,7 +2114,7 @@ impl BorrilStore for PostgresStore {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
         insert_artifact(&tx, artifact).await?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn store_turn_artifact(&self, artifact: &ArtifactRecord) -> Result<bool, StoreError> {
@@ -2124,7 +2124,7 @@ impl BorrilStore for PostgresStore {
             return Ok(false);
         }
         insert_artifact(&tx, artifact).await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(true)
     }
 
@@ -2171,7 +2171,7 @@ impl BorrilStore for PostgresStore {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
         insert_trace(&tx, trace).await?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
@@ -2181,7 +2181,7 @@ impl BorrilStore for PostgresStore {
             return Ok(false);
         }
         insert_trace(&tx, trace).await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(true)
     }
 
@@ -2192,7 +2192,7 @@ impl BorrilStore for PostgresStore {
             return Ok(false);
         }
         insert_trace(&tx, trace).await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(true)
     }
 
@@ -2503,7 +2503,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn release_lease_on_crash_fenced(
@@ -2553,7 +2553,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn cancel_suspended_instance(
@@ -2611,7 +2611,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(true)
     }
 
@@ -2640,7 +2640,7 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?
             .get(0);
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(seq as u64)
     }
 
@@ -2705,7 +2705,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn clear_idle_compaction(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
@@ -2758,7 +2758,7 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?;
         }
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(rows
             .iter()
             .filter_map(|row| {
@@ -2835,7 +2835,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn list_schedules(&self, instance_id: &InstanceId) -> Result<Vec<Schedule>, StoreError> {
@@ -2878,7 +2878,7 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(changed > 0)
     }
 
@@ -2994,7 +2994,7 @@ impl BorrilStore for PostgresStore {
                 fire_count,
             });
         }
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(out)
     }
 
@@ -3039,7 +3039,7 @@ impl BorrilStore for PostgresStore {
         if row.get::<_, bool>(0) {
             start_event_seqs(&tx, &id_str).await?;
         }
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn set_instance_model(
@@ -3082,7 +3082,7 @@ impl BorrilStore for PostgresStore {
                 }
             }
         }
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn set_instance_permission_mode(
@@ -3110,7 +3110,7 @@ impl BorrilStore for PostgresStore {
         if row.get::<_, bool>(0) {
             start_event_seqs(&tx, &id_str).await?;
         }
-        tx.commit().await.map_err(map_pg_err)
+        self.pool.commit(tx).await
     }
 
     async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
@@ -3126,7 +3126,7 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?
             .get(0);
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(u64_of(cursor))
     }
 
@@ -3270,7 +3270,7 @@ impl BorrilStore for PostgresStore {
         let tx = client.transaction().await.map_err(map_pg_err)?;
         let deletion =
             erasure::delete_instance(&tx, &instance_id.canonical(), owner_boot_id, now_ms).await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(deletion)
     }
 
@@ -3288,7 +3288,7 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?;
         let export = erasure::export_instance(&tx, instance_id, now_ms).await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(export)
     }
 
@@ -3416,7 +3416,7 @@ impl BorrilStore for PostgresStore {
         let tree =
             erasure::begin_deletion(&tx, instance_id, owner_boot_id, lease_ms, now_ms, take_over)
                 .await?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(tree)
     }
 
@@ -3489,7 +3489,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(true)
     }
 
@@ -3711,7 +3711,7 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok((record.clone(), true))
     }
 
@@ -3812,7 +3812,7 @@ impl BorrilStore for PostgresStore {
                 .await
                 .map_err(map_pg_err)?;
         }
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(doomed.into_iter().map(|(id, _)| id).collect())
     }
 
@@ -3898,7 +3898,7 @@ impl BorrilStore for PostgresStore {
         for (counter, sql, vals) in jobs {
             *counter = tx.execute(&sql, &params(&vals)).await.map_err(map_pg_err)?;
         }
-        tx.commit().await.map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
         Ok(stats)
     }
 

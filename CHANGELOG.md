@@ -17,6 +17,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `borril connect` points out a base URL that is missing its path, such as `/v1`, and `borril run` and `borril repl` no longer suggest `BORRIL_MODEL`, which only the built-in agents read.
 - A turn cut off by a full disk or a database outage is recovered when the store works again, as after a crash. It used to be reported as failed without being stored, keep its session blocked for up to a minute and then run again.
 - An answer to an approval that could not be stored can be given again, instead of being refused as already answered until a restart. One sent just as the turn suspends is no longer lost.
+- On Postgres, a connection that breaks while a commit is being answered no longer applies the change twice. It could record an answer twice, fail the request, or leave a message unanswered.
 
 ## [0.4.1] - 2026-12-24
 

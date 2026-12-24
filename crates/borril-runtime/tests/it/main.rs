@@ -22,6 +22,8 @@ mod permission_rules;
 mod pg_support;
 mod plan_mode;
 mod plugins;
+#[cfg(feature = "postgres")]
+mod postgres_commits;
 mod postgres_store;
 mod postgres_takeover;
 mod proactive;
