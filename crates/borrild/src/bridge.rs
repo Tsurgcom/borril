@@ -1130,8 +1130,6 @@ enum HostToolReply {
     },
     Error {
         message: String,
-        #[serde(default)]
-        _retryable: bool,
     },
     Suspend {
         interaction: WirePendingInteraction,
@@ -1365,7 +1363,7 @@ fn parse_tool_reply_opt(val: Value) -> Result<ToolExecutionOutcome, serde_json::
                 attachments,
             })
         }
-        HostToolReply::Error { message, .. } => Ok(ToolExecutionOutcome::Error { message }),
+        HostToolReply::Error { message } => Ok(ToolExecutionOutcome::Error { message }),
         HostToolReply::Suspend { interaction } => Ok(ToolExecutionOutcome::Suspend {
             interaction: interaction.into(),
         }),
