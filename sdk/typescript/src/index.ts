@@ -53,6 +53,7 @@ export {
   type ArtifactSummary,
   type AttachOptions,
   attach,
+  type BlockedAgent,
   BorrilClient,
   type CancelTurnOptions,
   type CatalogProvider,
@@ -100,6 +101,7 @@ export {
   type ProactiveCheckOptions,
   type ProfilePatch,
   type ProviderCapabilities,
+  type RecoveryStatus,
   type RegisteredCounts,
   type RegisteredMount,
   type RegisteredPlugin,
@@ -279,6 +281,7 @@ export {
 } from "./tools.ts";
 export {
   type ActiveTurn,
+  Blocked,
   BorrilConfirmationRequired,
   BorrilConnectionLost,
   BorrilDailyLimitError,

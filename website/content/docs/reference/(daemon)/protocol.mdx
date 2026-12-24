@@ -422,7 +422,12 @@ No params. `daemon.stats` returns the same.
 
 ```json
 {
-  "status": "ok", "profile": "development", "version": "0.4.1", "protocol_version": "0.18",
+  "status": "ok", "ready": false, "not_ready": "no agent is registered",
+  "recovery": {"blocked_sessions": 1, "blocked": [
+    {"agent": "support-desk", "sessions": 1, "reason": "agent_not_registered",
+     "missing": ["support-desk"], "detail": "agent 'support-desk' is not registered"}
+  ]},
+  "profile": "development", "version": "0.4.1", "protocol_version": "0.18",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
   "connected_peers": 1, "callback_peer_id": 1, "host_pools": [], "resident_instances": 0, "active_turns": 0,
   "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
@@ -431,7 +436,7 @@ No params. `daemon.stats` returns the same.
 }
 ```
 
-`status` is `"ok"`, or `"draining"` while the daemon shuts down. `max_inflight_requests` is the per-connection request limit. `reaped_orphans` is empty before `host.hello`. `host_pools` lists each live [host pool](#host-pools) as `{"name", "members"}`, each member as `{"conn_id", "takeover", "refused", "ready", "registration_digest", "stale_definitions", "calls_in_flight"}`: `ready` is true once the member has registered an agent and can get requests, members that registered the same definitions have the same `registration_digest`, and `stale_definitions` names those a takeover replaced.
+`status` is `"ok"`, or `"draining"` while the daemon shuts down. `ready` is true once the daemon recovered its stored work, at least one agent is registered, and no agent misses a tool or a gate; `not_ready` says why not. `recovery` counts the sessions whose stored messages can't run, by agent and [reason](#instanceinspect), as of the last second. It is `null` before `host.hello` and on a scoped connection, where `not_ready` also names no agent. `max_inflight_requests` is the per-connection request limit. `reaped_orphans` is empty before `host.hello`. `host_pools` lists each live [host pool](#host-pools) as `{"name", "members"}`, each member as `{"conn_id", "takeover", "refused", "ready", "registration_digest", "stale_definitions", "calls_in_flight"}`: `ready` is true once the member has registered an agent and can get requests, members that registered the same definitions have the same `registration_digest`, and `stale_definitions` names those a takeover replaced.
 
 ### `daemon.stats`
 
@@ -748,7 +753,16 @@ On client and observer connections, credentials in user messages, steers and tex
 
 ### `instance.inspect`
 
-Param `instance_id`. Result: `{"found", "instance", "active_subagents"}`.
+Param `instance_id`. Result: `{"found", "instance", "active_subagents", "pending_messages", "blocked"}`.
+
+`pending_messages` counts the messages that are stored and not finished, also for a session that never ran and so isn't `found`. `blocked` is `null`, or says why they can't run as `{"reason", "missing", "detail"}`. They run once the reason is gone:
+
+| `reason` | What is missing |
+| --- | --- |
+| `agent_not_registered` | The session's agent. |
+| `tools_missing` | Tools the agent lists. |
+| `gate_missing` | The verifier gate of one of the agent's ports. |
+| `load_failed` | Nothing by name: loading the session failed, and `detail` has the error. |
 
 ### `instance.list`
 

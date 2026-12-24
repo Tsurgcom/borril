@@ -153,3 +153,13 @@ An accepted steer is persisted, fenced by the lease, before the client hears tha
 **Consequences.** An accepted message can wait up to one lease period before it runs. A turn that another live process runs is followed through the store, so its sender gets the outcome but no live text.
 
 **Code.** [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/src/session.rs](../../crates/borril-runtime/src/session.rs), [crates/borril-runtime/src/store/shared.rs](../../crates/borril-runtime/src/store/shared.rs), [crates/borril-runtime/tests/it/recovery.rs](../../crates/borril-runtime/tests/it/recovery.rs)
+
+## Blocked and ready are worked out, not stored
+
+**Decision.** A session whose stored messages can't run is blocked, for one of four reasons: its agent, a tool or a gate is not registered, or loading it failed. A missing provider needs no reason of its own, because an agent can't be registered without its provider. The runtime works this out from what is registered when someone asks, and the recovery sweep counts it by agent and reason and logs each once. Readiness is worked out in the same way: the first sweep is done, the daemon isn't draining, an agent is registered, and every agent has what it needs. Agent definitions are not stored either: the application registers them again after each restart, and a daemon without them is healthy but not ready.
+
+**Why.** What a session waits for is a fact about the running processes, so a stored flag would be wrong as soon as an application connects, and something would have to clear it. A stored copy of a definition could run an old agent beside a new application. Health and readiness are separate because a supervisor that restarted a daemon for want of an application would never let one connect.
+
+**Consequences.** A blocked session costs one check per second and runs within about a second after the missing part arrives. The counts are up to a second old. `load_failed` is known only after the first failed attempt to load the session.
+
+**Code.** [crates/borril-runtime/src/blocked.rs](../../crates/borril-runtime/src/blocked.rs), [crates/borrild/src/lib.rs](../../crates/borrild/src/lib.rs), [crates/borrild/tests/it/recovery_e2e.rs](../../crates/borrild/tests/it/recovery_e2e.rs)

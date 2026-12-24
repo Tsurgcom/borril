@@ -703,14 +703,60 @@ export class InstanceState {
   }
 }
 
+/**
+ * Why a session's stored messages can't run.
+ *
+ * They stay stored, and run once the reason is gone.
+ */
+export class Blocked {
+  /** `"agent_not_registered"`, `"tools_missing"`, `"gate_missing"` or `"load_failed"`. */
+  readonly reason: string;
+  /** The names of what is missing: the agent, tools or ports. */
+  readonly missing: readonly string[];
+  /** The reason in words. */
+  readonly detail: string;
+
+  /**
+   * Creates a reason from its fields; `fromWire` builds one from a daemon reply.
+   *
+   * @param options The reason's fields.
+   */
+  constructor(options: Init<Blocked, "reason" | "missing" | "detail">) {
+    this.reason = options.reason;
+    this.missing = options.missing;
+    this.detail = options.detail;
+  }
+
+  /**
+   * Builds the reason from the daemon's `blocked` object.
+   *
+   * @param raw The object.
+   * @returns The parsed reason.
+   */
+  static fromWire(raw: Record<string, unknown>): Blocked {
+    return new Blocked({
+      reason: text(raw.reason),
+      missing: Array.isArray(raw.missing) ? raw.missing.map(String) : [],
+      detail: text(raw.detail),
+    });
+  }
+}
+
 /** A session's state as `inspect` reports it, read without loading it. */
 export class InstanceInspection {
-  /** Whether anything is stored for the session. */
+  /**
+   * Whether the session has run. A session whose first message is still stored has
+   * `pendingMessages` but isn't found.
+   */
   readonly found: boolean;
-  /** The session's state, or `null` when nothing is stored. */
+  /** The session's state, or `null` when it has none. */
   readonly instance: InstanceState | null;
   /** Subagents of the session running now. */
   readonly activeSubagents: number;
+  /** Messages stored and not finished, the one a running turn answers included. */
+  readonly pendingMessages: number;
+  /** Why the stored messages can't run, or `null` when nothing keeps them from running. */
+  readonly blocked: Blocked | null;
   /** The daemon's reply as it was sent. */
   readonly raw: Readonly<Record<string, unknown>>;
 
@@ -719,10 +765,18 @@ export class InstanceInspection {
    *
    * @param options The inspection's fields.
    */
-  constructor(options: Init<InstanceInspection, "found" | "instance" | "activeSubagents", "raw">) {
+  constructor(
+    options: Init<
+      InstanceInspection,
+      "found" | "instance" | "activeSubagents",
+      "pendingMessages" | "blocked" | "raw"
+    >,
+  ) {
     this.found = options.found;
     this.instance = options.instance;
     this.activeSubagents = options.activeSubagents;
+    this.pendingMessages = options.pendingMessages ?? 0;
+    this.blocked = options.blocked ?? null;
     this.raw = options.raw ?? {};
   }
 
@@ -741,6 +795,8 @@ export class InstanceInspection {
           ? InstanceState.fromWire(instance)
           : null,
       activeSubagents: int(raw.active_subagents),
+      pendingMessages: int(raw.pending_messages),
+      blocked: isObject(raw.blocked) ? Blocked.fromWire(raw.blocked) : null,
       raw: { ...raw },
     });
   }

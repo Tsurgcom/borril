@@ -34,10 +34,10 @@ use borril_runtime::skills::{
 use borril_runtime::{
     AgentEvent, BorrilRuntime, Command, CommandKind, CommandOutcome, CommandSet, CommandSource,
     Confirmation, EventSubscription, InstanceListQuery, KeyScope, MetricsQuery, NewSchedule,
-    Origin, ParsedInput, Permission, PermissionMode, Plugin, PluginRegistrar, ProactiveEvent,
-    ProactiveEventRecord, ProactiveOutcome, PromptSettings, RuntimeError, SequencedAgentEvent,
-    SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
-    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
+    NotReady, Origin, ParsedInput, Permission, PermissionMode, Plugin, PluginRegistrar,
+    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings, RuntimeError,
+    SequencedAgentEvent, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler, TraceQuery,
+    VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
     subagent_tool_specs,
 };
 use serde::{Deserialize, Serialize};
@@ -1827,9 +1827,19 @@ async fn handle_daemon_stats(
     let pricing_count = state.runtime.list_pricing().len();
     let active_hooks = state.hub.active_hook_names().await;
 
+    let named = session.hello_done.load(Ordering::Acquire) && session.scope().is_none();
+    let not_ready = state.runtime.not_ready().await;
     let limits = state.runtime.limits();
     Ok(json!({
         "status": status,
+        "ready": not_ready.is_none(),
+        "not_ready": not_ready.map(|reason| match reason {
+            NotReady::Incomplete(_) if !named => {
+                "a registered agent misses a tool or a gate".to_string()
+            }
+            reason => reason.to_string(),
+        }),
+        "recovery": named.then(|| state.runtime.recovery_status()),
         "profile": limits.profile().as_str(),
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": PROTOCOL_VERSION,
@@ -5577,10 +5587,13 @@ async fn handle_inspect(state: &DaemonState, params: Value) -> Result<Value, Rpc
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
     let per_inst_subs = state.runtime.active_subagent_count_for(&id);
+    let internal = |e: RuntimeError| RpcError::internal(e.to_string());
     Ok(json!({
         "found": info.is_some(),
         "instance": info,
         "active_subagents": per_inst_subs,
+        "pending_messages": state.runtime.pending_messages(&id).await.map_err(internal)?,
+        "blocked": state.runtime.blocked(&id).await.map_err(internal)?,
     }))
 }
 

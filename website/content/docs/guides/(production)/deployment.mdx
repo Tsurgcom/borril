@@ -84,6 +84,16 @@ unhealthy: cannot connect to /run/borril/borril.sock: No such file or directory 
 
 The systemd unit and the container image below both use this command.
 
+With `--ready` it exits 0 only when an application has also registered its agents and none of them misses a tool or a gate. Use that for a readiness probe, and the plain command for a liveness probe: a daemon that waits for its application to connect needs no restart.
+
+```bash
+borrild health --ready --socket /run/borril/borril.sock
+```
+
+```text title="Output"
+not ready: no agent is registered
+```
+
 ### Stopping the daemon
 
 - `SIGTERM` or `SIGINT` starts a clean shutdown: the daemon stops accepting work and releases its claims on running sessions.

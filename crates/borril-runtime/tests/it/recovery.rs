@@ -1,9 +1,13 @@
 use borril_kernel::{
-    EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HostEvent, InstanceId,
-    PendingToolCall, SenderRef, StopReason, TokenUsage, ToolCallResult, TrustLevel, TurnOutcome,
+    EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, GateVerdict, HostEvent,
+    InstanceId, PendingToolCall, SenderRef, StopReason, TokenUsage, ToolCallResult, TrustLevel,
+    TurnOutcome,
 };
 use borril_providers::{ProviderEvent, ScriptedProvider};
-use borril_runtime::{AgentDef, BorrilRuntime, BorrilStore, SqliteStore};
+use borril_runtime::{
+    ActorContext, AgentDef, BlockedReason, BorrilRuntime, BorrilStore, SqliteStore, ToolCx,
+    ToolError, TypedToolAdapter, VerifierGateHandler, tool_fn,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,6 +196,100 @@ async fn recovery_required_is_durable_and_the_protected_turn_is_not_replayed() {
         ),
         (0, 0, 1)
     );
+    runtime.shutdown().await;
+}
+
+struct PassingGate;
+
+#[async_trait::async_trait]
+impl VerifierGateHandler for PassingGate {
+    async fn verify(&self, _: &ActorContext, _: &str, _: &serde_json::Value, _: u8) -> GateVerdict {
+        GateVerdict::Pass {
+            normalized_output: None,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct NoArgs {}
+
+#[tokio::test]
+async fn a_session_that_cannot_run_says_why_and_runs_once_it_can() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let ids =
+        ["absent", "toolless", "gateless", "ready"].map(|agent| InstanceId::new(agent, "ada"));
+    for id in &ids {
+        store
+            .enqueue_mailbox(id, &envelope("waiting", now_ms()), None)
+            .await
+            .unwrap();
+    }
+    let script =
+        |turns| ScriptedProvider::new("scripted", vec![ScriptedProvider::text("hi"); turns]);
+    let runtime = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Arc::new(script(4)))
+        .build()
+        .await
+        .unwrap();
+    let template = |name: &str| {
+        AgentDef::new(name)
+            .model("scripted/m")
+            .into_template_spec(&HashMap::new(), None)
+            .unwrap()
+    };
+    let mut toolless = template("toolless");
+    let lookup = tool_fn("lookup", |_: NoArgs, _: ToolCx| async {
+        Ok::<_, ToolError>("found".to_string())
+    });
+    toolless.tools.push(TypedToolAdapter::new(lookup).spec());
+    let mut gateless = template("gateless");
+    gateless.ports[0].id = "ask".into();
+    gateless.ports[0].has_verifier_gate = true;
+    for spec in [toolless, gateless, template("ready")] {
+        runtime.register_template(spec).await.unwrap();
+    }
+    runtime.reap_and_wake().await.unwrap();
+
+    let expected = [
+        (BlockedReason::AgentNotRegistered, "absent"),
+        (BlockedReason::ToolsMissing, "lookup"),
+        (BlockedReason::GateMissing, "ask"),
+    ];
+    for (id, (reason, missing)) in ids.iter().zip(expected) {
+        let blocked = runtime.blocked(id).await.unwrap().unwrap();
+        assert_eq!(blocked.reason, reason, "{blocked:?}");
+        assert_eq!(blocked.missing, [missing]);
+        assert_eq!(runtime.pending_messages(id).await.unwrap(), 1);
+    }
+    let status = runtime.recovery_status();
+    assert_eq!(status.blocked_sessions, 3, "{status:?}");
+    wait_for_terminal(&runtime, &ids[3]).await;
+    assert_eq!(runtime.blocked(&ids[3]).await.unwrap(), None);
+
+    runtime.register_template(template("absent")).await.unwrap();
+    runtime
+        .register_typed_tool(tool_fn("lookup", |_: NoArgs, _: ToolCx| async {
+            Ok::<_, ToolError>("found".to_string())
+        }))
+        .await;
+    runtime.register_gate("ask", Arc::new(PassingGate)).await;
+    for id in &ids {
+        let ended = wait_for_terminal(&runtime, id).await;
+        assert!(
+            matches!(
+                ended,
+                HostEvent::TurnFinished {
+                    outcome: TurnOutcome::Completed { .. },
+                    ..
+                }
+            ),
+            "{id:?}: {ended:?}"
+        );
+        assert_eq!(runtime.blocked(id).await.unwrap(), None);
+    }
+    runtime.reap_and_wake().await.unwrap();
+    assert_eq!(runtime.recovery_status().blocked_sessions, 0);
     runtime.shutdown().await;
 }
 

@@ -219,6 +219,8 @@ Borril treats a clean shutdown the same way as a crash. If `borrild` or your app
 
 Deploying or restarting never cancels a turn. Only an explicit cancel from your host or a user does, so rolling deploys don't discard in-progress work.
 
+Work continues once the new process has registered the session's agent and its tools. Until then the session is blocked: its messages stay stored, and [inspecting it](/docs/guides/troubleshooting#stored-messages-that-dont-run) says what is missing.
+
 <Callout type="warn">
 A loaded session keeps its current agent definition until it hibernates; after a restart, it picks up whatever definition the new process registers.
 

@@ -24,6 +24,7 @@ import { pathString } from "./skills.ts";
 import { Subagent, SubagentResult } from "./subagents.ts";
 import type { Duration } from "./timekeeping.ts";
 import {
+  Blocked,
   BorrilConnectionLost,
   BorrilEvent,
   BorrilRpcError,
@@ -86,10 +87,37 @@ export interface RegisteredCounts {
   readonly hooks: number;
 }
 
+/** The sessions of one agent whose stored messages can't run, for one reason. */
+export interface BlockedAgent {
+  /** The agent's name. */
+  readonly agent: string;
+  /** How many of its sessions are blocked for this reason. */
+  readonly sessions: number;
+  /** The reason. */
+  readonly blocked: Blocked;
+}
+
+/** What the daemon's last recovery sweep found, in {@link DaemonStats.recovery}. */
+export interface RecoveryStatus {
+  /** How many sessions have stored messages that can't run. */
+  readonly blockedSessions: number;
+  /** The same by agent and reason. */
+  readonly blocked: readonly BlockedAgent[];
+}
+
 /** Runtime statistics of a daemon, as {@link BorrilClient.daemonStats} returns them. */
 export interface DaemonStats {
   /** `"ok"`, or `"draining"` while the daemon shuts down. */
   readonly status: string;
+  /** Whether the daemon can serve its agents. */
+  readonly ready: boolean;
+  /** Why the daemon is not ready, or `null` when it is. */
+  readonly notReady: string | null;
+  /**
+   * The sessions whose stored messages can't run, or `null` on a scoped connection, which can't
+   * see them.
+   */
+  readonly recovery: RecoveryStatus | null;
   /** The daemon's profile, `"development"` or `"production"`. */
   readonly profile: string;
   /** The daemon's version. */
@@ -1371,10 +1399,27 @@ const reasoningEffort = (value: unknown): ReasoningEffort =>
 
 const ruleScope = (value: unknown): RuleScope => member<RuleScope>(RuleScope, "RuleScope", value);
 
+function recoveryStatus(raw: Wire): RecoveryStatus {
+  return {
+    blockedSessions: number(raw, "blocked_sessions"),
+    blocked: array(raw, "blocked").map((entry) => {
+      const agent = entry as Wire;
+      return {
+        agent: string(agent, "agent"),
+        sessions: number(agent, "sessions"),
+        blocked: Blocked.fromWire(agent),
+      };
+    }),
+  };
+}
+
 function daemonStats(raw: Wire): DaemonStats {
   const counts = object(raw, "registered_counts");
   return {
     status: string(raw, "status"),
+    ready: raw.ready === true,
+    notReady: stringOrNull(raw, "not_ready"),
+    recovery: raw.recovery ? recoveryStatus(object(raw, "recovery")) : null,
     profile: string(raw, "profile"),
     version: string(raw, "version"),
     protocolVersion: string(raw, "protocol_version"),

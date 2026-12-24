@@ -989,7 +989,33 @@ class TestSdkSurface(GatewayCase):
         await client.wait_turn(
             f"{AGENT}:t", await client.dispatch(f"{AGENT}:t", "chat", "hi")
         )
-        self.assertIsInstance(await client.inspect(f"{AGENT}:t"), InstanceInspection)
+        inspected = await client.inspect(f"{AGENT}:t")
+        self.assertIsInstance(inspected, InstanceInspection)
+        self.assertEqual(inspected.pending_messages, 0)
+        self.assertIsNone(inspected.blocked)
+        stats = await client.daemon_stats()
+        self.assertTrue(stats["ready"], stats)
+        self.assertEqual(stats["recovery"], {"blocked_sessions": 0, "blocked": []})
+
+    def test_an_inspection_says_why_stored_messages_wait(self) -> None:
+        from borril import Blocked, InstanceInspection
+
+        waiting = InstanceInspection.from_wire(
+            {
+                "found": False,
+                "instance": None,
+                "pending_messages": 3,
+                "blocked": {
+                    "reason": "tools_missing",
+                    "missing": ["lookup"],
+                    "detail": "no lookup",
+                },
+            }
+        )
+        self.assertEqual(waiting.pending_messages, 3)
+        self.assertEqual(
+            waiting.blocked, Blocked("tools_missing", ("lookup",), "no lookup")
+        )
 
     async def test_g14_connect_uds_takes_a_label_and_a_reconnect_budget(
         self,

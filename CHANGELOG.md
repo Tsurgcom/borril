@@ -4,6 +4,11 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `inspect` says why a session's stored messages don't run, in `blocked`, and how many wait, in `pending_messages` (`pendingMessages` in TypeScript). `daemon.stats` counts such sessions by agent and reason, and `borrild` logs a warning for each.
+- `borrild health --ready` exits 0 once the daemon can serve its agents: its stored work is recovered, an agent is registered, and no agent misses a tool or a gate. `daemon.stats` has the same answer in `ready` and `not_ready`.
+
 ### Changed
 
 - provider-soup no longer drops what it can't convert between API formats without a word. A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it. Any other setting is left out, earlier results of a provider's own tools become text, and the `x-provider-soup-changed` header names both.
@@ -24,6 +29,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A stream whose next events were pruned before it received them ends with a `BorrilRpcError` of code `CURSOR_EXPIRED_CODE` in Python and TypeScript. It used to skip the events, or to go silent.
 - When the host dies during a tool call, or the call times out or is cancelled, the model is told that the call may already have run. It used to read like a plain failure, so the model could repeat a payment or an email.
 - `run` and `stream` in Rust follow a turn that is recovered while they wait, instead of ending without an outcome.
+- A session with stored messages that can't be loaded is reported as blocked and logged. Its messages used to be retried every second without a sign.
 
 ## [0.4.1] - 2026-12-24
 

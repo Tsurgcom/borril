@@ -446,6 +446,18 @@ A tool that is safe to run again, or whose agent runs unattended, can [declare i
 
 Turns interrupted before their first tool call, or after all their tool results were stored, carry on by themselves on the next start. [Durability](/docs/concepts/durability) explains why.
 
+### Stored messages that don't run
+
+```text
+stored messages can't run: agent 'support-desk' is not registered
+```
+
+Something the session needs is not registered with the daemon. The messages stay stored, and run once it is. The log names what is missing, and so does the `blocked` field of <Language only="python">`session.inspect()`</Language><Language only="typescript">`session.inspect()`</Language><Language only="rust">`instance.inspect`, or `runtime.blocked(&id)`</Language>:
+
+- **The agent is not registered.** Start the application that defines it. If you renamed the agent, its old sessions wait under the old name. An agent whose provider has no key can't be registered: set the key in the daemon's environment and restart it.
+- **Tools or a gate are not registered.** The agent's definition lists a tool or a gate that no application or plugin provides.
+- **Loading failed.** The log has the error.
+
 ### Request rejected by the provider
 
 ```text

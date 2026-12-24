@@ -3,6 +3,7 @@ use crate::actor::{
     EventSubscription, IDLE_COMPACTION_MISSED_MARGIN_MS, ResidentEntry, TurnEventSubscription,
     build_instance_state, fresh_turn_tree_budget, now_epoch_ms, run_instance_actor,
 };
+use crate::blocked::{Blocked, RecoveryReport, Sweep};
 use crate::builder::RuntimeBuilder;
 use crate::builtins::{
     ASK_USER_TOOL, LOAD_SKILL_TOOL, PROPOSE_PLAN_TOOL, READ_ARTIFACT_TOOL, RECALL_VAULT_TOOL,
@@ -116,7 +117,7 @@ pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
 
 pub(crate) struct TemplateEntry {
     pub(crate) spec: Arc<TemplateSpec>,
-    builtins: HashMap<String, Arc<dyn ToolHandler>>,
+    pub(crate) builtins: HashMap<String, Arc<dyn ToolHandler>>,
     pub(crate) plugin_tool_meta: std::collections::BTreeMap<String, crate::plugin::PluginToolMeta>,
     pub(crate) plugin_hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
@@ -382,6 +383,7 @@ pub(crate) struct RuntimeInner {
     recovery_notify: Arc<Notify>,
     templates_changed: Notify,
     recovery_pass: Mutex<()>,
+    pub(crate) recovery_report: StdMutex<RecoveryReport>,
     pub(crate) providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     provider_remedies: StdMutex<HashMap<String, String>>,
     pub(crate) search_backend: RwLock<Option<Arc<dyn crate::search::SearchBackend>>>,
@@ -1573,6 +1575,7 @@ impl BorrilRuntime {
                     recovery_notify: Arc::new(Notify::new()),
                     templates_changed: Notify::new(),
                     recovery_pass: Mutex::new(()),
+                    recovery_report: StdMutex::default(),
                     providers: RwLock::new(HashMap::new()),
                     provider_remedies: StdMutex::new(HashMap::new()),
                     search_backend: RwLock::new(None),
@@ -2969,10 +2972,8 @@ impl BorrilRuntime {
 
     pub async fn wake_queued_instances(&self) -> Result<usize, RuntimeError> {
         const PAGE_SIZE: usize = 256;
-        let ready = self.ready_recovery_templates().await;
-        if ready.is_empty() {
-            return Ok(0);
-        }
+        let bindings = self.inner.missing_bindings().await;
+        let mut sweep = Sweep::default();
         let mut cursor = None;
         let mut woken = 0usize;
         while !self.inner.is_shutting_down() {
@@ -2983,40 +2984,29 @@ impl BorrilRuntime {
                 .await?;
             let page_len = queued.len();
             cursor = queued.last().cloned();
-            let mut wakes = stream::iter(queued)
-                .filter(|id| std::future::ready(ready.contains(&id.template_id)))
-                .map(|id| async move { self.inner.wake_instance(&id).await })
+            let mut ready = Vec::with_capacity(page_len);
+            for id in queued {
+                match bindings.get(&id.template_id) {
+                    Some(None) => ready.push(id),
+                    Some(Some(blocked)) => sweep.blocked(&id, blocked),
+                    None => sweep.blocked(&id, &Blocked::agent_not_registered(&id.template_id)),
+                }
+            }
+            let mut wakes = stream::iter(ready)
+                .map(|id| async move { (self.inner.wake_instance(&id).await, id) })
                 .buffer_unordered(8);
-            while let Some(result) = wakes.next().await {
-                if result.is_ok() {
-                    woken += 1;
+            while let Some((result, id)) = wakes.next().await {
+                match result {
+                    Ok(()) => woken += 1,
+                    Err(error) => sweep.failed(&id, &error),
                 }
             }
             if page_len < PAGE_SIZE {
                 break;
             }
         }
+        self.inner.finish_sweep(sweep);
         Ok(woken)
-    }
-
-    async fn ready_recovery_templates(&self) -> HashSet<String> {
-        let templates = self.inner.templates.read().await;
-        let tools = self.inner.tools.read().await;
-        let gates = self.inner.gates.read().await;
-        templates
-            .values()
-            .filter(|template| {
-                template.spec.tools.iter().all(|tool| {
-                    template.builtins.contains_key(&tool.name)
-                        || tools.handlers.contains_key(&tool.name)
-                }) && template.spec.ports.iter().all(|port| {
-                    !port.has_verifier_gate
-                        || gates.contains_key(&port.id)
-                        || gates.contains_key(&format!("{}:{}", template.spec.id, port.id))
-                })
-            })
-            .map(|template| template.spec.id.clone())
-            .collect()
     }
 
     pub async fn reap_and_wake(&self) -> Result<(Vec<String>, usize), RuntimeError> {

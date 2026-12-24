@@ -249,7 +249,8 @@ model     the agent's own
 
 ## Health checks
 
-- **The daemon:** `borrild health --socket PATH` exits 0 when it answers. Use it in supervisors.
+- **The daemon:** `borrild health --socket PATH` exits 0 when it answers. Use it in supervisors. With `--ready` it exits 0 once the daemon can serve its agents.
+- **Waiting sessions:** `recovery` in the same reply counts the sessions whose stored messages can't run, by agent and reason. The daemon also logs a warning for each. [Troubleshooting](/docs/guides/troubleshooting#stored-messages-that-dont-run) lists the reasons.
 - **Your application:** serve a route that asks the daemon for its status, for load balancers. [Deploy borrild](/docs/guides/deployment#connecting-your-application) has one.
 - **Load:** the same call returns `active_turns`, `resident_instances` and `pending_host_callbacks`. [`daemon.stats`](/docs/reference/protocol) lists every field.
 

@@ -216,6 +216,8 @@ These do at run time what the builder methods do at build: `register_provider`, 
 | Method | Does |
 | --- | --- |
 | `inspect(&id)`, `list_instances(query)`, `list_frame_entries(&id, ...)` | Read stored state and history. |
+| `blocked(&id)`, `pending_messages(&id)`, `recovery_status()` | Why a session's stored messages can't run, how many wait, and all such sessions by agent and reason. |
+| `not_ready() -> Option<NotReady>` | Why the runtime can't serve its agents yet, or `None` when it can. With `maintenance = false` it stays `NotReady::Starting`. |
 | `delete_instance(&id)`, `delete_key(key)`, `delete_agent(name)`, `export_instance(&id)` | Erase or export a user's data. `delete_key` covers every agent; `delete_agent` covers every user of one agent and returns the deletions, one per session that had data. See [Data and privacy](/docs/guides/data-and-privacy). |
 | `gc(&RetentionPolicy) -> GcStats` | Prunes old stored rows. See [Stores](/docs/reference/rust/stores#retentionpolicy). |
 | `daily_spend(key)`, `set_daily_spend_cap(key, cap)` | A user's spend over the last 24 hours, and a per-user cap. |

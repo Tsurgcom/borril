@@ -69,18 +69,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().map(String::as_str) == Some("health") {
         args.remove(0);
+        let ready = args.iter().position(|arg| arg == "--ready");
+        if let Some(at) = ready {
+            args.remove(at);
+        }
         let socket = match args.as_slice() {
             [] => default_socket_path()?,
             [flag, path] if flag == "--socket" => std::path::PathBuf::from(path),
             _ => {
-                eprintln!("Usage: borrild health [--socket PATH]");
+                eprintln!("Usage: borrild health [--ready] [--socket PATH]");
                 std::process::exit(2);
             }
         };
-        match borrild::probe_health(&socket).await {
+        let (answer, failed) = match ready {
+            Some(_) => (borrild::probe_ready(&socket).await, "not ready"),
+            None => (borrild::probe_health(&socket).await, "unhealthy"),
+        };
+        match answer {
             Ok(()) => return Ok(()),
             Err(reason) => {
-                eprintln!("unhealthy: {reason}");
+                eprintln!("{failed}: {reason}");
                 std::process::exit(1);
             }
         }

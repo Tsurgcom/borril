@@ -70,6 +70,7 @@ Actors, schedules, proactive wakes, plugins, memory, busy messages, commands and
 - [Event channels hold only unread events](runtime.md#event-channels-hold-only-unread-events)
 - [A turn has ended only when the store says so](runtime.md#a-turn-has-ended-only-when-the-store-says-so)
 - [A request is stored or refused, and recovery serves every session](runtime.md#a-request-is-stored-or-refused-and-recovery-serves-every-session)
+- [Blocked and ready are worked out, not stored](runtime.md#blocked-and-ready-are-worked-out-not-stored)
 
 ## [Permissions](permissions.md)
 

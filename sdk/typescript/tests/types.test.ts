@@ -15,6 +15,7 @@ import { Proactive, TimeSettings } from "../src/timekeeping.ts";
 import * as types from "../src/types.ts";
 import {
   activeTurnFromWire,
+  Blocked,
   BorrilConfirmationRequired,
   BorrilConnectionLost,
   BorrilDailyLimitError,
@@ -1135,6 +1136,19 @@ describe("daemon replies", () => {
     });
     assert.equal(found.instance?.instanceId, "a:u");
     assert.equal(found.activeSubagents, 2);
+    assert.equal(found.pendingMessages, 0);
+    assert.equal(found.blocked, null);
+    const waiting = InstanceInspection.fromWire({
+      found: false,
+      instance: null,
+      pending_messages: 3,
+      blocked: { reason: "tools_missing", missing: ["lookup"], detail: "no lookup" },
+    });
+    assert.equal(waiting.pendingMessages, 3);
+    assert.deepEqual(
+      waiting.blocked,
+      new Blocked({ reason: "tools_missing", missing: ["lookup"], detail: "no lookup" }),
+    );
   });
 
   test("event records and pages parse", () => {

@@ -12,6 +12,7 @@ import type { ProactiveEvent } from "../src/proactive.ts";
 import type { Reply } from "../src/replies.ts";
 import { Sandbox } from "../src/sandbox.ts";
 import {
+  Blocked,
   BorrilConnectionLost,
   BorrilEvent,
   BorrilRpcError,
@@ -884,6 +885,20 @@ describe("replies", () => {
   test("daemonStats converts every field and keeps the reply", async () => {
     const raw = {
       status: "ok",
+      ready: false,
+      not_ready: "no agent is registered",
+      recovery: {
+        blocked_sessions: 2,
+        blocked: [
+          {
+            agent: "shop",
+            sessions: 2,
+            reason: "agent_not_registered",
+            missing: ["shop"],
+            detail: "agent 'shop' is not registered",
+          },
+        ],
+      },
       profile: "development",
       version: "0.3.0",
       protocol_version: "0.18",
@@ -912,6 +927,22 @@ describe("replies", () => {
     };
     assert.deepEqual(await stub(() => raw).client.daemonStats(), {
       status: "ok",
+      ready: false,
+      notReady: "no agent is registered",
+      recovery: {
+        blockedSessions: 2,
+        blocked: [
+          {
+            agent: "shop",
+            sessions: 2,
+            blocked: new Blocked({
+              reason: "agent_not_registered",
+              missing: ["shop"],
+              detail: "agent 'shop' is not registered",
+            }),
+          },
+        ],
+      },
       profile: "development",
       version: "0.3.0",
       protocolVersion: "0.18",

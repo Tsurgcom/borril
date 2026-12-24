@@ -2882,6 +2882,9 @@ class BorrilClient:
 
         Returns:
             The daemon's reply, with `status` (`"ok"` or `"draining"`),
+            `ready` (whether it can serve its agents), `not_ready` (why not,
+            or `None`), `recovery` (the sessions whose stored messages can't
+            run, by agent and reason; `None` on a scoped connection),
             `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`,
             `uptime_ms`, `connected_peers`, `callback_peer_id`,
             `resident_instances`, `active_turns`, `active_subagents`,

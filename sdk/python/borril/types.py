@@ -335,20 +335,61 @@ class InstanceState:
 
 
 @dataclass(frozen=True)
+class Blocked:
+    """Why a session's stored messages can't run.
+
+    They stay stored, and run once the reason is gone.
+
+    Attributes:
+        reason: `"agent_not_registered"`, `"tools_missing"`, `"gate_missing"`
+            or `"load_failed"`.
+        missing: The names of what is missing: the agent, tools or ports.
+        detail: The reason in words.
+    """
+
+    reason: str
+    missing: tuple[str, ...]
+    detail: str
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> "Blocked":
+        """Builds the reason from the daemon's `blocked` object.
+
+        Args:
+            raw: The object.
+
+        Returns:
+            The parsed reason.
+        """
+        return cls(
+            reason=str(raw.get("reason") or ""),
+            missing=tuple(str(name) for name in raw.get("missing") or ()),
+            detail=str(raw.get("detail") or ""),
+        )
+
+
+@dataclass(frozen=True)
 class InstanceInspection:
     """A session's state as `inspect` reports it, read without loading it.
 
     Attributes:
-        found: Whether anything is stored for the session.
-        instance: The session's state, or `None` when nothing is stored.
+        found: Whether the session has run. A session whose first message is
+            still stored has `pending_messages` but isn't found.
+        instance: The session's state, or `None` when it has none.
         active_subagents: Subagents of the session running now.
         raw: The daemon's reply as it was sent.
+        pending_messages: Messages stored and not finished, the one a running
+            turn answers included.
+        blocked: Why the stored messages can't run, or `None` when nothing
+            keeps them from running.
     """
 
     found: bool
     instance: Optional[InstanceState]
     active_subagents: int
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    pending_messages: int = 0
+    blocked: Optional[Blocked] = None
 
     @classmethod
     def from_wire(cls, raw: dict[str, Any]) -> "InstanceInspection":
@@ -361,11 +402,14 @@ class InstanceInspection:
             The parsed inspection.
         """
         instance = raw.get("instance")
+        blocked = raw.get("blocked")
         return cls(
             found=bool(raw.get("found")),
             instance=InstanceState.from_wire(instance) if instance else None,
             active_subagents=int(raw.get("active_subagents") or 0),
             raw=dict(raw),
+            pending_messages=int(raw.get("pending_messages") or 0),
+            blocked=Blocked.from_wire(blocked) if blocked else None,
         )
 
 

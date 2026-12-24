@@ -55,6 +55,7 @@ from .tools import Tool, ToolArgumentError, infer_tool_params_schema, tool
 from .types import (
     PLAN_APPROVAL_KIND,
     PROPOSE_PLAN_TOOL,
+    Blocked,
     BorrilConfirmationRequired,
     BorrilConnectionLost,
     BorrilDailyLimitError,
@@ -124,6 +125,7 @@ __all__ = [
     "BorrilRpcError",
     "BorrilSuspendedError",
     "BorrilTurnError",
+    "Blocked",
     "BudgetPolicy",
     "Profile",
     "UNLIMITED",

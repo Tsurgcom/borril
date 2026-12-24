@@ -849,32 +849,76 @@ pub async fn run_stdio(
 /// Returns a one-line reason when the socket can't be reached, the daemon refuses the
 /// connection, it is draining, or it doesn't answer in time.
 pub async fn probe_health(socket_path: &Path) -> Result<(), String> {
-    let probe = async {
-        let mut stream = UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| format!("cannot connect to {}: {e}", socket_path.display()))?;
-        wire::write_frame(
-            &mut stream,
-            wire::WireFrame::request(1, "daemon.health", serde_json::json!({})),
-        )
-        .await
-        .map_err(|e| format!("cannot send daemon.health: {e}"))?;
-        match wire::read_frame(&mut stream).await {
-            Ok(wire::WireFrame::Response { result: Ok(v), .. }) => {
-                match v.get("status").and_then(serde_json::Value::as_str) {
-                    Some("ok") => Ok(()),
-                    Some(other) => Err(format!("daemon status is '{other}'")),
-                    None => Err("daemon.health returned no status".into()),
-                }
-            }
-            Ok(wire::WireFrame::Response { result: Err(e), .. }) => {
-                Err(format!("daemon.health failed: {}", e.message))
-            }
-            Ok(_) => Err("unexpected frame in reply to daemon.health".into()),
-            Err(e) => Err(format!("no reply to daemon.health: {e}")),
+    let health = async {
+        let mut stream = connect_probe(socket_path).await?;
+        let reply = probe_rpc(&mut stream, "daemon.health", serde_json::json!({})).await?;
+        match reply.get("status").and_then(serde_json::Value::as_str) {
+            Some("ok") => Ok(()),
+            Some(other) => Err(format!("daemon status is '{other}'")),
+            None => Err("daemon.health returned no status".into()),
         }
     };
+    within_probe_limit(health).await
+}
+
+/// Asks the daemon listening on `socket_path` whether it can serve its agents, as
+/// `borrild health --ready` does.
+///
+/// Ready means that within five seconds it answers that it recovered its stored work, is not
+/// draining, has at least one agent registered, and misses no tool or gate of one.
+///
+/// # Errors
+///
+/// Returns a one-line reason, naming what is missing.
+pub async fn probe_ready(socket_path: &Path) -> Result<(), String> {
+    let ready = async {
+        let mut stream = connect_probe(socket_path).await?;
+        let hello = serde_json::json!({
+            "protocol_version": wire::PROTOCOL_VERSION,
+            "host_id": "borrild-health",
+            "role": "client",
+        });
+        probe_rpc(&mut stream, "host.hello", hello).await?;
+        let reply = probe_rpc(&mut stream, "daemon.stats", serde_json::json!({})).await?;
+        match (reply["ready"].as_bool(), reply["not_ready"].as_str()) {
+            (Some(true), _) => Ok(()),
+            (_, Some(reason)) => Err(reason.to_string()),
+            _ => Err("this daemon is too old to report readiness".into()),
+        }
+    };
+    within_probe_limit(ready).await
+}
+
+async fn within_probe_limit(
+    probe: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
     tokio::time::timeout(Duration::from_secs(5), probe)
         .await
-        .map_err(|_| "daemon.health did not answer within 5 s".to_string())?
+        .map_err(|_| "the daemon did not answer within 5 s".to_string())?
+}
+
+async fn connect_probe(socket_path: &Path) -> Result<UnixStream, String> {
+    UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("cannot connect to {}: {e}", socket_path.display()))
+}
+
+async fn probe_rpc(
+    stream: &mut UnixStream,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    wire::write_frame(stream, wire::WireFrame::request(1, method, params))
+        .await
+        .map_err(|e| format!("cannot send {method}: {e}"))?;
+    loop {
+        match wire::read_frame(stream).await {
+            Ok(wire::WireFrame::Response { result, .. }) => {
+                return result.map_err(|e| format!("{method} failed: {}", e.message));
+            }
+            Ok(wire::WireFrame::Notification { .. }) => {}
+            Ok(_) => return Err(format!("unexpected frame in reply to {method}")),
+            Err(e) => return Err(format!("no reply to {method}: {e}")),
+        }
+    }
 }

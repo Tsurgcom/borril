@@ -11,6 +11,7 @@ mod plugins_e2e;
 mod proactive_e2e;
 mod protocol_bump;
 mod python_flags;
+mod recovery_e2e;
 mod registry_e2e;
 mod sandbox_flags;
 mod sandbox_network_e2e;

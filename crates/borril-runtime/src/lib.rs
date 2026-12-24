@@ -3,6 +3,7 @@
 pub mod actor;
 pub mod agent_def;
 pub mod ask;
+mod blocked;
 pub mod builder;
 pub mod builtins;
 mod checkpoints;
@@ -54,6 +55,7 @@ pub use actor::{
 };
 pub use agent_def::{AgentDef, DEFAULT_PORT_ID};
 pub use ask::ASK_USER_TOOL;
+pub use blocked::{Blocked, BlockedAgent, BlockedReason, NotReady, RecoveryStatus};
 pub use borril_kernel::{
     ASK_USER_KIND, Dialog, DialogAnswer, DialogOption, DialogQuestion, interaction_dialog,
 };

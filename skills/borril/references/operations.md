@@ -38,7 +38,8 @@ daily_spend_per_user_usd = 20
 
 ```sh
 borrild --config /etc/borril/borril.toml     # or BORRIL_CONFIG=/etc/borril/borril.toml
-borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
+borrild health --socket /run/borril/borril.sock   # exit 0 when healthy (liveness)
+borrild health --ready --socket /run/borril/borril.sock   # exit 0 when agents are registered and complete (readiness)
 ```
 
 - Settings layer, lowest first: profile built-ins, config file, `borrild` flags, the agent's own settings. Unknown config keys and bad values stop startup with a message naming the key.
@@ -123,7 +124,7 @@ export const agent = new Agent({
 
 `db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` and `coding_secret_paths` (camelCase in TypeScript) are the daemon's: passing any of them with `socket`, `address` or `client` raises `ValueError` (`BorrilValueError`).
 
-- **Health**: answer the app's health route from `await agent.client.daemon_stats()` (`daemonStats()`), 200 when `status` is `"ok"` and 503 otherwise, including when the call fails or takes more than about 2 s. Don't restart the app when it fails: the SDK reconnects by itself.
+- **Health**: answer the app's health route from `await agent.client.daemon_stats()` (`daemonStats()`), 200 when `status` is `"ok"` and 503 otherwise, including when the call fails or takes more than about 2 s. Don't restart the app when it fails: the SDK reconnects by itself. The same reply has `ready`, `not_ready` (the reason) and `recovery` (sessions whose stored messages can't run, by agent and reason).
 - **Stopping the app**: finish open requests, then close the agent. Uvicorn does this on `SIGTERM` when the agent is opened in the lifespan; add `--timeout-graceful-shutdown 20`. Node exits at once on `SIGTERM`, so handle it: `server.close(() => agent.close())`, with `server.closeAllConnections()` after a timeout.
 - **Turns and tools**: a turn goes on in the daemon after the app disconnects, but a tool call that was running fails with `host peer disconnected before completing callback. The call may already have run, ...`, which the model reads.
 - **Deploys**: stop the old app before starting the new one, or the new one fails with `-32005`. With a host pool (`pool="web"` on every worker), restart all workers, or roll: new workers join with `takeover` (set by the deploy, e.g. an env var; the SDK sends it only on the first connection), then stop the old ones. A member gets calls only after it registers its agent.

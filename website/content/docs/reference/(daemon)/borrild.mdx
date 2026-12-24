@@ -10,7 +10,7 @@ Most settings can also come from the [config file](/docs/reference/configuration
 ```text
 borrild [OPTIONS]
 borrild --version
-borrild health [--socket PATH]
+borrild health [--ready] [--socket PATH]
 borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]
 ```
 
@@ -238,9 +238,11 @@ borrild health --socket /run/borril/borril.sock
 
 | Exit status | Meaning |
 | --- | --- |
-| 0 | The daemon answered with status `ok` within 5 seconds. |
-| 1 | Anything else, including while the daemon is draining. It prints `unhealthy: REASON` to stderr. |
+| 0 | The daemon answered with status `ok` within 5 seconds. With `--ready`, it can also serve its agents. |
+| 1 | Anything else, including while the daemon is draining. It prints `unhealthy: REASON` to stderr, or `not ready: REASON` with `--ready`. |
 | 2 | A bad argument. |
+
+With `--ready`, the check also fails until the daemon recovered its stored work, an application registered at least one agent, and every agent has its tools and its gates. Use it to decide whether to send traffic, not whether to restart the daemon: applications register their agents again after a restart, so a daemon without one is healthy.
 
 ## `borrild upgrade`
 
