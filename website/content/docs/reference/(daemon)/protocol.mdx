@@ -1219,7 +1219,7 @@ Reply `{"verdict": "pass", "normalized_output": …}` (`normalized_output` optio
 
 ### `host.invoke_hook`
 
-Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, "input": {…}}`. A `null` result means "no change", except for `before_tool`, which must answer `{"action": "allow"}` to let the call run.
+Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, "input": {…}}`. A `null` result means "no change" for every hook but `before_tool`, which must answer with an action, such as `{"action": "allow"}` to let the call run. There, `null` counts as a malformed reply.
 
 | Hook | `input` | Result |
 | --- | --- | --- |

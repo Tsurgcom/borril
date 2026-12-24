@@ -411,6 +411,7 @@ Hooks apply in every permission mode, including `allow_all`.<Language only="pyth
 ### Handler options
 
 - A handler may be a plain or async function.
+- A `before_tool` handler must always return an action. One that only logs and returns nothing counts as failed, so by default every call is denied.
 - <Language only="python">`timeout_ms`</Language><Language only="typescript">`timeoutMs`</Language> bounds how long the daemon waits.
 - <Language only="python">`on_error`</Language><Language only="typescript">`onError`</Language> chooses `"deny"` or `"allow"` when the handler fails or times out. `before_tool` denies by default; the others allow.
 

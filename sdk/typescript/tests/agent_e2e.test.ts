@@ -432,6 +432,29 @@ test("a hook added to a connected client guards the next agent", async (t) => {
   assert.equal(ran, 0);
 });
 
+test("a before_tool handler that returns nothing denies the call", async (t) => {
+  let ran = 0;
+  const refund = tool({
+    name: "refund",
+    run: () => {
+      ran += 1;
+    },
+  });
+  const provider = scripted([["refund", {}]], "Denied.");
+  const agent = new Agent({ model: SCRIPTED, tools: [refund], provider, borrildBin: BORRILD_BIN });
+  t.after(() => agent.close());
+  const silent = (() => undefined) as unknown as () => { action: "allow" };
+  agent.client.hook("before_tool", silent);
+  await agent.start();
+  const results: string[] = [];
+  for await (const event of agent.stream("refund it")) {
+    if (event.type === "tool_result") results.push(JSON.stringify(event.content));
+  }
+  assert.equal(results.length, 1);
+  assert.match(results[0] ?? "", /malformed decision/);
+  assert.equal(ran, 0);
+});
+
 test("two different tools or skills of one name fail at start", async (t) => {
   const lookup = (reply: string) => tool({ name: "lookup", run: () => reply });
   const style = (instructions: string) =>

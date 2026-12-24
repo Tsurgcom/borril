@@ -1439,8 +1439,8 @@ class BorrilClient:
         Use it as a decorator on a function taking one hook input dictionary.
         The handler may be sync or async. Valid hooks are
         `before_provider_request`, `before_tool`, `after_tool`, `on_yield`,
-        `before_compact` and `after_compact`. `before_tool` returns an action
-        such as `{"action": "allow"}`, `{"action": "edit_args", "args": ...}`,
+        `before_compact` and `after_compact`. `before_tool` must return an
+        action: `{"action": "allow"}`, `{"action": "edit_args", "args": ...}`,
         `{"action": "deny", "reason": ...}` or `{"action": "suspend", ...}`;
         `before_provider_request` returns `None` or a dictionary with any of
         `extra_body` (a dictionary), `extra_headers` (a dictionary, or a list

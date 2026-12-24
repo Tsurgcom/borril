@@ -5,7 +5,7 @@ from typing import Any
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 
-from borril import Agent, BorrilClient, ProviderSpec, tool
+from borril import Agent, BorrilClient, ProviderSpec, ToolResult, tool
 
 
 class TestHooksGuardEveryAgent(unittest.IsolatedAsyncioTestCase):
@@ -63,6 +63,32 @@ class TestHooksGuardEveryAgent(unittest.IsolatedAsyncioTestCase):
 
 
 class TestHookResults(unittest.IsolatedAsyncioTestCase):
+    async def test_a_before_tool_handler_that_returns_nothing_denies(self) -> None:
+        @tool
+        def refund() -> str:
+            """Refund an order."""
+            return "refunded"
+
+        for policy, outcome in ((None, "malformed decision"), ("allow", "refunded")):
+            with self.subTest(on_error=policy):
+                agent = Agent(
+                    model="scripted/m",
+                    provider=ProviderSpec.scripted(
+                        "scripted", [[("refund", {})], "Done."]
+                    ),
+                    tools=[refund],
+                    borrild_bin=BORRILD_BIN,
+                )
+                agent.client.hook("before_tool", on_error=policy)(lambda call: None)
+                async with agent:
+                    results = [
+                        str(event.content)
+                        async for event in agent.stream("refund it")
+                        if isinstance(event, ToolResult)
+                    ]
+                self.assertEqual(len(results), 1)
+                self.assertIn(outcome, results[0])
+
     async def request_with(self, overrides: Any) -> tuple[dict[str, Any], str]:
         server = MockSseServer([(400, "Bad Request", '{"error": {"message": "no"}}')])
         await server.start()
