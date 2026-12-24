@@ -12,7 +12,7 @@ use crate::ir::{
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The `max_tokens` sent for Claude 4.5 and later when the client set no limit. Anthropic
 /// requires the field, and every one of these models accepts this much; it covers thinking and
@@ -28,17 +28,15 @@ pub const REDACTED_PREFIX: &str = "redactedThinking";
 
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-const NATIVE_FIELDS: [&str; 10] = [
+const LEFT_OUT: [&str; 8] = [
     "cache_control",
-    "container",
-    "context_management",
     "diagnostics",
     "fallbacks",
-    "inference_geo",
-    "mcp_servers",
+    "metadata",
+    "resumption",
+    "service_tier",
     "speed",
     "thread",
-    "output_config",
 ];
 
 const ERROR_KINDS: [(u16, &str, &str); 11] = [
@@ -248,6 +246,13 @@ fn invalid(at: &str, problem: &str) -> Error {
     Error::new(400, "invalid_request", format!("{at}: {problem}"))
 }
 
+fn only_anthropic(at: &str) -> Error {
+    invalid(
+        at,
+        "works only with a provider that has the Anthropic API. Leave it out for this model",
+    )
+}
+
 fn text_field(value: &Value, name: &str, at: &str) -> Result<String, Error> {
     value
         .get(name)
@@ -267,6 +272,8 @@ fn read_request(body: &Value) -> Result<Request, Error> {
     let mut request = Request::default();
     let mut named_model = false;
     let mut early_system = Vec::new();
+    let mut thinking = &Value::Null;
+    let mut effort = None;
     for (name, value) in fields {
         if value.is_null() {
             continue;
@@ -314,7 +321,8 @@ fn read_request(body: &Value) -> Result<Request, Error> {
                             ));
                         }
                     };
-                    let parts = read_content(content, &format!("{at}.content"))?;
+                    let at = format!("{at}.content");
+                    let parts = read_content(content, &at, &mut request.rewritten)?;
                     if !parts.is_empty() {
                         request.messages.push(Message { role, parts });
                     }
@@ -372,18 +380,34 @@ fn read_request(body: &Value) -> Result<Request, Error> {
             }
             "output_format" => request.output_schema = Some(read_output_format(value, name)?),
             "output_config" => {
-                let mut rest = value
+                let config = value
                     .as_object()
-                    .cloned()
                     .ok_or_else(|| invalid(name, "must be an object"))?;
-                if let Some(format) = rest.shift_remove("format").filter(|f| !f.is_null()) {
-                    request.output_schema =
-                        Some(read_output_format(&format, "output_config.format")?);
-                }
-                if !rest.is_empty() {
-                    request.extra.insert(name.clone(), Value::Object(rest));
+                for (key, value) in config.iter().filter(|(_, value)| !value.is_null()) {
+                    let at = format!("{name}.{key}");
+                    match key.as_str() {
+                        "format" => request.output_schema = Some(read_output_format(value, &at)?),
+                        "effort" => effort = value.as_str(),
+                        "task_budget" => {
+                            request.extra.insert(at, value.clone());
+                        }
+                        _ => return Err(only_anthropic(&at)),
+                    }
                 }
             }
+            "thinking" => thinking = value,
+            "context_management" => {
+                let edits = value.get("edits").and_then(Value::as_array);
+                let edits = edits.map_or(&[][..], Vec::as_slice);
+                if !edits.iter().all(|edit| kind(edit).starts_with("clear_")) {
+                    return Err(only_anthropic(name));
+                }
+                if !edits.is_empty() {
+                    request.extra.insert(name.clone(), value.clone());
+                }
+            }
+            "mcp_servers" if *value == json!([]) => {}
+            "inference_geo" if value == "global" => {}
             "thread" if kind(value) != "create" => {
                 return Err(Error::new(
                     400,
@@ -400,9 +424,10 @@ fn read_request(body: &Value) -> Result<Request, Error> {
                      request again without it and without the unfinished turn.",
                 ));
             }
-            _ => {
+            _ if LEFT_OUT.contains(&name.as_str()) => {
                 request.extra.insert(name.clone(), value.clone());
             }
+            _ => return Err(only_anthropic(name)),
         }
     }
     if !named_model {
@@ -412,26 +437,19 @@ fn read_request(body: &Value) -> Result<Request, Error> {
         return Err(invalid("messages", "is required"));
     }
     request.system.extend(early_system);
-    request.reasoning_effort = read_effort(&request.extra);
-    request.reasoning_summary = request
-        .extra
-        .get("thinking")
-        .and_then(|thinking| thinking.get("display"))
+    request.reasoning_effort = read_effort(thinking, effort);
+    request.reasoning_summary = thinking
+        .get("display")
         .filter(|display| *display == "summarized")
         .map(|_| "auto".into());
     Ok(request)
 }
 
-fn read_effort(extra: &Map<String, Value>) -> Option<String> {
-    let thinking = extra.get("thinking").unwrap_or(&Value::Null);
+fn read_effort(thinking: &Value, effort: Option<&str>) -> Option<String> {
     if matches!(kind(thinking), "disabled" | "between_tools") {
         return Some("none".into());
     }
-    if let Some(effort) = extra
-        .get("output_config")
-        .and_then(|config| config.get("effort"))
-        .and_then(Value::as_str)
-    {
+    if let Some(effort) = effort {
         return Some(effort.into());
     }
     let budget = thinking.get("budget_tokens").and_then(Value::as_u64)?;
@@ -474,12 +492,17 @@ fn read_tools(value: &Value, request: &mut Request) -> Result<(), Error> {
     let list = value
         .as_array()
         .ok_or_else(|| invalid("tools", "must be a list"))?;
-    let mut native = Vec::new();
     for (index, tool) in list.iter().enumerate() {
         let at = format!("tools.{index}");
         if !matches!(kind(tool), "" | "custom") {
-            native.push(tool.clone());
-            continue;
+            return Err(invalid(
+                &format!("{at}.type"),
+                &format!(
+                    "{:?} tools work only with a provider that has the Anthropic API. Use a \
+                     custom tool",
+                    kind(tool)
+                ),
+            ));
         }
         let parameters = tool
             .get("input_schema")
@@ -499,13 +522,14 @@ fn read_tools(value: &Value, request: &mut Request) -> Result<(), Error> {
             parameters,
         });
     }
-    if !native.is_empty() {
-        request.extra.insert("tools".into(), Value::Array(native));
-    }
     Ok(())
 }
 
-fn read_content(content: &Value, at: &str) -> Result<Vec<Part>, Error> {
+fn read_content(
+    content: &Value,
+    at: &str,
+    rewritten: &mut BTreeSet<String>,
+) -> Result<Vec<Part>, Error> {
     let blocks = match content {
         Value::String(text) => return Ok(vec![Part::Text(text.clone())]),
         Value::Array(blocks) => blocks,
@@ -525,7 +549,7 @@ fn read_content(content: &Value, at: &str) -> Result<Vec<Part>, Error> {
         };
         match kind(block) {
             "text" => parts.push(Part::Text(text_field(block, "text", &at)?)),
-            "image" | "document" => parts.extend(read_source(block, &at)?),
+            "image" | "document" => parts.extend(read_source(block, &at, rewritten)?),
             "thinking" => parts.push(Part::Reasoning {
                 text: text_field(block, "thinking", &at)?,
                 signature: optional("signature")
@@ -558,6 +582,7 @@ fn read_content(content: &Value, at: &str) -> Result<Vec<Part>, Error> {
                 content: read_content(
                     block.get("content").unwrap_or(&Value::Null),
                     &format!("{at}.content"),
+                    rewritten,
                 )?,
                 is_error: block.get("is_error").and_then(Value::as_bool) == Some(true)
                     || block.get("status").and_then(Value::as_str) == Some("failed"),
@@ -574,20 +599,76 @@ fn read_content(content: &Value, at: &str) -> Result<Vec<Part>, Error> {
                 parts.push(Part::Text(lines.join("\n")));
             }
             "compaction" => parts.extend(optional("content").map(Part::Text)),
-            "server_tool_use" | "mcp_tool_use" | "tool_reference" | "fallback" => {}
-            other if other.ends_with("_tool_result") => {}
+            "fallback" => {
+                rewritten.insert("fallback".into());
+            }
             other => {
-                return Err(invalid(
-                    &format!("{at}.type"),
-                    &format!("{other:?} content can only be sent to Anthropic"),
-                ));
+                let Some(note) = server_note(block) else {
+                    return Err(invalid(
+                        &format!("{at}.type"),
+                        &format!("{other:?} content can only be sent to Anthropic"),
+                    ));
+                };
+                rewritten.insert(other.into());
+                parts.push(Part::Text(format!("\n[{note}]\n")));
             }
         }
     }
     Ok(parts)
 }
 
-fn read_source(block: &Value, at: &str) -> Result<Vec<Part>, Error> {
+fn server_note(block: &Value) -> Option<String> {
+    let text = |name: &str| block.get(name).and_then(Value::as_str).unwrap_or_default();
+    let block_kind = kind(block);
+    if matches!(block_kind, "server_tool_use" | "mcp_tool_use") {
+        let input = readable(block.get("input").unwrap_or(&Value::Null));
+        return Some(format!("Called {} with {input}", text("name")));
+    }
+    if block_kind == "tool_reference" {
+        return Some(format!("Loaded the tool {}", text("tool_name")));
+    }
+    let tool = block_kind.strip_suffix("_tool_result")?;
+    let is_name = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
+    if !tool.bytes().all(is_name) {
+        return None;
+    }
+    let result = match block.get("content").unwrap_or(&Value::Null) {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) if blocks.iter().all(|block| kind(block) == "text") => {
+            let texts = blocks.iter().filter_map(|block| block["text"].as_str());
+            texts.collect::<Vec<_>>().join("\n")
+        }
+        other => readable(other).to_string(),
+    };
+    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+    let verb = if failed { "failed" } else { "returned" };
+    Some(format!("{tool} {verb}: {result}"))
+}
+
+fn readable(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let is_file = kind(value) == "base64";
+            fields
+                .iter()
+                .filter(|(name, value)| {
+                    !value.is_null()
+                        && !name.starts_with("encrypted_")
+                        && !(is_file && *name == "data")
+                })
+                .map(|(name, value)| (name.clone(), readable(value)))
+                .collect()
+        }
+        Value::Array(items) => items.iter().map(readable).collect(),
+        other => other.clone(),
+    }
+}
+
+fn read_source(
+    block: &Value,
+    at: &str,
+    rewritten: &mut BTreeSet<String>,
+) -> Result<Vec<Part>, Error> {
     let at = format!("{at}.source");
     let source = block.get("source").unwrap_or(&Value::Null);
     let document = kind(block) == "document";
@@ -615,6 +696,7 @@ fn read_source(block: &Value, at: &str) -> Result<Vec<Part>, Error> {
         "content" => parts.extend(read_content(
             source.get("content").unwrap_or(&Value::Null),
             &format!("{at}.content"),
+            rewritten,
         )?),
         "file" => {
             return Err(invalid(
@@ -666,26 +748,7 @@ fn write_request(request: &Request) -> Result<Value, Error> {
     body.insert("model".into(), json!(request.model));
     body.insert("max_tokens".into(), json!(max_tokens));
 
-    for name in NATIVE_FIELDS {
-        if let Some(value) = request.extra.get(name) {
-            body.insert(name.into(), value.clone());
-        }
-    }
-    if let Some(metadata) = request.extra.get("metadata").and_then(Value::as_object)
-        && metadata.keys().all(|key| key == "user_id")
-    {
-        body.insert("metadata".into(), json!(metadata));
-    }
-    if let Some(tier @ ("auto" | "standard_only")) =
-        request.extra.get("service_tier").and_then(Value::as_str)
-    {
-        body.insert("service_tier".into(), json!(tier));
-    }
-
-    let mut output = match body.shift_remove("output_config") {
-        Some(Value::Object(config)) => config,
-        _ => Map::new(),
-    };
+    let mut output = Map::new();
     if let Some(wanted) = &request.output_schema {
         match &wanted.schema {
             None => system.push("Answer only with one JSON object, with no other text.".into()),
@@ -706,19 +769,7 @@ fn write_request(request: &Request) -> Result<Value, Error> {
             )),
         }
     }
-    let native_thinking = request
-        .extra
-        .get("thinking")
-        .filter(|value| match kind(value) {
-            "adaptive" | "disabled" | "between_tools" => true,
-            "enabled" => value.get("budget_tokens").is_some(),
-            _ => false,
-        });
-    let thinking = if native_thinking.is_some() || output.contains_key("effort") {
-        native_thinking.cloned()
-    } else {
-        write_effort(request, &abilities, max_tokens, &mut output)?
-    };
+    let thinking = write_effort(request, &abilities, max_tokens, &mut output)?;
     let is_thinking = thinking
         .as_ref()
         .is_some_and(|value| matches!(kind(value), "adaptive" | "enabled"));
@@ -841,7 +892,7 @@ fn write_sampling(
 }
 
 fn write_tools(request: &Request, body: &mut Map<String, Value>) {
-    let mut tools: Vec<Value> = request
+    let tools: Vec<Value> = request
         .tools
         .iter()
         .map(|tool| {
@@ -869,9 +920,6 @@ fn write_tools(request: &Request, body: &mut Map<String, Value>) {
             Value::Object(out)
         })
         .collect();
-    if let Some(native) = request.extra.get("tools").and_then(Value::as_array) {
-        tools.extend(native.iter().filter(|tool| is_native_tool(tool)).cloned());
-    }
     if tools.is_empty() {
         return;
     }
@@ -889,14 +937,6 @@ fn write_tools(request: &Request, body: &mut Map<String, Value>) {
         choice["disable_parallel_tool_use"] = json!(true);
     }
     body.insert("tool_choice".into(), choice);
-}
-
-fn is_native_tool(tool: &Value) -> bool {
-    let name = kind(tool);
-    name == "mcp_toolset"
-        || name.rsplit_once('_').is_some_and(|(_, date)| {
-            date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())
-        })
 }
 
 fn is_open(schema: &Value) -> bool {

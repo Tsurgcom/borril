@@ -472,8 +472,42 @@ fn reads_a_whole_request() {
         request.output_schema.unwrap().schema,
         Some(json!({"type": "array", "items": {"type": "string"}}))
     );
-    assert_eq!(request.extra["generationConfig"], json!({"logprobs": 2}));
-    assert_eq!(request.extra["safetySettings"], json!([]));
+    assert!(request.extra.is_empty());
+}
+
+#[test]
+fn settings_only_gemini_has_are_named_or_refused() {
+    let read = |name: &str, value: Value| {
+        let mut body =
+            json!({"model": "m", "contents": [], "generationConfig": {}, "toolConfig": {}});
+        match name.split_once('.') {
+            Some((parent, child)) => body[parent][child] = value,
+            None => body[name] = value,
+        }
+        Gemini.read_request(&body)
+    };
+    for (name, path) in [
+        ("safety_settings", "safetySettings"),
+        ("labels", "labels"),
+        (
+            "generationConfig.media_resolution",
+            "generationConfig.mediaResolution",
+        ),
+    ] {
+        let request = read(name, json!({"a": 1})).unwrap();
+        assert_eq!(Vec::from_iter(request.extra.keys()), [path]);
+    }
+    for name in [
+        "cachedContent",
+        "other",
+        "generationConfig.responseLogprobs",
+        "generationConfig.speechConfig",
+        "toolConfig.retrievalConfig",
+    ] {
+        let error = read(name, json!(true)).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.starts_with(name), "{}", error.message);
+    }
 }
 
 #[test]

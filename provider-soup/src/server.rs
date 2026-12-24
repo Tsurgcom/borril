@@ -1,6 +1,6 @@
 //! The local HTTP API.
 
-use crate::config::Format;
+use crate::config::{Format, RequestRules};
 use crate::credentials::Credentials;
 use crate::dashboard;
 use crate::error::Error;
@@ -16,7 +16,7 @@ use crate::upstream::{self, RawObject, SseDecoder};
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -29,7 +29,7 @@ use futures::stream::{self, BoxStream};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::pin;
@@ -45,6 +45,7 @@ const AFTER_FINISH_WAIT: Duration = Duration::from_secs(1);
 const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
 const LAST_ERROR_LENGTH: usize = 300;
 const DONE: &str = "[DONE]";
+const CHANGED: &str = "x-provider-soup-changed";
 const FORMAT_HEADERS: [&str; 2] = ["anthropic-beta", "openai-beta"];
 const SESSION_HEADERS: [&str; 1] = ["x-opencode-session"];
 const GEMINI_CLIENT_HEADERS: [&str; 2] = ["x-goog-api-client", "x-goog-api-key"];
@@ -931,6 +932,18 @@ impl Call {
         Ok(body.to_string().into())
     }
 
+    fn dropped(&self, rules: &RequestRules) -> Result<BTreeSet<String>, Error> {
+        if rules.drop.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let body = RawObject::parse(&self.body)?;
+        let is_set = |name: &&String| {
+            let value: Option<&RawValue> = body.get(name);
+            value.is_some_and(|value| value.get() != "null")
+        };
+        Ok(rules.drop.iter().filter(is_set).cloned().collect())
+    }
+
     fn read(&self, target: &Target) -> Result<Request, Error> {
         let mut request = self.codec.read_request(&self.value()?)?;
         request.model.clone_from(&target.model);
@@ -1258,12 +1271,17 @@ fn prepare<'a>(
         rules.defaults.clear();
     }
     let hide_usage = same && ask_usage && !call.wants_usage();
+    let mut changes = call.dropped(&rules)?;
     let (request, body) = if same {
-        let request = Request {
+        let mut request = Request {
             model: target.model.clone(),
             stream: call.stream,
             ..Request::default()
         };
+        if let Some(options) = &call.stream_options {
+            let options = Value::Object(options.clone());
+            request.extra.insert("stream_options".into(), options);
+        }
         let mut set = Vec::new();
         if call.model_in_body {
             set.push(("model", Value::from(target.model.as_str()).to_string()));
@@ -1281,9 +1299,12 @@ fn prepare<'a>(
             request.max_output_tokens =
                 models::output_limit(app, &target.provider, &target.config, &target.model);
         }
-        let extra = std::mem::take(&mut request.extra);
-        let body = codec.write_request(&request)?.to_string();
-        request.extra = extra;
+        let mut sent = codec.write_request(&request)?;
+        let body = sent.to_string();
+        if let Some(fields) = sent.as_object_mut() {
+            fields.retain(|name, _| !rules.drop.contains(name));
+        }
+        changes.extend(request.changes(&sent));
         if target.format == Format::OpenaiChat && !ask_usage {
             rules.drop.push("stream_options".into());
         }
@@ -1292,6 +1313,8 @@ fn prepare<'a>(
             RawObject::parse(body.as_bytes())?.rewrite(&[], &rules),
         )
     };
+    let changes = Vec::from_iter(changes).join(", ");
+    let changes = HeaderValue::from_str(&changes).ok();
     let own_path = target.config.path.as_ref();
     let mut path = own_path
         .filter(|_| target.format == target.config.format)
@@ -1308,6 +1331,7 @@ fn prepare<'a>(
         request,
         path,
         body,
+        changes: changes.filter(|names| !names.is_empty()),
         same,
         hide_usage,
         secrets,
@@ -1322,6 +1346,7 @@ struct Exchange<'a> {
     request: Request,
     path: String,
     body: Vec<u8>,
+    changes: Option<HeaderValue>,
     same: bool,
     hide_usage: bool,
     secrets: &'a [String],
@@ -1361,11 +1386,14 @@ impl Exchange<'_> {
 
     async fn receive(mut self, response: reqwest::Response) -> Result<Answer, Failure> {
         let Self { app, call, .. } = self;
-        let headers = if self.same {
+        let mut headers = if self.same {
             passed_headers(response.headers())
         } else {
             HeaderMap::new()
         };
+        if let Some(changes) = self.changes.take() {
+            headers.insert(CHANGED, changes);
+        }
         let kind = response.headers().get(header::CONTENT_TYPE);
         let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
         let is_events = kind.starts_with("text/event-stream")
@@ -1874,7 +1902,14 @@ impl Outlet {
                 () = sleep(self.app.limits.keep_alive) => return Some(self.framing.keep_alive()),
             };
             self.stage = match result {
-                Ok(Answer::Stream(_, relay)) => Stage::Relaying(relay),
+                Ok(Answer::Stream(headers, mut relay)) => {
+                    let changes = headers.get(CHANGED).and_then(|value| value.to_str().ok());
+                    if let Some(changes) = changes.filter(|_| !self.call.array) {
+                        let comment = format!(": {CHANGED}: {changes}\n\n");
+                        relay.out.push_front(comment.into());
+                    }
+                    Stage::Relaying(relay)
+                }
                 Ok(Answer::Whole(_, body)) => Stage::Closing([body].into()),
                 Err(failure) => {
                     let request = Request {

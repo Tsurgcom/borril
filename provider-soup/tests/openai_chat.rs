@@ -359,7 +359,9 @@ fn a_client_request_is_read_in_every_accepted_shape() {
         "stream_options": {"include_usage": true},
         "seed": 3,
         "top_k": 40,
-        "logprobs": true,
+        "logprobs": false,
+        "modalities": ["text"],
+        "verbosity": "low",
         "temperature": null,
         "tool_choice": "required",
         "response_format": {"type": "text"},
@@ -372,7 +374,8 @@ fn a_client_request_is_read_in_every_accepted_shape() {
     assert_eq!(request.tool_choice, Some(ToolChoice::Required));
     assert!(request.stream);
     assert_eq!((request.seed, request.top_k), (Some(3), Some(40)));
-    assert_eq!(request.extra["logprobs"], true);
+    let left_out: Vec<&String> = request.extra.keys().collect();
+    assert_eq!(left_out, ["stream_options", "verbosity"]);
     assert_eq!(
         request.messages,
         [

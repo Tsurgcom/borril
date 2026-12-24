@@ -2,6 +2,7 @@
 
 use crate::config::Format;
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 /// Opaque data a provider attaches to thinking or a tool call and wants back unchanged. Only
 /// providers speaking the format it came from understand it.
@@ -89,8 +90,45 @@ pub struct Request {
     pub output_schema: Option<OutputSchema>,
     /// Whether the client asked for a stream.
     pub stream: bool,
-    /// Fields with no neutral meaning, kept only when both sides speak the same format.
+    /// The client's settings that other formats have no field for, by path such as
+    /// `text.verbosity`. Only settings an answer can do without are here: a request with any
+    /// other is refused. They are not sent, and [`Request::changes`] names them.
     pub extra: Map<String, Value>,
+    /// The kinds of content other formats have no place for, such as `server_tool_use`. They
+    /// were turned into text, or left out when they held nothing to tell the model.
+    pub rewritten: BTreeSet<String>,
+}
+
+impl Request {
+    /// Names what the client sent and `body`, this request in a provider's format, lacks: the
+    /// settings that were left out and the kinds of content that were rewritten.
+    pub fn changes(&self, body: &Value) -> Vec<String> {
+        let settings = body.get("generationConfig").unwrap_or(body);
+        let is_set = |penalty: Option<f64>| penalty.is_some_and(|penalty| penalty != 0.0);
+        let sampling = [
+            ("temperature", "temperature", self.temperature.is_some()),
+            ("top_p", "topP", self.top_p.is_some()),
+            ("top_k", "topK", self.top_k.is_some()),
+            ("seed", "seed", self.seed.is_some()),
+            (
+                "presence_penalty",
+                "presencePenalty",
+                is_set(self.presence_penalty),
+            ),
+            (
+                "frequency_penalty",
+                "frequencyPenalty",
+                is_set(self.frequency_penalty),
+            ),
+        ];
+        let sampling = sampling.into_iter().filter_map(|(name, gemini, wanted)| {
+            let sent = settings.get(name).or_else(|| settings.get(gemini));
+            (wanted && sent.is_none()).then(|| name.to_owned())
+        });
+        let extra = self.extra.keys().filter(|name| *name != "stream_options");
+        let named = extra.chain(&self.rewritten).cloned();
+        named.chain(sampling).collect()
+    }
 }
 
 /// A required output shape.

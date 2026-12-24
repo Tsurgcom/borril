@@ -21,7 +21,13 @@ const ONE_CALL: &str = "Call at most one function in each reply.";
 
 const FROM_DEVELOPER: &str = "Instructions from the developer:\n";
 
-const TOKENS_ONLY_GEMINI_HOLDS: [&str; 2] = ["cachedContent", "continuationToken"];
+const LEFT_OUT: [&str; 5] = [
+    "generationConfig.mediaResolution",
+    "labels",
+    "safetySettings",
+    "serviceTier",
+    "store",
+];
 
 impl Codec for Gemini {
     fn format(&self) -> Format {
@@ -63,29 +69,16 @@ impl Codec for Gemini {
             if let Some(calling) = take(&mut config, "functionCallingConfig") {
                 read_tool_choice(&calling, &mut request)?;
             }
-            if !config.is_empty() {
-                request.extra.insert("toolConfig".into(), config.into());
-            }
+            leave_out(&mut request, "toolConfig.", config)?;
         }
         if let Some(config) = take(&mut rest, "generationConfig") {
             let Value::Object(config) = config else {
                 return Err(invalid("generationConfig must be an object."));
             };
             let other = read_generation_config(config, &mut request)?;
-            if !other.is_empty() {
-                request
-                    .extra
-                    .insert("generationConfig".into(), other.into());
-            }
+            leave_out(&mut request, "generationConfig.", other)?;
         }
-        for name in TOKENS_ONLY_GEMINI_HOLDS {
-            if take(&mut rest, name).is_some() {
-                return Err(only_gemini(name));
-            }
-        }
-        for (name, value) in rest {
-            request.extra.insert(camel(&name), value);
-        }
+        leave_out(&mut request, "", rest)?;
         Ok(request)
     }
 
@@ -370,6 +363,20 @@ fn object(arguments: &str) -> Option<Value> {
 
 fn only_gemini(what: &str) -> Error {
     invalid(format!("{what} works only with a Gemini provider."))
+}
+
+fn leave_out(request: &mut Request, at: &str, fields: Map<String, Value>) -> Result<(), Error> {
+    for (name, value) in fields {
+        let path = format!("{at}{}", camel(&name));
+        if value.is_null() || value == json!([]) || value == json!({}) {
+            continue;
+        }
+        if !LEFT_OUT.contains(&path.as_str()) {
+            return Err(only_gemini(&path));
+        }
+        request.extra.insert(path, value);
+    }
+    Ok(())
 }
 
 fn read_system(system: &Value) -> Result<Vec<String>, Error> {
@@ -902,10 +909,12 @@ fn read_generation_config(
     if list(&modalities).iter().any(|kind| kind != "TEXT") {
         return Err(only_gemini("generationConfig.responseModalities"));
     }
-    Ok(config
-        .into_iter()
-        .map(|(name, value)| (camel(&name), value))
-        .collect())
+    let wants_logprobs = take(&mut config, "responseLogprobs") == Some(Value::Bool(true));
+    take(&mut config, "logprobs");
+    if wants_logprobs {
+        return Err(only_gemini("generationConfig.responseLogprobs"));
+    }
+    Ok(config)
 }
 
 fn read_output_schema(config: &mut Map<String, Value>, request: &mut Request) -> Result<(), Error> {

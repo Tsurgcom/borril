@@ -247,8 +247,8 @@ fn reads_a_plain_question() {
     assert_eq!(
         Value::Object(request.extra),
         json!({
-            "reasoning": { "context": "auto" },
-            "text": { "verbosity": "low" },
+            "reasoning.context": "auto",
+            "text.verbosity": "low",
             "store": true,
             "metadata": { "a": "b" },
         })

@@ -645,6 +645,131 @@ async fn a_conversation_can_move_between_providers() {
     }
 }
 
+const NAMES: &str = "x-provider-soup-changed";
+
+#[tokio::test]
+async fn settings_the_provider_cannot_have_are_refused_by_name() {
+    let mock = Mock::new(vec![]).await;
+    let soup = Soup::with(
+        vec![
+            ("c", provider("openai_chat", &mock.url, "")),
+            ("a", provider("anthropic_messages", &mock.url, "")),
+        ],
+        "",
+        |_| {},
+    )
+    .await;
+    let search = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+    let servers = json!([{"type": "url", "url": "https://x.test", "name": "x"}]);
+    for (path, model, field, value, named) in [
+        ("messages", "c/m", "tools", search, "tools.0.type"),
+        ("messages", "c/m", "mcp_servers", servers, "mcp_servers"),
+        ("messages", "c/m", "container", json!("c1"), "container"),
+        (
+            "chat/completions",
+            "a/m",
+            "logprobs",
+            json!(true),
+            "logprobs",
+        ),
+        (
+            "chat/completions",
+            "a/m",
+            "web_search_options",
+            json!({}),
+            "web_search_options",
+        ),
+        ("responses", "c/m", "new", json!(1), "new"),
+    ] {
+        let mut body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+        if path == "responses" {
+            body = json!({"model": model, "input": "hi"});
+        }
+        body[field] = value;
+        let response = soup.post(&format!("/v1/{path}"), body.to_string()).await;
+        assert_eq!(response.status(), 400, "{field}");
+        let answer: Value = response.json().await.unwrap();
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(named), "{message}");
+    }
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_names_what_the_provider_did_not_get() {
+    let slow = vec![
+        Step::Sleep(300),
+        events(),
+        send(chat_delta("late")),
+        send(CHAT_END),
+    ];
+    let mock = Mock::new(vec![
+        whole(200, "", CHAT_ANSWER),
+        vec![events(), send(chat_delta("hello")), send(CHAT_END)],
+        slow,
+        whole(200, "", CHAT_ANSWER),
+    ])
+    .await;
+    let config = provider(
+        "openai_chat",
+        &mock.url,
+        "[request]\ndrop = [\"seed\", \"temperature\"]",
+    );
+    let soup = Soup::with(vec![("c", config)], "", |app| {
+        app.limits.keep_alive = Duration::from_millis(100);
+    })
+    .await;
+    let mut body = json!({"model": "c/m", "max_tokens": 9, "temperature": 0.5, "messages": [
+        {"role": "user", "content": "tides?"},
+        {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "tides"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+                {"type": "web_search_result", "title": "Tides", "url": "https://x.test", "encrypted_content": "SEALED"},
+            ]},
+            {"type": "text", "text": "Twice a day."},
+        ]},
+        {"role": "user", "content": "go on"},
+    ]});
+    let names = "server_tool_use, temperature, web_search_tool_result";
+    let answer = soup.post("/v1/messages", body.to_string()).await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.headers()[NAMES], names);
+    let sent = String::from_utf8(mock.requests()[0].body.clone()).unwrap();
+    assert!(sent.contains("Called web_search with"), "{sent}");
+    assert!(sent.contains("https://x.test"), "{sent}");
+    assert!(!sent.contains("SEALED"), "{sent}");
+
+    body["stream"] = true.into();
+    let answer = soup.post("/v1/messages", body.to_string()).await;
+    assert_eq!(answer.headers()[NAMES], names);
+    assert!(answer.text().await.unwrap().contains("hello"));
+
+    let answer = soup.post("/v1/messages", body.to_string()).await;
+    assert!(!answer.headers().contains_key(NAMES));
+    let text = answer.text().await.unwrap();
+    assert!(
+        text.contains(&format!("\n\n: {NAMES}: {names}\n\n")),
+        "{text}"
+    );
+    assert!(text.contains("late"), "{text}");
+
+    let body = json!({"model": "c/m", "seed": 1, "user": "u", "messages": []});
+    let answer = soup.post("/v1/chat/completions", body.to_string()).await;
+    assert_eq!(answer.headers()[NAMES], "seed");
+    assert_eq!(answer.text().await.unwrap(), CHAT_ANSWER);
+}
+
+#[tokio::test]
+async fn a_whole_answer_streamed_to_a_client_keeps_the_usage_it_asked_for() {
+    let mock = Mock::new(vec![whole(200, "", CHAT_ANSWER)]).await;
+    let soup = Soup::one("openai_chat", &mock).await;
+    let body = json!({"model": "p/m", "stream": true, "stream_options": {"include_usage": true},
+        "logprobs": true, "messages": [{"role": "user", "content": "hi"}]});
+    let answer = soup.post("/v1/chat/completions", body.to_string()).await;
+    let text = answer.text().await.unwrap();
+    assert!(text.contains("\"prompt_tokens\":7"), "{text}");
+}
+
 const FORMATS: [(&str, &str); 4] = [
     ("openai_chat", "gpt-x"),
     ("openai_responses", "gpt-x"),

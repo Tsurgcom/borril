@@ -157,6 +157,11 @@ curl http://127.0.0.1:8790/v1beta/models/openai/gpt-5-mini:generateContent \
   -d '{"contents": [{"role": "user", "parts": [{"text": "Hello"}]}]}'
 ```
 
+When the app and the provider speak different formats, some settings have no counterpart:
+
+- A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it.
+- A setting the answer can do without, such as `service_tier`, is left out. Earlier results of Anthropic's own tools are sent as text. The answer's `x-provider-soup-changed` header names both.
+
 `GET /v1/models` lists the models. The provider's name can be left out when only one connected provider has the model.
 
 ## Aliases and fallbacks

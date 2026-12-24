@@ -23,6 +23,18 @@ Some providers route the requests of one conversation to the same place, and Ope
 
 What comes from 2 and 3 is sent as a hash, because a client's ID can hold a name.
 
+## What a conversion can't carry
+
+Each format has things the others don't. Nothing a client sent disappears without the client being told:
+
+- **Refused.** A setting or tool that decides what the answer is or where it comes from, such as `logprobs`, `container` or Anthropic's `web_search`, is an error 400 that names the field. So is a field the codec doesn't know.
+- **Left out and named.** A setting an answer can do without, such as `service_tier` or `prompt_cache_key`, is in the codec's `LEFT_OUT` list. The same goes for a sampling setting the model or format doesn't take.
+- **Turned into text and named.** The results of tools that Anthropic ran stay in the conversation as text, because a session that moves to another provider must go on, and the model must still know what was found. Only encrypted data and files are dropped from them.
+
+The answer names what was left out or rewritten in the header `x-provider-soup-changed: service_tier, web_search_tool_result`. When a stream's headers have already gone, it is an SSE comment before the first event instead. A Gemini stream sent as a JSON array has no comments, so nothing names the changes there if its headers have already gone. The header also names the client's own fields that the provider's `[request]` `drop` removed, for the same format too.
+
+A new field goes into `LEFT_OUT` only if every answer without it is one the client could have got with it.
+
 ## The socket and the web address
 
 Exactly one server runs for each settings folder: it holds a lock on `server.json` there, which records its process and its socket. It always listens on a Unix socket and, when asked, on a web address, `127.0.0.1:8790` or another port. Both serve the same HTTP API.

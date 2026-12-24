@@ -229,8 +229,10 @@ fn reads_a_full_request() {
         "tools": [
             {"name": "look", "description": "Looks", "strict": true,
              "input_schema": {"type": "object", "properties": {}, "additionalProperties": false}},
-            {"type": "web_search_20260318", "name": "web_search"},
         ],
+        "mcp_servers": [],
+        "inference_geo": "global",
+        "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
         "tool_choice": {"type": "tool", "name": "look", "disable_parallel_tool_use": true},
         "messages": [
             {"role": "system", "content": "Zero"},
@@ -281,8 +283,8 @@ fn reads_a_full_request() {
         Some(json!({"type": "object"}))
     );
     assert_eq!(request.top_k, Some(5));
-    assert!(!request.extra.contains_key("top_k"));
-    assert_eq!(request.extra["tools"][0]["name"], "web_search");
+    let left_out: Vec<&String> = request.extra.keys().collect();
+    assert_eq!(left_out, ["metadata", "context_management"]);
     assert_eq!(
         request.messages,
         [
@@ -336,13 +338,12 @@ fn reads_a_full_request() {
 }
 
 #[test]
-fn a_native_request_survives_a_round_trip() {
+fn a_request_survives_a_round_trip() {
     let body = json!({
         "model": "claude-opus-4-6",
         "max_tokens": 4000,
-        "metadata": {"user_id": "u1"},
-        "output_config": {"effort": "max", "task_budget": {"type": "tokens", "total": 20000}},
-        "thinking": {"type": "adaptive", "display": "omitted"},
+        "output_config": {"effort": "max"},
+        "thinking": {"type": "adaptive", "display": "summarized"},
         "system": "Be brief",
         "messages": [
             {"role": "user", "content": [{"type": "text", "text": "Go"}]},
@@ -359,7 +360,6 @@ fn a_native_request_survives_a_round_trip() {
         ],
         "tools": [
             {"name": "look", "description": "Looks", "input_schema": {"type": "object", "properties": {}}},
-            {"type": "bash_20250124", "name": "bash"},
         ],
         "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
         "stop_sequences": ["END"],
@@ -410,6 +410,27 @@ fn names_the_wrong_field() {
             json!({"model": "m", "messages": [], "max_tokens": "9"}),
             "max_tokens",
         ),
+        (
+            json!({"model": "m", "messages": [], "tools": [{"type": "bash_20250124", "name": "bash"}]}),
+            "tools.0.type",
+        ),
+        (
+            json!({"model": "m", "messages": [], "mcp_servers": [{"type": "url"}]}),
+            "mcp_servers",
+        ),
+        (
+            json!({"model": "m", "messages": [], "output_config": {"other": 1}}),
+            "output_config.other",
+        ),
+        (
+            json!({"model": "m", "messages": [], "context_management": {"edits": [{"type": "compact_20260112"}]}}),
+            "context_management",
+        ),
+        (
+            json!({"model": "m", "messages": [], "inference_geo": "us"}),
+            "inference_geo",
+        ),
+        (json!({"model": "m", "messages": [], "new": 1}), "new"),
     ] {
         let error = CODEC.read_request(&body).expect_err(at);
         assert_eq!(error.status, 400);
@@ -811,20 +832,78 @@ fn writes_output_schemas() {
 }
 
 #[test]
-fn ignores_fields_of_other_formats() {
+fn names_what_the_model_does_not_get() {
     let mut request = request("claude-opus-5-6");
-    for (name, value) in [
-        ("metadata", json!({"team": "a"})),
-        ("service_tier", json!("flex")),
-        ("thinking", json!({"type": "enabled"})),
-        ("tools", json!([{"type": "web_search"}])),
-        ("logprobs", json!(true)),
-    ] {
-        request.extra.insert(name.into(), value);
-    }
+    request
+        .extra
+        .insert("metadata".into(), json!({"team": "a"}));
+    request.extra.insert("stream_options".into(), json!({}));
+    request.rewritten.insert("server_tool_use".into());
+    request.temperature = Some(0.5);
+    request.seed = Some(1);
+    request.presence_penalty = Some(0.0);
     let body = write(&request);
     let names: Vec<&String> = body.as_object().expect("an object").keys().collect();
     assert_eq!(names, ["model", "max_tokens", "messages"]);
+    assert_eq!(
+        request.changes(&body),
+        ["metadata", "server_tool_use", "temperature", "seed"]
+    );
+}
+
+#[test]
+fn server_tool_history_becomes_text() {
+    let request = read(json!({"model": "m", "messages": [
+        {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "tides"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+                {"type": "web_search_result", "title": "Tides", "url": "https://x.test",
+                 "encrypted_content": "SEALED", "page_age": null},
+            ]},
+            {"type": "mcp_tool_use", "id": "m1", "name": "lookup", "server_name": "s", "input": {}},
+            {"type": "mcp_tool_result", "tool_use_id": "m1", "is_error": true,
+             "content": [{"type": "text", "text": "no"}, {"type": "text", "text": "access"}]},
+            {"type": "code_execution_tool_result", "tool_use_id": "c1",
+             "content": {"stdout": "4", "file": {"type": "base64", "data": "QUJD"}}},
+            {"type": "fallback"},
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+            {"type": "tool_reference", "tool_name": "look"},
+        ]}]},
+    ]}));
+    assert_eq!(
+        request.messages,
+        [
+            assistant(vec![
+                text("\n[Called web_search with {\"query\":\"tides\"}]\n"),
+                text(
+                    "\n[web_search returned: [{\"type\":\"web_search_result\",\"title\":\"Tides\",\"url\":\"https://x.test\"}]]\n"
+                ),
+                text("\n[Called lookup with {}]\n"),
+                text("\n[mcp failed: no\naccess]\n"),
+                text(
+                    "\n[code_execution returned: {\"stdout\":\"4\",\"file\":{\"type\":\"base64\"}}]\n"
+                ),
+            ]),
+            user(vec![Part::ToolResult {
+                id: "t".into(),
+                content: vec![text("\n[Loaded the tool look]\n")],
+                is_error: false,
+            }]),
+        ]
+    );
+    assert_eq!(
+        Vec::from_iter(&request.rewritten),
+        [
+            "code_execution_tool_result",
+            "fallback",
+            "mcp_tool_result",
+            "mcp_tool_use",
+            "server_tool_use",
+            "tool_reference",
+            "web_search_tool_result",
+        ]
+    );
 }
 
 #[test]

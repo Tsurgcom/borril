@@ -33,6 +33,26 @@ const CONVERTED_FIELDS: &[&str] = &[
     "temperature",
     "top_p",
     "stream",
+    "reasoning",
+    "text",
+];
+
+const LEFT_OUT: &[&str] = &[
+    "client_metadata",
+    "include",
+    "max_tool_calls",
+    "metadata",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "reasoning.context",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "stream_options",
+    "text.verbosity",
+    "truncation",
+    "user",
 ];
 
 const PERMANENT_FAILURES: &[&str] = &[
@@ -99,9 +119,9 @@ impl Codec for OpenaiResponses {
     }
 
     fn read_request(&self, body: &Value) -> Result<Request, Error> {
-        let Some(fields) = body.as_object() else {
+        if !body.is_object() {
             return Err(bad("The request body must be a JSON object."));
-        };
+        }
         refuse_unsupported(body)?;
         let mut request = Request {
             model: required_text(body, "", "model")?.into(),
@@ -133,18 +153,13 @@ impl Codec for OpenaiResponses {
             };
             request.reasoning_summary = summary.map(Into::into);
             let converted = ["effort", "summary", "generate_summary"];
-            keep_rest(&mut request.extra, "reasoning", reasoning, &converted);
+            leave_out(&mut request, "reasoning.", reasoning, &converted)?;
         }
         if let Some(text) = read_object(body, "text")? {
             request.output_schema = read_output_schema(text)?;
-            keep_rest(&mut request.extra, "text", text, &["format"]);
+            leave_out(&mut request, "text.", text, &["format"])?;
         }
-        for (name, value) in fields {
-            let converted = CONVERTED_FIELDS.contains(&name.as_str());
-            if !converted && name != "reasoning" && name != "text" && !value.is_null() {
-                request.extra.insert(name.clone(), value.clone());
-            }
-        }
+        leave_out(&mut request, "", body, CONVERTED_FIELDS)?;
         Ok(request)
     }
 
@@ -382,17 +397,36 @@ fn read_object<'a>(value: &'a Value, name: &str) -> Result<Option<&'a Value>, Er
     }
 }
 
-fn keep_rest(extra: &mut Map<String, Value>, name: &str, value: &Value, converted: &[&str]) {
-    let rest: Map<String, Value> = value
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, value)| !converted.contains(&key.as_str()) && !value.is_null())
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    if !rest.is_empty() {
-        extra.insert(name.into(), Value::Object(rest));
+fn leave_out(
+    request: &mut Request,
+    at: &str,
+    fields: &Value,
+    converted: &[&str],
+) -> Result<(), Error> {
+    let fields = fields.as_object().into_iter().flatten();
+    for (name, value) in fields.filter(|(_, value)| !value.is_null()) {
+        let path = format!("{at}{name}");
+        let is_default = match path.as_str() {
+            "background" => *value == json!(false),
+            "context_management" => *value == json!([]),
+            "top_logprobs" => *value == json!(0),
+            "include" => value.as_array().is_some_and(|wanted| {
+                let sealed = "reasoning.encrypted_content";
+                wanted.iter().all(|item| item == sealed)
+            }),
+            _ => converted.contains(&name.as_str()),
+        };
+        if is_default {
+            continue;
+        }
+        if !LEFT_OUT.contains(&path.as_str()) {
+            return Err(bad(format!(
+                "{path}: works only with a provider that has the OpenAI Responses API. Leave it out for this model."
+            )));
+        }
+        request.extra.insert(path, value.clone());
     }
+    Ok(())
 }
 
 fn refuse_unsupported(body: &Value) -> Result<(), Error> {

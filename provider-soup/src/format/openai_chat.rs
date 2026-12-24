@@ -14,6 +14,23 @@ use serde_json::{Map, Value, json};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const LEFT_OUT: [&str; 14] = [
+    "cache_prompt",
+    "metadata",
+    "min_p",
+    "prediction",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "repetition_penalty",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "stream_options",
+    "user",
+    "verbosity",
+];
+
 /// OpenAI Chat Completions, as the client's or the provider's side.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenaiChat;
@@ -284,8 +301,19 @@ fn read_request(body: &Value) -> Result<Request, Error> {
             "functions" | "function_call" => {
                 return Err(bad(key, "is not supported; use tools and tool_choice"));
             }
-            _ => {
+            "logprobs" if *value == json!(false) => {}
+            "top_logprobs" if count(value) == Some(0) => {}
+            "logit_bias" if *value == json!({}) => {}
+            "modalities" if *value == json!(["text"]) => {}
+            name if LEFT_OUT.contains(&name) => {
                 request.extra.insert(key.clone(), value.clone());
+            }
+            _ => {
+                return Err(bad(
+                    key,
+                    "works only with a provider that has the OpenAI Chat API. Leave it out for \
+                     this model.",
+                ));
             }
         }
     }
@@ -476,6 +504,13 @@ fn read_message(field: &str, message: &Value, request: &mut Request) -> Result<(
                 return Err(bad(
                     &format!("{field}.function_call"),
                     "is not supported; use tool_calls",
+                ));
+            }
+            if present(message, "audio").is_some() {
+                return Err(bad(
+                    &format!("{field}.audio"),
+                    "names audio that only the provider that made it has. Send its transcript as \
+                     content.",
                 ));
             }
             read_calls(field, message, &mut parts)?;
