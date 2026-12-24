@@ -230,7 +230,7 @@ for sub in session.subagents().await? {
 | <Language only="python">`resume_subagent(id, message=None)`</Language><Language only="typescript">`resumeSubagent(id, message?)`</Language><Language only="rust">`resume_subagent(id, message)`</Language> | Continues a subagent and waits for the run. With no message, a stopped one continues its task and a completed one returns its stored result. |
 | <Language only="python rust">`stop_subagent(id)`</Language><Language only="typescript">`stopSubagent(id)`</Language> | Stops a running subagent and keeps its work. |
 | <Language only="python rust">`discard_subagent(id)`</Language><Language only="typescript">`discardSubagent(id)`</Language> | Deletes a subagent, its own subagents and all their work. |
-| <Language only="python">`cancel(scope="tree")`</Language><Language only="typescript">`cancel({ scope: "tree" })`</Language><Language only="rust">`cancel_with_scope(CancelScope::Tree)`</Language> | Cancels the running turn and the subagents it spawned. |
+| <Language only="python">`cancel(scope="tree")`</Language><Language only="typescript">`cancel({ scope: "tree" })`</Language><Language only="rust">`cancel_with_scope(CancelScope::Tree)`</Language> | Cancels the running turn and all the session's running subagents. |
 
 <Language only="python typescript">
 

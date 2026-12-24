@@ -332,8 +332,9 @@ class TurnStream:
         """Cancels this stream's turn, or keeps it from starting.
 
         Args:
-            scope: `"tree"` cancels this turn and the subagents it spawned;
-                `"turn"` cancels only this turn.
+            scope: `"tree"` cancels this turn and all the session's running
+                subagents; `"turn"` cancels this turn and the subagents it is
+                waiting for.
         """
 
         if self._cancelled or self._terminal_seen:
@@ -1330,8 +1331,9 @@ class Session:
         """Cancels the session's running turn, if any.
 
         Args:
-            scope: `"tree"` cancels the current turn and the subagents it
-                spawned; `"turn"` cancels only the current turn.
+            scope: `"tree"` cancels the current turn and all the session's
+                running subagents; `"turn"` cancels the current turn and the
+                subagents it is waiting for.
 
         Returns:
             Whether a turn was cancelled, and which.

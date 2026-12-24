@@ -3840,8 +3840,9 @@ class BorrilClient:
 
         Args:
             instance_id: Instance as `template_id:key`.
-            scope: `"tree"` cancels the current turn and the subagents it
-                spawned; `"turn"` cancels only the current turn.
+            scope: `"tree"` cancels the current turn and all the session's
+                running subagents; `"turn"` cancels the current turn and the
+                subagents it is waiting for.
             turn_id: Cancel only this turn: running, suspended or queued.
                 Any other turn, such as one that already finished, is left
                 alone, and so is the session's running turn.

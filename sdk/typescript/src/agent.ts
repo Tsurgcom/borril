@@ -503,8 +503,8 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
    * Cancels this stream's turn. The stream then ends with the cancelled turn's event, or
    * without any event when the turn had not started, which it then never does.
    *
-   * @param options.scope `"tree"` (the default) cancels this turn and the subagents it
-   *   spawned; `"turn"` cancels only this turn.
+   * @param options.scope `"tree"` (the default) cancels this turn and all the session's
+   *   running subagents; `"turn"` cancels this turn and the subagents it is waiting for.
    */
   async cancel(options: { scope?: "tree" | "turn" } = {}): Promise<void> {
     refuseUnknownOptions("TurnStream.cancel", options, STREAM_METHODS.cancel);
@@ -1305,8 +1305,9 @@ export class Session<Output = unknown> {
   /**
    * Cancels the session's running turn, if any.
    *
-   * @param options.scope `"tree"` (the default) cancels the current turn and the
-   *   subagents it spawned; `"turn"` cancels only the current turn.
+   * @param options.scope `"tree"` (the default) cancels the current turn and all the
+   *   session's running subagents; `"turn"` cancels the current turn and the subagents it
+   *   is waiting for.
    * @returns Whether a turn was cancelled, and which.
    * @throws {BorrilRpcError} The daemon rejected the request.
    */

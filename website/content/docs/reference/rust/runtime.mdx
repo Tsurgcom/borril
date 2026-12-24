@@ -191,7 +191,7 @@ These do at run time what the builder methods do at build: `register_provider`, 
 | `dispatch(&id, port, payload, host_truth, idempotency_key).await` | Queues a message and returns the turn id and an `EventSubscription`. `Session::send` is the typed form. |
 | `steer(&id, text).await -> bool` | Adds a message to the running turn. `true` when the model will read it there. |
 | `notify(&id, text).await` | Adds a notice the model reads as a system notice. |
-| `cancel(&id, CancelScope).await` | Cancels the running turn (`Turn`) or the turn and its subagents (`Tree`). |
+| `cancel(&id, CancelScope).await` | Cancels the running turn and the subagents it is waiting for (`Turn`), or all the session's running subagents (`Tree`). |
 | `resume(&id, interaction_id, ResumeDecision).await` | Answers a suspended turn. |
 | `answer`, `approve_plan` | Answer a question the model asked, or approve a plan in plan mode. |
 | `undo(&id, turns)`, `redo(&id)`, `edit(&id, turn_id, ...)` | Move the conversation's head. `edit_from` also takes the `Origin` of the new message: its label, end user and kind of connection. |
@@ -264,8 +264,8 @@ It is `Clone` and holds only the runtime and the `InstanceId`, so you can create
 | `steer(text)` | `bool` | Adds a message to the running turn. |
 | `submit(text)` | `SessionInput` | Runs a line the user typed as a slash command, or sends it as a message: `SessionInput::Turn(TurnStream)` or `SessionInput::Command(CommandOutcome)`. |
 | `commands()`, `invoke_command(name, args)` | | List and run slash commands. |
-| `cancel()` | | Cancels the running turn and its subagents (`CancelScope::Tree`). |
-| `cancel_with_scope(CancelScope)` | | `CancelScope::Turn` cancels only the turn; `Tree` also cancels its subagents. |
+| `cancel()` | | Cancels the running turn and all the session's running subagents (`CancelScope::Tree`). |
+| `cancel_with_scope(CancelScope)` | | `CancelScope::Turn` cancels the turn and the subagents it is waiting for; `Tree` cancels all the session's running subagents too. |
 | `events()` | `InstanceEvents` | Every event of this session, including turns other clients started. |
 
 | Method | Does |

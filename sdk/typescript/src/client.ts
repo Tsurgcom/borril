@@ -1177,8 +1177,8 @@ export interface WaitTurnOptions {
 /** Options of {@link BorrilClient.cancel}. */
 export interface CancelTurnOptions {
   /**
-   * `"tree"`, the default, cancels the current turn and the subagents it spawned; `"turn"` cancels
-   * only the current turn.
+   * `"tree"`, the default, cancels the current turn and all the session's running subagents;
+   * `"turn"` cancels the current turn and the subagents it is waiting for.
    */
   scope?: "tree" | "turn";
   /**
