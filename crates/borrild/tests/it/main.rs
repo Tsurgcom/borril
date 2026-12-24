@@ -23,5 +23,6 @@ mod stored_events_e2e;
 mod subagents_e2e;
 mod tcp_e2e;
 mod time_e2e;
+mod turn_follow_e2e;
 mod uds_e2e;
 mod wasm_plugins_e2e;

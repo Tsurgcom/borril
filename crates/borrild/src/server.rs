@@ -558,40 +558,69 @@ impl DaemonState {
             .map(|info| info.latest_event_seq)
             .unwrap_or(0);
 
-        let tail_start = latest_seq.saturating_sub(500);
-        if let Ok(tail_events) = self.runtime.events_since(id, tail_start, 500).await
-            && let Some(found) = tail_events.into_iter().rev().find_map(|rec| {
-                if rec.turn_id == turn_id && is_terminal_host_event(&rec.event) {
-                    Some((rec.event_seq, rec.event))
-                } else {
-                    None
-                }
-            })
-        {
+        let tail_start = latest_seq.saturating_sub(OUTBOX_PAGE_SIZE as u64);
+        if let Some(found) = self.last_terminal_event(id, turn_id, tail_start).await {
             return Some(found);
         }
-
         if tail_start == 0 {
             return None;
         }
-        let mut cursor = 0u64;
-        while cursor < tail_start {
-            let batch = self.runtime.events_since(id, cursor, 500).await.ok()?;
-            if batch.is_empty() {
-                break;
-            }
-            let last_seq = batch.last().map(|r| r.event_seq).unwrap_or(cursor);
-            for rec in batch {
-                if rec.turn_id == turn_id && is_terminal_host_event(&rec.event) {
-                    return Some((rec.event_seq, rec.event));
+        self.last_terminal_event(id, turn_id, 0).await
+    }
+
+    async fn last_terminal_event(
+        &self,
+        id: &InstanceId,
+        turn_id: &str,
+        after_seq: u64,
+    ) -> Option<(u64, HostEvent)> {
+        let mut cursor = after_seq;
+        let mut found = None;
+        loop {
+            let page = self
+                .runtime
+                .events_since(id, cursor, OUTBOX_PAGE_SIZE)
+                .await
+                .ok()?;
+            let full = page.len() == OUTBOX_PAGE_SIZE;
+            for rec in page {
+                cursor = rec.event_seq;
+                if rec.turn_id != turn_id {
+                    continue;
+                }
+                match rec.event {
+                    HostEvent::TurnFinished { .. } => return Some((rec.event_seq, rec.event)),
+                    HostEvent::TurnSuspended { .. } => found = Some((rec.event_seq, rec.event)),
+                    HostEvent::InteractionAnswered { .. } => found = None,
+                    _ => {}
                 }
             }
-            if last_seq <= cursor {
-                break;
+            if !full {
+                return found;
             }
-            cursor = last_seq;
         }
-        None
+    }
+
+    async fn turn_went_on(&self, id: &InstanceId, turn_id: &str, suspended_seq: u64) -> bool {
+        let mut cursor = suspended_seq;
+        while let Ok(page) = self
+            .runtime
+            .events_since(id, cursor, OUTBOX_PAGE_SIZE)
+            .await
+        {
+            if page.iter().any(|rec| {
+                rec.turn_id == turn_id
+                    && (is_terminal_host_event(&rec.event)
+                        || matches!(rec.event, HostEvent::InteractionAnswered { .. }))
+            }) {
+                return true;
+            }
+            match page.last() {
+                Some(last) if page.len() == OUTBOX_PAGE_SIZE => cursor = last.event_seq,
+                _ => break,
+            }
+        }
+        false
     }
 
     async fn remove_subscriptions_for_conn(&self, conn_id: u64) {
@@ -6527,7 +6556,6 @@ fn spawn_event_forwarder(
 async fn replay_page_cancellable<F>(
     replay: &OutboxReplay<'_>,
     outbox_cursor: &mut u64,
-    stop_on_terminal: bool,
     cancelled: F,
 ) -> Option<OutboxPage>
 where
@@ -6536,7 +6564,7 @@ where
     tokio::select! {
         biased;
         () = cancelled => None,
-        page = replay.page(outbox_cursor, stop_on_terminal, true) => Some(page),
+        page = replay.next_page(outbox_cursor) => Some(page),
     }
 }
 
@@ -6646,6 +6674,7 @@ async fn forward_fanout_to_peer(
         instance_id: &instance_id,
         parsed_id: parsed_id.as_ref(),
         filter_turn_id: filter_turn_id.as_deref(),
+        until_terminal: stop_on_terminal,
         model_info: model_info.as_ref(),
         check_cursor,
     };
@@ -6682,13 +6711,8 @@ async fn forward_fanout_to_peer(
         };
 
         let Some(recv_res) = recv_res else {
-            let Some(page) = replay_page_cancellable(
-                &replay,
-                &mut outbox_cursor,
-                stop_on_terminal,
-                cancellation(),
-            )
-            .await
+            let Some(page) =
+                replay_page_cancellable(&replay, &mut outbox_cursor, cancellation()).await
             else {
                 break;
             };
@@ -6783,7 +6807,6 @@ async fn forward_fanout_to_peer(
                             let Some(page) = replay_page_cancellable(
                                 &replay,
                                 &mut outbox_cursor,
-                                stop_on_terminal,
                                 cancellation(),
                             )
                             .await
@@ -6919,13 +6942,8 @@ async fn forward_fanout_to_peer(
                     continue;
                 }
                 if explicit_subscription {
-                    let Some(page) = replay_page_cancellable(
-                        &replay,
-                        &mut outbox_cursor,
-                        stop_on_terminal,
-                        cancellation(),
-                    )
-                    .await
+                    let Some(page) =
+                        replay_page_cancellable(&replay, &mut outbox_cursor, cancellation()).await
                     else {
                         break;
                     };
@@ -6964,13 +6982,8 @@ async fn forward_fanout_to_peer(
                 if !explicit_subscription {
                     outbox_cursor = last_durable_seq;
                 }
-                let Some(page) = replay_page_cancellable(
-                    &replay,
-                    &mut outbox_cursor,
-                    stop_on_terminal,
-                    cancellation(),
-                )
-                .await
+                let Some(page) =
+                    replay_page_cancellable(&replay, &mut outbox_cursor, cancellation()).await
                 else {
                     break;
                 };
@@ -7114,17 +7127,17 @@ struct OutboxReplay<'a> {
     instance_id: &'a str,
     parsed_id: Option<&'a InstanceId>,
     filter_turn_id: Option<&'a str>,
+    until_terminal: bool,
     model_info: Option<&'a (String, String)>,
     check_cursor: bool,
 }
 
 impl OutboxReplay<'_> {
-    async fn page(
-        &self,
-        cursor: &mut u64,
-        stop_on_terminal: bool,
-        catching_up: bool,
-    ) -> OutboxPage {
+    async fn next_page(&self, cursor: &mut u64) -> OutboxPage {
+        self.page(cursor, self.until_terminal, true).await
+    }
+
+    async fn page(&self, cursor: &mut u64, stop_at_ending: bool, catching_up: bool) -> OutboxPage {
         let Some(id) = self.parsed_id else {
             return OutboxPage::Drained;
         };
@@ -7175,7 +7188,16 @@ impl OutboxReplay<'_> {
             {
                 continue;
             }
-            let terminal = is_terminal_host_event(&record.event);
+            let ends = match &record.event {
+                HostEvent::TurnSuspended { turn_id, .. } if self.until_terminal => {
+                    if self.state.turn_went_on(id, turn_id, record.event_seq).await {
+                        continue;
+                    }
+                    true
+                }
+                HostEvent::TurnFinished { .. } => stop_at_ending,
+                _ => false,
+            };
             let (method, payload) = format_host_event(
                 self.instance_id,
                 record.event,
@@ -7185,7 +7207,7 @@ impl OutboxReplay<'_> {
                 self.state.runtime.pricing(),
             );
             self.peer.reliable(self.state, method, payload, true).await;
-            if terminal && stop_on_terminal {
+            if ends {
                 return OutboxPage::Finished;
             }
         }
@@ -8405,6 +8427,7 @@ mod tests {
             instance_id: &id.canonical(),
             parsed_id: Some(&id),
             filter_turn_id: None,
+            until_terminal: false,
             model_info: None,
             check_cursor: true,
         };

@@ -708,7 +708,7 @@ Param `instance_id`. Streams every [`agent.event`](#agentevent) of the session t
 | `after_seq` | number | `0` | Replay durable events after this `event_seq`, then go live. |
 | `turn_id` | string | — | Only this turn. |
 | `subscribe_deltas` | boolean | `true` | Include text deltas. |
-| `until_terminal` | boolean | `false` | End after the turn's outcome. |
+| `until_terminal` | boolean | `false` | End after the turn's outcome, or at a suspension that still waits for an answer. Suspensions already answered are left out. |
 | `stream_id` | string | — | Added to each notification. |
 
 Result: `{"ok": true, "subscription_id", "instance_id", "after_seq", "latest_seq", "active_turn_id"}`. `after_seq` is checked as for [`instance.events_since`](#instanceevents_since).
