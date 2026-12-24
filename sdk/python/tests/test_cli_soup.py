@@ -71,6 +71,7 @@ class Soup:
 
     def __init__(self, state: Path, socket: Optional[Path] = None) -> None:
         self.asked: list[str] = []
+        self.sessions: list[Optional[str]] = []
         self.name = "provider-soup"
         self.command: Optional[str] = None
         self.results: list[str] = []
@@ -111,6 +112,7 @@ class Soup:
                 if not self.running():
                     return
                 soup.asked.append(body["model"])
+                soup.sessions.append(self.headers["x-session-id"])
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -459,6 +461,23 @@ class ProviderSoup(unittest.TestCase):
             screen.expect("Choose a model")
             self.choose(screen, model)
             self.assertEqual(screen.wait(), 0, screen.output)
+
+    def test_every_request_of_a_conversation_carries_the_same_private_id(self) -> None:
+        self.connected()
+        with self.screen("chat", "--model", MODEL) as screen:
+            screen.expect("New conversation")
+            self.say(screen, "one")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+        ran = self.cli("chat", "--model", MODEL, "-m", "two")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        grace = ("--user", "grace", "--write")
+        ran = self.cli("chat", "--model", MODEL, *grace, "-m", "one")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        first, again, other = self.soup.sessions
+        self.assertRegex(str(first), "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+        self.assertEqual(again, first)
+        self.assertNotEqual(other, first)
 
     def test_another_program_in_its_place_gets_no_prompt(self) -> None:
         self.connected()

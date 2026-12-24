@@ -57,6 +57,10 @@ const NO_HOME: &str = "no home directory; set HOME or BORRIL_HOME";
 const ORIGIN: &str = "http://localhost";
 const MAX_SOCKET_PATH: usize = 100;
 
+/// The header that tells provider-soup which conversation a request belongs to. It passes the
+/// ID on only to a provider that needs one.
+const SESSION_HEADER: &str = "x-session-id";
+
 const COMMAND_PATIENCE: Duration = Duration::from_secs(30);
 const START_PATIENCE: Duration = Duration::from_secs(60);
 const HEALTH_PATIENCE: Duration = Duration::from_secs(2);
@@ -616,9 +620,13 @@ impl ProviderSession for SoupSession {
     async fn stream_with_overrides(
         &mut self,
         request: ProjectedRequest,
-        overrides: ProviderRequestOverrides,
+        mut overrides: ProviderRequestOverrides,
         cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
+        if let Some(key) = &self.cfg.prompt_cache_key {
+            let header = (SESSION_HEADER.to_string(), session_id(key));
+            overrides.extra_headers.push(header);
+        }
         let mut again = true;
         loop {
             let socket = tokio::select! {
@@ -643,6 +651,13 @@ impl ProviderSession for SoupSession {
     }
 
     async fn reset_continuation(&mut self, _reason: &str) {}
+}
+
+/// The ID provider-soup knows a conversation by. It is a hash, because the key names the agent
+/// and often the user.
+fn session_id(prompt_cache_key: &str) -> String {
+    let name = format!("{PROVIDER} {prompt_cache_key}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
 }
 
 fn aborted() -> ProviderEventStream {
