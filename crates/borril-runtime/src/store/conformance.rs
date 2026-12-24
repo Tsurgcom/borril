@@ -72,6 +72,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         an_interrupted_turn_resumes_unless_an_undeclared_call_is_open,
         a_receipt_settles_its_call_until_a_turn_end_commits,
         a_receipt_never_settles_a_later_call_with_the_same_id,
+        own_leases_are_listed_once_they_expire_or_hold_up_a_message,
         approval_snapshot_survives_interruption_until_cleared,
         recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled,
         a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch,
@@ -3341,6 +3342,50 @@ async fn a_receipt_never_settles_a_later_call_with_the_same_id<B: ConformanceBac
         finished_outcomes(&store, &id).await,
         [FailureCode::RecoveryRequired]
     );
+}
+
+async fn own_leases_are_listed_once_they_expire_or_hold_up_a_message<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let of = |key: &str| InstanceId::new("assistant", key);
+    let mut fences = Vec::new();
+    for (key, boot, lease_ms) in [
+        ("a-expired", "mine", 100),
+        ("b-waiting", "mine", 60_000),
+        ("c-quiet", "mine", 60_000),
+        ("d-foreign", "theirs", 100),
+        ("e-given-back", "mine", 100),
+    ] {
+        let lease = store
+            .claim_and_hydrate(&of(key), boot, lease_ms, 1_000)
+            .await
+            .unwrap();
+        fences.push(lease.fence);
+    }
+    for key in ["b-waiting", "d-foreign", "e-given-back"] {
+        store
+            .enqueue_mailbox(&of(key), &sample_envelope("t", 1_000), None)
+            .await
+            .unwrap();
+    }
+    store
+        .release_lease_fenced(&of("e-given-back"), fences[4], "hibernated", 1_001)
+        .await
+        .unwrap();
+
+    let list = async |limit, after: Option<&InstanceId>| {
+        store
+            .list_own_leases_page("mine", 2_000, limit, after)
+            .await
+            .unwrap()
+    };
+    let expected = [(of("a-expired"), fences[0]), (of("b-waiting"), fences[1])];
+    assert_eq!(list(10, None).await, expected);
+    assert_eq!(list(1, None).await, expected[..1]);
+    assert_eq!(list(1, Some(&expected[0].0)).await, expected[1..]);
+    assert!(list(1, Some(&expected[1].0)).await.is_empty());
 }
 
 async fn an_interrupted_turn_resumes_unless_an_undeclared_call_is_open<B: ConformanceBackend>(

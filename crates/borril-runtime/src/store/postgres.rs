@@ -25,10 +25,7 @@ pub(super) use super::shared::{
     answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
     client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row,
     interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire,
-    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override,
-    parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle,
-    resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row,
-    summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 use crate::client_token::{ClientGrant, StoredClientToken};
@@ -1329,12 +1326,11 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?;
-        self.pool.commit(tx).await?;
         let frame_entries = frames
             .iter()
             .map(frame_from_row)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(HydratedInstance {
+        let hydrated = HydratedInstance {
             instance_id: instance_id.clone(),
             template_id: row.get(0),
             fence: u64_of(row.get(1)),
@@ -1362,7 +1358,9 @@ impl BorrilStore for PostgresStore {
                 .get::<_, Option<&str>>(14)
                 .and_then(parse_model_override),
             frame_entries,
-        })
+        };
+        self.pool.commit(tx).await?;
+        Ok(hydrated)
     }
 
     async fn renew_lease_fenced(
@@ -2013,6 +2011,39 @@ impl BorrilStore for PostgresStore {
         let reaped = take_lease_of(&tx, rows, now_ms).await?;
         self.pool.commit(tx).await?;
         Ok(reaped)
+    }
+
+    async fn list_own_leases_page(
+        &self,
+        boot_id: &str,
+        now_ms: u64,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<(InstanceId, u64)>, StoreError> {
+        let limit = limit.clamp(1, 1000) as i64;
+        let after = after_instance
+            .map(InstanceId::canonical)
+            .unwrap_or_default();
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT instance_id, fence FROM instances i
+                 WHERE lifecycle = 'active' AND owner_boot_id = $1 AND instance_id > $2
+                   AND strpos(instance_id, ':') > 0
+                   AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < $3
+                        OR EXISTS (SELECT 1 FROM mailbox m
+                                   WHERE m.instance_id = i.instance_id
+                                     AND m.status = 'queued'))
+                 ORDER BY instance_id LIMIT $4",
+                &[&boot_id, &after, &(now_ms as i64), &limit],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(parse_leases(
+            rows.iter()
+                .map(|row| (row.get(0), u64_of(row.get(1))))
+                .collect(),
+        ))
     }
 
     async fn list_recovery_queue_page(

@@ -367,6 +367,190 @@ async fn a_message_for_a_session_another_live_owner_runs_ends_with_that_owners_o
     owner.shutdown().await;
 }
 
+const DECODED_COLUMNS: [(&str, &str); 5] = [
+    ("frame_entries", "kind_json"),
+    ("instances", "core_profile_json"),
+    ("instances", "core_profile_baseline_json"),
+    ("instances", "host_truth_baseline"),
+    ("instances", "suspended_state_json"),
+];
+
+async fn store_a_finished_step(store: &dyn BorrilStore, id: &InstanceId) {
+    let lease = store
+        .claim_and_hydrate(id, "earlier-boot", 1_000, 1)
+        .await
+        .unwrap();
+    let said = FrameEntry {
+        seq: 1,
+        turn_id: "earlier".into(),
+        kind: FrameEntryKind::AssistantText {
+            text: "hello".into(),
+            reasoning_blocks: Vec::new(),
+        },
+        metadata: EntryMetadata::default(),
+    };
+    store
+        .append_frame_fenced(id, lease.fence, &[said], &[], None, 1_000, 1)
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(id, lease.fence, "hibernated", 2)
+        .await
+        .unwrap();
+}
+
+async fn a_session_that_cannot_be_read_is_reported_until_it_can(
+    store: Arc<dyn BorrilStore>,
+    sql: impl AsyncFn(String),
+) {
+    let runtime = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![ScriptedProvider::text("hi"); DECODED_COLUMNS.len()],
+        )))
+        .agent(AgentDef::new("agent").model("scripted/demo"))
+        .maintenance(false)
+        .build()
+        .await
+        .unwrap();
+    for (table, column) in DECODED_COLUMNS {
+        let id = InstanceId::new("agent", column);
+        store_a_finished_step(store.as_ref(), &id).await;
+        store
+            .enqueue_mailbox(&id, &envelope(column, now_ms()), None)
+            .await
+            .unwrap();
+        let row = format!("WHERE instance_id = '{}'", id.canonical());
+        sql(format!(
+            "CREATE TABLE kept_{column} AS SELECT {column} AS was FROM {table} {row};
+             UPDATE {table} SET {column} = '{{' {row}"
+        ))
+        .await;
+        for sweep in 0..3 {
+            runtime.reap_and_wake().await.unwrap();
+            let blocked = runtime.blocked(&id).await.unwrap();
+            assert_eq!(
+                blocked.map(|blocked| blocked.reason),
+                Some(BlockedReason::LoadFailed),
+                "{column} in sweep {sweep}"
+            );
+            assert_eq!(runtime.recovery_status().blocked_sessions, 1);
+            let far_ahead = u64::MAX >> 2;
+            let leased = store
+                .list_own_leases_page(runtime.boot_id(), far_ahead, 10, None)
+                .await
+                .unwrap();
+            assert!(
+                leased.iter().all(|(leased, _)| *leased != id),
+                "{column}: a failed load takes no lease"
+            );
+        }
+        sql(format!(
+            "UPDATE {table} SET {column} = (SELECT was FROM kept_{column}) {row}"
+        ))
+        .await;
+        runtime.reap_and_wake().await.unwrap();
+        let ended = wait_for_terminal(&runtime, &id).await;
+        assert!(
+            matches!(
+                ended,
+                HostEvent::TurnFinished {
+                    outcome: TurnOutcome::Completed { .. },
+                    ..
+                }
+            ),
+            "{column}: {ended:?}"
+        );
+        assert_eq!(runtime.blocked(&id).await.unwrap(), None);
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_session_is_reported_until_it_can_be_read() {
+    let path = std::env::temp_dir().join(format!(
+        "borril-unreadable-{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let store = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let sql = async |text: String| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(&text).unwrap();
+    };
+    a_session_that_cannot_be_read_is_reported_until_it_can(store, sql).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_session_is_reported_until_it_can_be_read_on_postgres() {
+    let Some(url) = crate::pg_support::url() else {
+        return;
+    };
+    let schema = crate::pg_support::PgSchema::new(&url);
+    let store = Arc::new(schema.open().await);
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(&format!("SET search_path TO \"{}\"", schema.schema))
+        .await
+        .unwrap();
+    let sql = async |text: String| client.batch_execute(&text).await.unwrap();
+    a_session_that_cannot_be_read_is_reported_until_it_can(store, sql).await;
+}
+
+#[tokio::test]
+async fn a_lease_the_store_will_not_release_is_reported() {
+    let path =
+        std::env::temp_dir().join(format!("borril-stuck-{}.db", uuid::Uuid::new_v4().simple()));
+    let store = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let runtime = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![ScriptedProvider::text("hi")],
+        )))
+        .agent(AgentDef::new("agent").model("scripted/demo"))
+        .maintenance(false)
+        .build()
+        .await
+        .unwrap();
+    let id = InstanceId::new("agent", "ada");
+    store
+        .claim_and_hydrate(&id, runtime.boot_id(), 60_000, now_ms())
+        .await
+        .unwrap();
+    store
+        .enqueue_mailbox(&id, &envelope("waiting", now_ms()), None)
+        .await
+        .unwrap();
+    let sql = |text: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(text).unwrap();
+    };
+    sql(
+        "CREATE TRIGGER stuck BEFORE UPDATE OF owner_boot_id ON instances
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    for _ in 0..2 {
+        runtime.reap_and_wake().await.unwrap();
+        let blocked = runtime.blocked(&id).await.unwrap().unwrap();
+        assert_eq!(blocked.reason, BlockedReason::LoadFailed);
+        assert!(blocked.detail.contains("disk full"), "{blocked:?}");
+    }
+    sql("DROP TRIGGER stuck");
+    runtime.reap_and_wake().await.unwrap();
+    wait_for_terminal(&runtime, &id).await;
+    assert_eq!(runtime.blocked(&id).await.unwrap(), None);
+    runtime.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
 const UNREADABLE_RESULT: &str = r#"{"ToolResult":{"from":"a later build"}}"#;
 
 async fn leave_a_turn_with_a_stored_result(store: &dyn BorrilStore, id: &InstanceId, now: u64) {

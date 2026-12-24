@@ -529,6 +529,13 @@ pub(crate) fn parse_instance_ids(ids: Vec<String>) -> Vec<InstanceId> {
     ids.iter().filter_map(|id| split_canonical(id)).collect()
 }
 
+pub(crate) fn parse_leases(leases: Vec<(String, u64)>) -> Vec<(InstanceId, u64)> {
+    leases
+        .into_iter()
+        .filter_map(|(id, fence)| Some((split_canonical(&id)?, fence)))
+        .collect()
+}
+
 pub(crate) fn vault_namespace(instance_id: &str) -> String {
     format!("vault:{instance_id}")
 }

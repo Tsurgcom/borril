@@ -179,11 +179,14 @@ struct FaultyStore {
     busy_appends_left: AtomicUsize,
     fail_next_commit: AtomicBool,
     idle_before_claim_ms: u64,
+    refuse_reads: AtomicBool,
+    refused_reads: AtomicUsize,
     hold: Option<Arc<StoreHold>>,
 }
 
 #[derive(PartialEq)]
 enum HoldPoint {
+    AfterClaim,
     AfterPop,
     Recall,
     Release,
@@ -212,6 +215,14 @@ impl FaultyStore {
             hold.reached.notify_one();
             hold.resume.notified().await;
         }
+    }
+
+    fn check_read(&self) -> Result<(), StoreError> {
+        if self.refuse_reads.load(Ordering::SeqCst) {
+            self.refused_reads.fetch_add(1, Ordering::SeqCst);
+            return Err(StoreError::Db("the disk can't be read".into()));
+        }
+        Ok(())
     }
 }
 
@@ -267,6 +278,7 @@ impl BorrilStore for FaultyStore {
         hydrated.last_active_at_ms = hydrated
             .last_active_at_ms
             .map(|t| t.saturating_sub(self.idle_before_claim_ms));
+        self.hold_at(HoldPoint::AfterClaim).await;
         Ok(hydrated)
     }
     async fn renew_lease_fenced(
@@ -449,6 +461,7 @@ impl BorrilStore for FaultyStore {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<DurableEventRecord>, StoreError> {
+        self.check_read()?;
         self.inner.events_since(instance_id, after_seq, limit).await
     }
     async fn interaction_answer(
@@ -469,6 +482,17 @@ impl BorrilStore for FaultyStore {
     ) -> Result<Vec<String>, StoreError> {
         self.inner
             .reap_orphaned_leases(current_boot_id, now_ms, exclusive, limit)
+            .await
+    }
+    async fn list_own_leases_page(
+        &self,
+        boot_id: &str,
+        now_ms: u64,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<(InstanceId, u64)>, StoreError> {
+        self.inner
+            .list_own_leases_page(boot_id, now_ms, limit, after_instance)
             .await
     }
     async fn checkpoint_wal(&self) -> Result<(), StoreError> {
@@ -687,6 +711,7 @@ impl BorrilStore for FaultyStore {
         &self,
         instance_id: &InstanceId,
     ) -> Result<Vec<(borril_kernel::ToolReceipt, bool)>, borril_runtime::store::StoreError> {
+        self.check_read()?;
         self.inner.load_tool_receipts(instance_id).await
     }
     async fn set_instance_model(
@@ -1073,6 +1098,8 @@ async fn c3_transient_busy_retries_and_io_error_releases_lease_cleanly() {
         busy_appends_left: AtomicUsize::new(2),
         fail_next_commit: AtomicBool::new(false),
         idle_before_claim_ms: 0,
+        refuse_reads: AtomicBool::new(false),
+        refused_reads: AtomicUsize::new(0),
         hold: None,
     });
 
@@ -1142,6 +1169,8 @@ async fn cold_cache_compaction_summarizes_a_capped_transcript_instead_of_resendi
             busy_appends_left: AtomicUsize::new(0),
             fail_next_commit: AtomicBool::new(false),
             idle_before_claim_ms: 3_600_000,
+            refuse_reads: AtomicBool::new(false),
+            refused_reads: AtomicUsize::new(0),
             hold: None,
         });
         let mut primary_script = vec![large_turn(
@@ -2978,13 +3007,117 @@ async fn a_runtime_without_maintenance_never_fires_a_due_schedule() {
 }
 
 fn held_store(hold: Arc<StoreHold>) -> Arc<FaultyStore> {
+    faulty_store(Some(hold))
+}
+
+fn faulty_store(hold: Option<Arc<StoreHold>>) -> Arc<FaultyStore> {
     Arc::new(FaultyStore {
         inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
         busy_appends_left: AtomicUsize::new(0),
         fail_next_commit: AtomicBool::new(false),
         idle_before_claim_ms: 0,
-        hold: Some(hold),
+        refuse_reads: AtomicBool::new(false),
+        refused_reads: AtomicUsize::new(0),
+        hold,
     })
+}
+
+async fn greeter(store: Arc<dyn BorrilStore>, reply: &str) -> BorrilRuntime {
+    BorrilRuntime::builder()
+        .store(store)
+        .provider(Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![completed_turn(reply)],
+        )))
+        .maintenance(false)
+        .agent(AgentDef::new("greeter").model("mock/demo-1"))
+        .build()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_send_dropped_after_its_claim_was_stored_does_not_lock_the_session() {
+    let hold = StoreHold::at(HoldPoint::AfterClaim);
+    let store = held_store(hold.clone());
+    let rt = greeter(store.clone(), "hello").await;
+    let session = rt.session("greeter", "ada");
+    {
+        let send = session.send("first");
+        tokio::pin!(send);
+        tokio::select! {
+            _ = &mut send => panic!("the claim has not answered yet"),
+            () = hold.reached.notified() => {}
+        }
+    }
+    let id = session.instance_id();
+    assert_eq!(
+        store.inspect_instance(id).await.unwrap().unwrap().lifecycle,
+        "active",
+        "the dropped claim took the lease"
+    );
+
+    let turn = session.send("second").await.unwrap();
+    hold.resume.notify_one();
+    rt.reap_and_wake().await.unwrap();
+    let result = within("the second message runs", turn.collect_result())
+        .await
+        .unwrap();
+    assert_eq!(result.text, "hello");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sweep_leaves_the_lease_of_a_session_that_is_loading() {
+    let hold = StoreHold::at(HoldPoint::AfterClaim);
+    let store = held_store(hold.clone());
+    let rt = greeter(store.clone(), "hello").await;
+    let id = InstanceId::new("greeter", "ada");
+    let loading = tokio::spawn({
+        let (rt, id) = (rt.clone(), id.clone());
+        async move { rt.prewarm(&id).await }
+    });
+    within("the claim is stored", hold.reached.notified()).await;
+    let waiting = Envelope {
+        turn_id: "waiting".into(),
+        port_id: "ask".into(),
+        sender: SenderRef::Host,
+        payload: serde_json::json!({ "text": "hi" }),
+        attachments: Vec::new(),
+        host_truth: None,
+        timestamp_ms: 1,
+        preamble: Vec::new(),
+        provenance: Default::default(),
+    };
+    store.enqueue_mailbox(&id, &waiting, None).await.unwrap();
+
+    let far_ahead = u64::MAX >> 2;
+    let lease = store
+        .list_own_leases_page(rt.boot_id(), far_ahead, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(lease.len(), 1, "{lease:?}");
+    for _ in 0..3 {
+        within("the sweep", rt.reap_and_wake()).await.unwrap();
+    }
+    assert_eq!(
+        store
+            .list_own_leases_page(rt.boot_id(), far_ahead, 10, None)
+            .await
+            .unwrap(),
+        lease,
+        "the lease and its fence are still the ones of the claim"
+    );
+
+    hold.resume.notify_one();
+    within("the session loads", loading).await.unwrap().unwrap();
+    within("the waiting message runs", async {
+        while store.pending_mailbox_count(&id).await.unwrap() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    rt.shutdown().await;
 }
 
 async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {

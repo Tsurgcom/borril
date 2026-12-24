@@ -136,13 +136,17 @@ An accepted steer is persisted, fenced by the lease, before the client hears tha
 
 ## A turn has ended only when the store says so
 
-**Decision.** A turn's end is announced after it is stored, never instead. When the store refuses a write during a turn, the runtime tries to store the turn as failed. If that fails too, it announces nothing and gives the lease back under crash rules, so the turn resumes, runs again or ends with `RecoveryRequired` as it would after a crash. A lease whose release also fails is remembered, and the recovery sweep releases it once the store works. An answer to an approval counts as given only once it is stored: when storing it fails, or it reaches a session that is unloading, it goes to the next load or can be given again.
+**Decision.** A turn's end is announced after it is stored, never instead. When the store refuses a write during a turn, the runtime tries to store the turn as failed. If that fails too, it announces nothing and gives the lease back under crash rules, so the turn resumes, runs again or ends with `RecoveryRequired` as it would after a crash. A lease whose release also fails is remembered, and the recovery sweep releases it once the store works.
 
-**Why.** A host that was told a turn failed may retry the work, and the same turn running again after that repeats it. A lease nobody owns and nobody releases stops the session until it expires. A remembered answer that was never stored blocked its approval until the process restarted.
+A process also gives back a lease that is its own but that nothing in it holds, such as one taken by a request that was dropped halfway. Everything that takes a lease registers in the process before it asks the store and stays registered while it holds the lease. The sweep compares that register with the leases stored for its process, and releases the others under their fence. A claim reads and decodes the whole session before it takes the lease, so a session that can't be read is never leased.
 
-**Consequences.** During a store outage a turn has no outcome until recovery stores one. A stream that is waiting for it then reads it from the store.
+An answer to an approval counts as given only once it is stored: when storing it fails, or it reaches a session that is unloading, it goes to the next load or can be given again.
 
-**Code.** [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/tests/it/store_outage.rs](../../crates/borril-runtime/tests/it/store_outage.rs)
+**Why.** A host that was told a turn failed may retry the work, and the same turn running again after that repeats it. A lease nobody owns and nobody releases stops the session until it expires, and one of a process that lives on was never released, since recovery took only the leases of other processes. The expiry alone can't tell whether a turn is running, because a slow store delays the renewal of a lease that is in use. A remembered answer that was never stored blocked its approval until the process restarted.
+
+**Consequences.** During a store outage a turn has no outcome until recovery stores one. A stream that is waiting for it then reads it from the store. A lease without a holder is released by the next sweep when a message waits for the session, and otherwise once it has expired.
+
+**Code.** [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-runtime/src/held_lease.rs](../../crates/borril-runtime/src/held_lease.rs), [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/tests/it/store_outage.rs](../../crates/borril-runtime/tests/it/store_outage.rs)
 
 ## A request is stored or refused, and recovery serves every session
 
@@ -170,6 +174,6 @@ An accepted steer is persisted, fenced by the lease, before the client hears tha
 
 **Why.** What a session waits for is a fact about the running processes, so a stored flag would be wrong as soon as an application connects, and something would have to clear it. A stored copy of a definition could run an old agent beside a new application. Health and readiness are separate because a supervisor that restarted a daemon for want of an application would never let one connect.
 
-**Consequences.** A blocked session costs one check per second and runs within about a second after the missing part arrives. The counts are up to a second old. `load_failed` is known only after the first failed attempt to load the session.
+**Consequences.** A blocked session costs one check per second and runs within about a second after the missing part arrives. The counts are up to a second old. `load_failed` is known only after the first failed attempt to load the session. It also covers a session whose lease this process can't give back, for as long as messages wait for it.
 
 **Code.** [crates/borril-runtime/src/blocked.rs](../../crates/borril-runtime/src/blocked.rs), [crates/borrild/src/lib.rs](../../crates/borrild/src/lib.rs), [crates/borrild/tests/it/recovery_e2e.rs](../../crates/borrild/tests/it/recovery_e2e.rs)

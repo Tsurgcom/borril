@@ -13,6 +13,7 @@ use crate::compaction::{
     settle_compaction_cost, transcript_retry_target,
 };
 use crate::context::ActorContext;
+use crate::held_lease::HeldLease;
 use crate::hooks::{
     AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, HookSlot, run_after_suspend_hook,
     run_after_turn_hook, run_before_resume_hook,
@@ -1609,7 +1610,7 @@ struct ChildLoop {
     prefix_gate: Option<PrefixGateRole>,
     progress: Progress,
     turn_id: String,
-    holding_lease: bool,
+    held_lease: Option<HeldLease>,
     cancel_sent: bool,
     latest_text: Option<String>,
     internal_tx: mpsc::Sender<KernelEvent>,
@@ -1722,7 +1723,7 @@ impl ChildLoop {
             driver: run.driver,
             prefix_gate: run.prefix_gate,
             progress,
-            holding_lease: false,
+            held_lease: None,
             cancel_sent: false,
             latest_text: None,
             internal_tx,
@@ -1783,7 +1784,7 @@ impl ChildLoop {
 
     async fn claim(&mut self) -> Result<InstanceState, Box<SubagentResult>> {
         let lease_ms = self.config.lease_ms;
-        let hydrated = match self
+        let (hydrated, held_lease) = match self
             .rt
             .claim_instance_hydrated(&self.instance_id, lease_ms)
             .await
@@ -1802,7 +1803,7 @@ impl ChildLoop {
                 )));
             }
         };
-        self.holding_lease = true;
+        self.held_lease = Some(held_lease);
         let (state, template, provider) = self
             .rt
             .prepare_claimed_instance(
@@ -1851,7 +1852,7 @@ impl ChildLoop {
         };
         let result = self.drive_with(&mut state).await;
         self.shutdown_inflight().await;
-        if self.holding_lease {
+        if self.held_lease.is_some() {
             let lifecycle = if state.lifecycle == LifecycleState::Suspended {
                 "suspended"
             } else {
@@ -1892,7 +1893,7 @@ impl ChildLoop {
                     self.turn_id = snapshot.turn_id.clone();
                     let interaction = snapshot.interaction.clone();
                     self.give_back_lease(state.fence, "suspended").await;
-                    self.holding_lease = false;
+                    self.held_lease = None;
                     let effects = match self.resume_after_decision(state, interaction).await {
                         Ok(effects) => effects,
                         Err(result) => return *result,
@@ -2469,7 +2470,7 @@ impl ChildLoop {
                         }
                         Err(error) => return Flow::Done(self.store_failure(error)),
                     }
-                    self.holding_lease = false;
+                    self.held_lease = None;
                     self.rt
                         .release_answer(&self.instance_id, &interaction.interaction_id);
                     run_after_suspend_hook(
@@ -2972,7 +2973,7 @@ impl ChildLoop {
                         .await;
                 }
                 Effect::AbortOnFenceLost => {
-                    self.holding_lease = false;
+                    self.held_lease = None;
                     return Flow::Done(self.failed(
                         FailureCode::Cancelled,
                         "the subagent lost its lease to another run",

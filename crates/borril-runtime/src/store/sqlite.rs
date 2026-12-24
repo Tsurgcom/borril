@@ -28,7 +28,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
 pub(super) use super::shared::{
-    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 
@@ -2198,8 +2198,6 @@ impl BorrilStore for SqliteStore {
             let frame_entries = decode_rows(rows, |r| frame_from_row(r))?;
             drop(stmt);
 
-            tx.commit().map_err(map_sql_err)?;
-
             let host_truth_baseline: Value = serde_json::from_str(&host_truth_str)?;
             let core_profile: CoreProfile = serde_json::from_str(&core_profile_str)?;
             let core_profile_baseline: Option<CoreProfile> = core_profile_baseline_str
@@ -2209,6 +2207,7 @@ impl BorrilStore for SqliteStore {
                 Some(s) => Some(serde_json::from_str(&s)?),
                 None => None,
             };
+            tx.commit().map_err(map_sql_err)?;
 
             Ok(HydratedInstance {
                 instance_id: id,
@@ -3014,6 +3013,42 @@ impl BorrilStore for SqliteStore {
             }
             tx.commit().map_err(map_sql_err)?;
             Ok(reaped_ids)
+        })
+        .await
+    }
+
+    async fn list_own_leases_page(
+        &self,
+        boot_id: &str,
+        now_ms: u64,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<(InstanceId, u64)>, StoreError> {
+        let boot_id = boot_id.to_owned();
+        let limit = limit.clamp(1, 1000) as i64;
+        let after = after_instance
+            .map(InstanceId::canonical)
+            .unwrap_or_default();
+        self.run_blocking(move |conn| {
+            let rows = conn
+                .prepare_cached(
+                    "SELECT instance_id, fence FROM instances i
+                     WHERE lifecycle = 'active' AND owner_boot_id = ?1 AND +instance_id > ?2
+                       AND instr(instance_id, ':') > 0
+                       AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?3
+                            OR EXISTS (SELECT 1 FROM mailbox m
+                                       WHERE m.instance_id = i.instance_id
+                                         AND m.status = 'queued'))
+                     ORDER BY +instance_id LIMIT ?4",
+                )
+                .map_err(map_sql_err)?
+                .query_map(params![boot_id, after, now_ms as i64, limit], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            Ok(parse_leases(rows))
         })
         .await
     }

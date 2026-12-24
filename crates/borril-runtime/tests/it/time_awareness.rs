@@ -686,6 +686,17 @@ impl BorrilStore for CountingStore {
             .reap_orphaned_leases(current_boot_id, now_ms, exclusive, limit)
             .await
     }
+    async fn list_own_leases_page(
+        &self,
+        boot_id: &str,
+        now_ms: u64,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<(InstanceId, u64)>, StoreError> {
+        self.inner
+            .list_own_leases_page(boot_id, now_ms, limit, after_instance)
+            .await
+    }
     async fn checkpoint_wal(&self) -> Result<(), StoreError> {
         self.inner.checkpoint_wal().await
     }

@@ -979,6 +979,8 @@ pub struct QueuedMailboxItem {
 
 #[async_trait]
 pub trait BorrilStore: Send + Sync {
+    /// Takes the instance's lease and returns what is stored of it, in one step: when any of it
+    /// can't be read, the call fails and the lease is not taken.
     async fn claim_and_hydrate(
         &self,
         instance_id: &InstanceId,
@@ -1169,6 +1171,19 @@ pub trait BorrilStore: Send + Sync {
         exclusive: bool,
         limit: usize,
     ) -> Result<Vec<String>, StoreError>;
+
+    /// Lists a page of the active instances whose lease `boot_id` holds and whose lease expired
+    /// by `now_ms` or that have a queued message, ordered by ID, each with its fence.
+    ///
+    /// The runtime releases the ones it runs nothing under, such as the lease of a claim whose
+    /// caller went away.
+    async fn list_own_leases_page(
+        &self,
+        boot_id: &str,
+        now_ms: u64,
+        limit: usize,
+        after_instance: Option<&InstanceId>,
+    ) -> Result<Vec<(InstanceId, u64)>, StoreError>;
 
     async fn checkpoint_wal(&self) -> Result<(), StoreError>;
 

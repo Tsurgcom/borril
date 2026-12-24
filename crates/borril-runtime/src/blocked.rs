@@ -119,6 +119,18 @@ impl Sweep {
         let Some(blocked) = Blocked::by_wake_error(error) else {
             return;
         };
+        self.failure(id, blocked);
+    }
+
+    pub(crate) fn lease_stuck(&mut self, id: &InstanceId, error: &str) {
+        let detail = format!("the session's lease can't be released: {error}");
+        self.failure(
+            id,
+            Blocked::new(BlockedReason::LoadFailed, Vec::new(), detail),
+        );
+    }
+
+    fn failure(&mut self, id: &InstanceId, blocked: Blocked) {
         self.blocked(id, &blocked);
         self.failures.insert(id.canonical(), blocked);
     }

@@ -16,6 +16,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - provider-soup no longer drops what it can't convert between API formats without a word. A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it. Any other setting is left out, earlier results of a provider's own tools become text, and the `x-provider-soup-changed` header names both.
 - Idempotency keys that start with `sched:` or `proactive:` belong to schedules and proactive checks. The daemon refuses a message sent under one, so it can't be taken for a schedule's firing. Rename such keys if your app uses them.
 - Rust: `BorrilStore` has five new required methods for client tokens: `insert_client_token`, `client_token`, `live_client_tokens`, `list_client_tokens` and `revoke_client_tokens`. `InstanceExport` has a new public field, `client_tokens`, and `GcStats` has `client_tokens_deleted`.
+- Rust: `BorrilStore` has a new required method, `list_own_leases_page`.
 
 ### Fixed
 
@@ -31,6 +32,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - After a crash on Postgres, a message to a session the dead daemon still leases is stored and answered once the lease ends, instead of failing with `-32002`. Other requests to that session fail with `-32009` and `retry_after_ms`, and the SDKs retry them.
 - A deny rule, plan mode or a stricter tool permission set while a turn runs also stops calls that were already waiting behind another call. They used to run under the permissions their step started with.
 - A stream whose next events were pruned before it received them ends with a `BorrilRpcError` of code `CURSOR_EXPIRED_CODE` in Python and TypeScript. It used to skip the events, or to go silent.
+- A session no longer stays locked until a restart when the request that was loading it is dropped halfway, or when its stored state can't be read. The second is reported as blocked, and the session runs once its state is readable.
 - When the host dies during a tool call, or the call times out or is cancelled, the model is told that the call may already have run. It used to read like a plain failure, so the model could repeat a payment or an email.
 - An async Python tool whose call times out or is cancelled can finish what it awaits in `finally` or `except`. The cleanup used to be cancelled as well.
 - `run` and `stream` in Rust follow a turn that is recovered while they wait, instead of ending without an outcome.

@@ -1037,7 +1037,13 @@ pub(crate) type SharedProviderSession = Arc<Mutex<Option<Box<dyn ProviderSession
 /// Leases of this process that nothing runs under any more, because the store refused their
 /// release. The recovery sweep releases them when the store works again.
 #[derive(Clone, Default)]
-pub(crate) struct AbandonedLeases(Arc<StdMutex<HashMap<String, (InstanceId, u64)>>>);
+pub(crate) struct AbandonedLeases(Arc<StdMutex<HashMap<String, AbandonedLease>>>);
+
+struct AbandonedLease {
+    instance_id: InstanceId,
+    fence: u64,
+    error: String,
+}
 
 impl AbandonedLeases {
     /// Runs `release`, and remembers the lease when the store refuses it.
@@ -1054,10 +1060,14 @@ impl AbandonedLeases {
                     %error,
                     "could not release a lease; the recovery sweep tries again"
                 );
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(instance_id.canonical(), (instance_id.clone(), fence));
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    instance_id.canonical(),
+                    AbandonedLease {
+                        instance_id: instance_id.clone(),
+                        fence,
+                        error: error.to_string(),
+                    },
+                );
             }
         }
     }
@@ -1079,14 +1089,16 @@ impl AbandonedLeases {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&instance_id.canonical())
+            .map(|lease| (lease.instance_id, lease.fence))
     }
 
-    pub(crate) fn all(&self) -> Vec<InstanceId> {
+    /// The instances of the leases, each with the error that kept its lease last.
+    pub(crate) fn all(&self) -> Vec<(InstanceId, String)> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .map(|(id, _)| id.clone())
+            .map(|lease| (lease.instance_id.clone(), lease.error.clone()))
             .collect()
     }
 }

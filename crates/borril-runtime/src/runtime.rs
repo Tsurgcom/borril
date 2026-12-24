@@ -12,6 +12,7 @@ use crate::builtins::{
 use crate::compaction::CompactionReport;
 use crate::context::ActorContext;
 use crate::events::{AgentEvent, ToolProgress};
+use crate::held_lease::{HeldLease, HeldLeases};
 use crate::hooks::{HookHandler, HookSlot};
 use crate::permissions::TemplatePermissions;
 use crate::plugin::{LoadedPlugin, Plugin, PluginInfo, expand_plugins, load_plugin};
@@ -414,6 +415,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) deleting_agents: StdMutex<HashMap<String, usize>>,
     pub(crate) boot_event_cursor: StdMutex<Option<u64>>,
     pub(crate) abandoned_leases: crate::actor::AbandonedLeases,
+    held_leases: HeldLeases,
 }
 
 impl RuntimeInner {
@@ -629,13 +631,47 @@ impl RuntimeInner {
         &self,
         instance_id: &InstanceId,
         lease_ms: u64,
-    ) -> Result<crate::store::HydratedInstance, StoreError> {
+    ) -> Result<(crate::store::HydratedInstance, HeldLease), StoreError> {
         self.release_abandoned_lease(instance_id).await;
-        crate::store::shared::retry_store_op(|| {
+        let held = self.held_leases.hold(instance_id);
+        let hydrated = crate::store::shared::retry_store_op(|| {
             self.store
                 .claim_and_hydrate(instance_id, &self.boot_id, lease_ms, now_epoch_ms())
         })
-        .await
+        .await?;
+        Ok((hydrated, held))
+    }
+
+    /// Releases the leases of this runtime that nothing runs under, such as the one of a claim
+    /// whose caller went away before it had an answer, and returns their instances.
+    async fn release_unheld_leases(&self) -> Result<Vec<InstanceId>, StoreError> {
+        const PAGE_SIZE: usize = 256;
+        let mut released = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self
+                .store
+                .list_own_leases_page(&self.boot_id, now_epoch_ms(), PAGE_SIZE, cursor.as_ref())
+                .await?;
+            let last = page.len() < PAGE_SIZE;
+            cursor = page.last().map(|(id, _)| id.clone());
+            for (id, fence) in page {
+                if self.held_leases.contains(&id) {
+                    continue;
+                }
+                tracing::warn!(
+                    instance_id = %id.canonical(),
+                    "nothing runs under a lease of this runtime; releasing it"
+                );
+                self.abandoned_leases
+                    .give_back_crashed(&self.store, &id, fence)
+                    .await;
+                released.push(id);
+            }
+            if last {
+                return Ok(released);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1293,7 +1329,7 @@ impl RuntimeInner {
             .ok_or_else(|| self.missing_provider(provider_id))?;
 
         let cfg = self.config_snapshot();
-        let hydrated = match self
+        let (hydrated, held_lease) = match self
             .claim_instance_hydrated(instance_id, cfg.lease_ms)
             .await
         {
@@ -1400,6 +1436,7 @@ impl RuntimeInner {
         let stopped_on_exit = stopped.drop_guard();
         self.tasks.spawn(async move {
             let _stopped_on_exit = stopped_on_exit;
+            let _held_lease = held_lease;
             run_instance_actor(
                 state,
                 last_active_at_ms,
@@ -1610,6 +1647,7 @@ impl BorrilRuntime {
                     deleting_agents: StdMutex::new(HashMap::new()),
                     boot_event_cursor: StdMutex::new(None),
                     abandoned_leases: Default::default(),
+                    held_leases: Default::default(),
                 }
             }),
         };
@@ -2924,6 +2962,9 @@ impl BorrilRuntime {
     /// Releases every lease a dead owner left, a page of instances per store transaction, and
     /// returns the instances it released.
     ///
+    /// It also releases this runtime's own leases that nothing runs under, which are not among
+    /// the returned instances.
+    ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Store`] when the store fails. The pages before the failure stay
@@ -2936,10 +2977,14 @@ impl BorrilRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert(before);
-        let abandoned = self.inner.abandoned_leases.all();
-        for id in &abandoned {
-            self.inner.release_abandoned_lease(id).await;
+        let mut own = Vec::new();
+        for (id, _) in self.inner.abandoned_leases.all() {
+            self.inner.release_abandoned_lease(&id).await;
+            own.push(id);
         }
+        let unheld = self.inner.release_unheld_leases().await.map(|ids| {
+            own.extend(ids);
+        });
         let exclusive = self.inner.config_snapshot().exclusive_store;
         let mut reaped = Vec::new();
         let failure = loop {
@@ -2959,14 +3004,14 @@ impl BorrilRuntime {
                 Err(error) => break Some(error),
             }
         };
-        let mut recovered: Vec<String> = abandoned.iter().map(InstanceId::canonical).collect();
+        let mut recovered: Vec<String> = own.iter().map(InstanceId::canonical).collect();
         recovered.extend(reaped.iter().cloned());
         if !recovered.is_empty() {
             self.inner
                 .publish_recovered_proactive_turns(before, &recovered)
                 .await;
         }
-        match failure {
+        match failure.or(unheld.err()) {
             Some(error) => Err(error.into()),
             None => Ok(reaped),
         }
@@ -3005,6 +3050,11 @@ impl BorrilRuntime {
             }
             if page_len < PAGE_SIZE {
                 break;
+            }
+        }
+        for (id, error) in self.inner.abandoned_leases.all() {
+            if self.pending_messages(&id).await? > 0 {
+                sweep.lease_stuck(&id, &error);
             }
         }
         self.inner.finish_sweep(sweep);

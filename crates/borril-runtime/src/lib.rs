@@ -16,6 +16,7 @@ mod erasure;
 pub mod event_channel;
 pub mod events;
 pub mod fn_tool;
+mod held_lease;
 pub mod hooks;
 mod judge;
 mod live_permissions;
