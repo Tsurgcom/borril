@@ -29,6 +29,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A deny rule, plan mode or a stricter tool permission set while a turn runs also stops calls that were already waiting behind another call. They used to run under the permissions their step started with.
 - A stream whose next events were pruned before it received them ends with a `BorrilRpcError` of code `CURSOR_EXPIRED_CODE` in Python and TypeScript. It used to skip the events, or to go silent.
 - When the host dies during a tool call, or the call times out or is cancelled, the model is told that the call may already have run. It used to read like a plain failure, so the model could repeat a payment or an email.
+- An async Python tool whose call times out or is cancelled can finish what it awaits in `finally` or `except`. The cleanup used to be cancelled as well.
 - `run` and `stream` in Rust follow a turn that is recovered while they wait, instead of ending without an outcome.
 - A session with stored messages that can't be loaded is reported as blocked and logged. Its messages used to be retried every second without a sign.
 - After a restart, an interrupted tool call is no longer taken as answered because an earlier call had the same ID, which some providers reuse. The turn went on without `RecoveryRequired` and without the call's result.

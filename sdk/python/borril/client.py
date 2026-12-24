@@ -5742,10 +5742,6 @@ class BorrilClient:
 
     def _handle_notification(self, method: str, params: dict[str, Any]) -> bool:
         if method in ("host.cancel_tool", "host.cancel"):
-            if method == "host.cancel_tool":
-                tool_task = self._active_tools.pop(str(params.get("call_id", "")), None)
-                if tool_task is not None:
-                    tool_task.cancel()
             callback = self._active_callbacks.pop(params.get("rpc_id"), None)
             if callback is not None:
                 callback.cancel()

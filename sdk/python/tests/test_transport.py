@@ -236,6 +236,40 @@ class TestHostCallbacks(TransportCase):
         )
         self.assertEqual(client._active_tools, {})
 
+    async def test_a_cancelled_tool_can_await_its_cleanup(self) -> None:
+        client = await self.connect(role="host")
+        cleaned: list[str] = []
+
+        @client.tool
+        async def wait() -> str:
+            """Wait."""
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(0.05)
+                cleaned.append("done")
+            return "late"
+
+        assert self.peer.writer is not None
+        self.peer.writer.write(
+            encode_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "cb1",
+                    "method": "host.invoke_tool",
+                    "params": {"call_id": "c1", "tool_name": "wait", "args": {}},
+                }
+            )
+            + notification("host.cancel", rpc_id="cb1")
+            + notification("host.cancel_tool", call_id="c1", rpc_id="cb1")
+        )
+        await asyncio.wait_for(self.peer.replied.wait(), 5)
+        self.assertEqual(cleaned, ["done"])
+        self.assertEqual(
+            self.peer.replies[0]["result"],
+            {"kind": "error", "message": "Cancelled by host"},
+        )
+
     async def test_a_callback_that_raises_stop_iteration_fails(self) -> None:
         client = await self.connect(role="host")
 
