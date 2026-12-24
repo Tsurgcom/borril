@@ -11,7 +11,7 @@ Borril is in `0.x` beta, so APIs can change between minor releases. Pin a releas
 
 ## Python SDK
 
-Requires Python 3.10+ on Linux (x86-64 or ARM64) with glibc 2.35 or newer. That covers Ubuntu 22.04 and Debian 12, but not Alpine Linux.
+Requires Python 3.10+ on macOS 12 or later, or on Linux with glibc 2.35 or newer, on x86-64 or ARM64. That covers Ubuntu 22.04 and Debian 12, but not Alpine Linux. macOS support is experimental.
 
 Install [uv](https://docs.astral.sh/uv/) and add Borril to a project:
 
@@ -31,7 +31,7 @@ To upgrade later, run `uv add --upgrade borril`.
 
 ## TypeScript SDK
 
-Requires Node.js 22.18+ on Linux (x86-64 or ARM64) with glibc 2.35 or newer. Node.js executes `.ts` files natively, so you don't need a build step.
+Requires Node.js 22.18+ on macOS 12 or later, or on Linux with glibc 2.35 or newer, on x86-64 or ARM64. macOS support is experimental. Node.js executes `.ts` files natively, so you don't need a build step.
 
 Add Borril to a project with `"type": "module"` in its `package.json`:
 

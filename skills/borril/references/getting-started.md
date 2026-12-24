@@ -3,7 +3,7 @@
 ## Install
 
 ```sh
-uv add borril                                                                            # Python: SDK, borrild and the borril CLI in one package (Linux x86-64/ARM64)
+uv add borril                                                                            # Python: SDK, borrild and the borril CLI in one package (Linux and macOS, x86-64/ARM64)
 npm install borril                                                                       # TypeScript or JavaScript: SDK, borrild and the CLI (`npx borril`)
 cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 borril-runtime      # Rust; tests also want the same with --dev borril-providers
 ```
