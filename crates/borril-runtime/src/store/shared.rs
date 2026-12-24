@@ -577,13 +577,12 @@ pub(crate) fn interrupted_turn_of(
     }
 }
 
-fn interrupted_turn(entries: &[FrameEntry], receipts: &[String]) -> InterruptedTurn {
+/// The calls of `entries` that have no result, each with whether only a person can settle it.
+fn open_calls(entries: &[FrameEntry]) -> Vec<(&str, bool)> {
     let mut open: Vec<(&str, bool)> = Vec::new();
-    let mut intents = 0usize;
     for entry in entries {
         match &entry.kind {
             FrameEntryKind::AssistantToolCalls { calls, .. } => {
-                intents += 1;
                 open.extend(calls.iter().map(|call| {
                     let declared = entry.metadata.recovery.get(&call.call_id);
                     let manual = declared.is_none_or(|recovery| recovery.is_manual());
@@ -594,8 +593,16 @@ fn interrupted_turn(entries: &[FrameEntry], receipts: &[String]) -> InterruptedT
             _ => {}
         }
     }
+    open
+}
+
+fn interrupted_turn(entries: &[FrameEntry], receipts: &[String]) -> InterruptedTurn {
+    let issued = entries
+        .iter()
+        .any(|entry| matches!(entry.kind, FrameEntryKind::AssistantToolCalls { .. }));
+    let mut open = open_calls(entries);
     open.retain(|(id, _)| !receipts.iter().any(|receipt| receipt == id));
-    if intents == 0 || open.iter().any(|(_, manual)| *manual) {
+    if !issued || open.iter().any(|(_, manual)| *manual) {
         return InterruptedTurn::RecoveryRequired;
     }
     InterruptedTurn::Resumable {
@@ -612,6 +619,33 @@ pub(crate) fn answered_calls(entries: &[FrameEntry]) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+/// The receipts among `stored`, as turn and call IDs, that nobody will read once `turn_id`
+/// has ended: all but those of its calls that have no result yet. The next load, or the
+/// actor that ended the turn, still has to write those into history.
+pub(crate) fn read_receipts(
+    instance_id: &str,
+    turn_id: &str,
+    entries: Result<Vec<FrameEntry>, StoreError>,
+    mut stored: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let entries = match entries {
+        Err(StoreError::Serde(error)) => {
+            tracing::warn!(
+                instance_id,
+                turn_id,
+                %error,
+                "an ended turn has an unreadable entry, so its receipts are kept"
+            );
+            stored.retain(|(turn, _)| turn != turn_id);
+            return Ok(stored);
+        }
+        entries => entries?,
+    };
+    let open = open_calls(&entries);
+    stored.retain(|(turn, call)| turn != turn_id || !open.iter().any(|(id, _)| id == call));
+    Ok(stored)
 }
 
 pub(crate) fn crash_limit_outcome(attempts: u32, open_calls: bool) -> TurnOutcome {

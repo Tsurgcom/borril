@@ -26,7 +26,7 @@ use crate::proactive::{
     FailureReply, ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
     proactive_event_for_host_event,
 };
-use crate::receipt::{ReceiptSink, note_receipts_before_a_stop, recovered_receipts};
+use crate::receipt::{ReceiptSink, load_receipts, note_receipts_before_a_stop, receipts_recovered};
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{
     BorrilStore, LiveTurnStatus, StoreError, TRACE_CHAT_CLEARED, TRACE_MODEL_CALL,
@@ -47,8 +47,8 @@ use borril_kernel::{
     InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent, LifecycleState, ModelError,
     ModelRef, ModelResponse, PendingToolCall, PermissionMode, PermissionSettings, ProjectedBlock,
     ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision, SpendLimit, SteerMessage,
-    StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, TurnOutcome, TurnPhase,
-    ZoneOffset, project_request,
+    StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt,
+    TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
 use borril_providers::{
     CONTEXT_PRUNED_RESET, CacheMode, CacheRetention, HEAD_MOVED_RESET, ModelProvider,
@@ -1411,7 +1411,39 @@ enum EffectStep {
 
 impl<'a> ActorDriver<'a> {
     async fn fail_turn_on_fatal_error(&mut self, state: &mut InstanceState, detail: &str) -> bool {
-        fail_turn_on_fatal_error(state, self.handles, self.exec, self.cleanup, detail).await
+        if fail_turn_on_fatal_error(state, self.handles, self.exec, self.cleanup, detail).await {
+            return true;
+        }
+        match load_receipts(self.handles.store.as_ref(), &state.id).await {
+            Ok(unread) => self.recover_receipts(state, unread).await,
+            Err(error) => {
+                tracing::error!(
+                    instance_id = %state.id.canonical(),
+                    %error,
+                    "could not read what a failed turn's calls had done; the next load does"
+                );
+                self.handles
+                    .abandoned_leases
+                    .give_back_crashed(&self.handles.store, &state.id, state.fence)
+                    .await;
+                self.cleanup.remove_now().await;
+                true
+            }
+        }
+    }
+
+    async fn recover_receipts(
+        &mut self,
+        state: &mut InstanceState,
+        unread: Vec<(ToolReceipt, bool)>,
+    ) -> bool {
+        for event in receipts_recovered(unread) {
+            let effects = borril_kernel::step(state, event);
+            if self.drive_effects(state, effects, false).await {
+                return true;
+            }
+        }
+        false
     }
 
     async fn start_mailbox_turn(
@@ -3932,8 +3964,9 @@ impl<'a> ActorDriver<'a> {
     }
 }
 
-pub async fn run_instance_actor(
+pub(crate) async fn run_instance_actor(
     state: InstanceState,
+    unread_receipts: Vec<(ToolReceipt, bool)>,
     last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
@@ -3959,6 +3992,7 @@ pub async fn run_instance_actor(
 
     let res = AssertUnwindSafe(run_instance_actor_inner(
         state,
+        unread_receipts,
         last_active_at_ms,
         handles,
         residency_gate,
@@ -3996,6 +4030,7 @@ pub async fn run_instance_actor(
 #[allow(clippy::too_many_arguments)]
 async fn run_instance_actor_inner(
     mut state: InstanceState,
+    unread_receipts: Vec<(ToolReceipt, bool)>,
     last_active_at_ms: Option<u64>,
     handles: ActorHandles,
     residency_gate: Arc<RwLock<()>>,
@@ -4043,11 +4078,8 @@ async fn run_instance_actor_inner(
         }
     });
 
-    for event in recovered_receipts(handles.store.as_ref(), &state.id).await {
-        let effects = borril_kernel::step(&mut state, event);
-        if driver.drive_effects(&mut state, effects, false).await {
-            return;
-        }
+    if driver.recover_receipts(&mut state, unread_receipts).await {
+        return;
     }
 
     let recovered = retry_store_op(|| handles.store.load_pending_steers(&state.id))

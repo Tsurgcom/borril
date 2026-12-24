@@ -6,7 +6,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ### Added
 
-- A tool can record a receipt right after an effect that must not happen twice, with `await ctx.receipt(value)` in Python and TypeScript and `cx.receipt(value).await?` in Rust. If the call is then cut off by a crash, a timeout, a lost connection or a cancelled turn, the model gets the receipt as its result and the turn goes on, instead of ending with `RecoveryRequired`. Needs protocol `0.19` (`tool.receipt`); the store moves to schema 23.
+- A tool can record a receipt right after an effect that must not happen twice, with `await ctx.receipt(value)` in Python and TypeScript and `cx.receipt(value).await?` in Rust. If the call is then cut off by a crash, a timeout, a lost connection or a cancelled turn, the model gets the receipt as its result and the turn goes on, instead of ending with `RecoveryRequired`. If the turn ends in an error first, the next turn finds the receipt in the history. Needs protocol `0.19` (`tool.receipt`); the store moves to schema 23.
 - `inspect` says why a session's stored messages don't run, in `blocked`, and how many wait, in `pending_messages` (`pendingMessages` in TypeScript). `daemon.stats` counts such sessions by agent and reason, and `borrild` logs a warning for each.
 - `borrild health --ready` exits 0 once the daemon can serve its agents: its stored work is recovered, an agent is registered, and no agent misses a tool or a gate. `daemon.stats` has the same answer in `ready` and `not_ready`.
 - Client tokens, each limited to one session: `session.client_token()` issues one and `session.revoke_client_tokens()` revokes them (`clientToken()` and `revokeClientTokens()` in TypeScript, `issue_client_token` in Rust). A token allows reading, sending or approving, expires after 15 minutes unless you say otherwise, and is stored only as a hash. No interface of `borrild` accepts one yet; a Rust host can check one with `client_grant`.
@@ -16,7 +16,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - provider-soup no longer drops what it can't convert between API formats without a word. A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it. Any other setting is left out, earlier results of a provider's own tools become text, and the `x-provider-soup-changed` header names both.
 - Idempotency keys that start with `sched:` or `proactive:` belong to schedules and proactive checks. The daemon refuses a message sent under one, so it can't be taken for a schedule's firing. Rename such keys if your app uses them.
 - Rust: `BorrilStore` has five new required methods for client tokens: `insert_client_token`, `client_token`, `live_client_tokens`, `list_client_tokens` and `revoke_client_tokens`. `InstanceExport` has a new public field, `client_tokens`, and `GcStats` has `client_tokens_deleted`.
-- Rust: `BorrilStore` has a new required method, `list_own_leases_page`.
+- Rust: `BorrilStore` has a new required method, `list_own_leases_page`, and `HydratedInstance` a new public field, `receipts`. `commit_turn_fenced` must keep the receipts of calls that have no stored result.
 
 ### Fixed
 

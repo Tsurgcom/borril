@@ -271,6 +271,10 @@ pub struct HydratedInstance {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub model_override: Option<borril_kernel::ModelRef>,
+    /// The receipts of calls without a result, as
+    /// [`load_tool_receipts`](BorrilStore::load_tool_receipts) lists them.
+    #[serde(default)]
+    pub receipts: Vec<(ToolReceipt, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1333,8 +1337,10 @@ pub trait BorrilStore: Send + Sync {
     ) -> Result<Vec<(String, SteerMessage)>, StoreError>;
 
     /// Stores what a running tool call recorded about its effect, replacing an earlier
-    /// receipt of the same call. The write that stores the call's result removes it, and so
-    /// does the commit of the instance's next turn end.
+    /// receipt of the same call. The write that stores the call's result removes it.
+    ///
+    /// The commit of a turn's end keeps the receipts of its calls that have no result, and
+    /// removes every other receipt of the instance.
     ///
     /// Recovery counts a call with a receipt as settled, so it doesn't end the turn.
     async fn put_tool_receipt_fenced(

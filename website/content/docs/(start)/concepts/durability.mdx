@@ -155,6 +155,7 @@ let refund = tool_fn("refund", |args: Refund, cx| async move {
 The receipt is stored when `receipt` returns. If the call is cut off after that, the model reads the receipt as the call's result, and the turn goes on without `RecoveryRequired`. This covers a crash, a timeout, a lost connection to your application, and a user who stops the turn.
 
 - A call that finishes gives its own result, and the receipt is dropped. A call that fails gives its error with the receipt.
+- If the whole turn ends in an error first, the receipt still becomes the call's result, and the model reads it in the next turn.
 - A second receipt replaces the first.
 - A crash between the effect and the receipt still leaves the outcome unknown, so the tool's declaration applies.
 - Secrets are masked and long receipts shortened, as in tool results.

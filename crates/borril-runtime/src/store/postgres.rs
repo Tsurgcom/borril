@@ -25,7 +25,7 @@ pub(super) use super::shared::{
     answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
     client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row,
     interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire,
-    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, read_receipts, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 use crate::client_token::{ClientGrant, StoredClientToken};
@@ -884,6 +884,55 @@ async fn interrupted_turn_in(
     interrupted_turn_of(id_str, turn_id, entries, &receipts)
 }
 
+async fn receipts_in(
+    client: &impl GenericClient,
+    id_str: &str,
+) -> Result<Vec<(ToolReceipt, bool)>, StoreError> {
+    client
+        .query(
+            &format!(
+                "SELECT {RECEIPT_COLUMNS}, {RECEIPT_TURN_ENDED} FROM tool_receipts
+                 WHERE instance_id = $1 ORDER BY created_at_ms, call_id"
+            ),
+            &[&id_str],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .iter()
+        .map(|row| Ok((receipt_from_row(row)?, row.flag(5)?)))
+        .collect()
+}
+
+async fn drop_read_receipts(
+    tx: &Transaction<'_>,
+    id_str: &str,
+    turn_id: &str,
+) -> Result<(), StoreError> {
+    let stored: Vec<(String, String)> = tx
+        .query(
+            "SELECT turn_id, call_id FROM tool_receipts WHERE instance_id = $1",
+            &[&id_str],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let entries = turn_tool_entries(tx, id_str, turn_id).await;
+    let (turns, calls): (Vec<String>, Vec<String>) =
+        read_receipts(id_str, turn_id, entries, stored)?
+            .into_iter()
+            .unzip();
+    tx.execute(
+        "DELETE FROM tool_receipts WHERE instance_id = $1
+         AND (turn_id, call_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
+        &[&id_str, &turns, &calls],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    Ok(())
+}
+
 async fn turn_tool_entries(
     tx: &Transaction<'_>,
     id_str: &str,
@@ -1330,6 +1379,7 @@ impl BorrilStore for PostgresStore {
             .iter()
             .map(frame_from_row)
             .collect::<Result<Vec<_>, _>>()?;
+        let receipts = receipts_in(&tx, &id_str).await?;
         let hydrated = HydratedInstance {
             instance_id: instance_id.clone(),
             template_id: row.get(0),
@@ -1358,6 +1408,7 @@ impl BorrilStore for PostgresStore {
                 .get::<_, Option<&str>>(14)
                 .and_then(parse_model_override),
             frame_entries,
+            receipts,
         };
         self.pool.commit(tx).await?;
         Ok(hydrated)
@@ -1800,10 +1851,10 @@ impl BorrilStore for PostgresStore {
         )
         .await
         .map_err(map_pg_err)?;
-        tx.execute(
-            &format!(
-                "WITH receipts AS (DELETE FROM tool_receipts WHERE instance_id = $1)
-                 UPDATE instances
+        let committed = tx
+            .query_one(
+                &format!(
+                    "UPDATE instances
                  SET core_profile_json = CASE WHEN core_profile_json = $2
                          THEN core_profile_json ELSE $2 END,
                      core_profile_baseline_json = CASE
@@ -1814,22 +1865,26 @@ impl BorrilStore for PostgresStore {
                      last_active_at_ms = $4,
                      updated_at_ms = $4,
                      {}
-                 WHERE instance_id = $1 AND fence = $5 AND lifecycle = 'active'",
-                lease_extension_sql(7, 8)
-            ),
-            &[
-                &id_str,
-                &profile_json,
-                &(next_event_seq as i64),
-                &(now_ms as i64),
-                &(expected_fence as i64),
-                &baseline_json,
-                &lease,
-                &renew_below,
-            ],
-        )
-        .await
-        .map_err(map_pg_err)?;
+                 WHERE instance_id = $1 AND fence = $5 AND lifecycle = 'active'
+                 RETURNING EXISTS (SELECT 1 FROM tool_receipts WHERE instance_id = $1)",
+                    lease_extension_sql(7, 8)
+                ),
+                &[
+                    &id_str,
+                    &profile_json,
+                    &(next_event_seq as i64),
+                    &(now_ms as i64),
+                    &(expected_fence as i64),
+                    &baseline_json,
+                    &lease,
+                    &renew_below,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        if committed.get(0) {
+            drop_read_receipts(&tx, &id_str, turn_id).await?;
+        }
         self.pool.commit(tx).await
     }
 
@@ -3173,19 +3228,7 @@ impl BorrilStore for PostgresStore {
         instance_id: &InstanceId,
     ) -> Result<Vec<(ToolReceipt, bool)>, StoreError> {
         let client = self.pool.get().await?;
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT {RECEIPT_COLUMNS}, {RECEIPT_TURN_ENDED} FROM tool_receipts
-                     WHERE instance_id = $1 ORDER BY created_at_ms, call_id"
-                ),
-                &[&instance_id.canonical()],
-            )
-            .await
-            .map_err(map_pg_err)?;
-        rows.iter()
-            .map(|row| Ok((receipt_from_row(row)?, row.flag(5)?)))
-            .collect()
+        receipts_in(&*client, &instance_id.canonical()).await
     }
 
     async fn set_instance_permission_mode(

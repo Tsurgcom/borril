@@ -21,7 +21,7 @@ use crate::hooks::{
 use crate::judge::launch_judge;
 use crate::live_permissions::{LiveMode, LivePermissions};
 use crate::policy::{PinnedTools, ToolPolicies};
-use crate::receipt::{note_receipts_before_a_stop, recovered_receipts};
+use crate::receipt::{note_receipts_before_a_stop, receipts_recovered};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::shared::retry_store_op;
 use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
@@ -33,7 +33,7 @@ use borril_kernel::{
     ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent, InputOrigin, InstanceId,
     InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit, ModelError,
     ModelRef, PendingInteraction, PermissionMode, ResumeDecision, SenderRef, SpawnMode,
-    TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnOutcome,
+    TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt, ToolSpec, TrustLevel, TurnOutcome,
 };
 use borril_providers::ModelProvider;
 use futures::stream::{FuturesOrdered, StreamExt};
@@ -1611,6 +1611,7 @@ struct ChildLoop {
     progress: Progress,
     turn_id: String,
     held_lease: Option<HeldLease>,
+    unread_receipts: Vec<(ToolReceipt, bool)>,
     cancel_sent: bool,
     latest_text: Option<String>,
     internal_tx: mpsc::Sender<KernelEvent>,
@@ -1724,6 +1725,7 @@ impl ChildLoop {
             prefix_gate: run.prefix_gate,
             progress,
             held_lease: None,
+            unread_receipts: Vec::new(),
             cancel_sent: false,
             latest_text: None,
             internal_tx,
@@ -1784,7 +1786,7 @@ impl ChildLoop {
 
     async fn claim(&mut self) -> Result<InstanceState, Box<SubagentResult>> {
         let lease_ms = self.config.lease_ms;
-        let (hydrated, held_lease) = match self
+        let (mut hydrated, held_lease) = match self
             .rt
             .claim_instance_hydrated(&self.instance_id, lease_ms)
             .await
@@ -1804,6 +1806,7 @@ impl ChildLoop {
             }
         };
         self.held_lease = Some(held_lease);
+        self.unread_receipts = std::mem::take(&mut hydrated.receipts);
         let (state, template, provider) = self
             .rt
             .prepare_claimed_instance(
@@ -1878,13 +1881,17 @@ impl ChildLoop {
             .await;
     }
 
+    fn recover_receipts(&mut self, state: &mut InstanceState) -> Vec<Effect> {
+        receipts_recovered(std::mem::take(&mut self.unread_receipts))
+            .into_iter()
+            .flat_map(|event| borril_kernel::step(state, event))
+            .collect()
+    }
+
     async fn drive_with(&mut self, state: &mut InstanceState) -> SubagentResult {
-        let receipts = recovered_receipts(self.rt.store.as_ref(), &self.instance_id).await;
-        for event in receipts {
-            let effects = self.step(state, event).await;
-            if let Flow::Done(result) = self.process(state, effects).await {
-                return result;
-            }
+        let effects = self.recover_receipts(state);
+        if let Flow::Done(result) = self.process(state, effects).await {
+            return result;
         }
         let input = self.input.take().unwrap_or(ChildInput::Continue);
         let payload = match input {

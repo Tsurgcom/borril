@@ -52,16 +52,14 @@ struct Slot {
     content: Option<Value>,
 }
 
-pub(crate) async fn recovered_receipts(
+pub(crate) async fn load_receipts(
     store: &dyn BorrilStore,
     instance_id: &InstanceId,
-) -> Vec<KernelEvent> {
-    let stored = retry_store_op(|| store.load_tool_receipts(instance_id))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!(instance_id = %instance_id.canonical(), error = %e, "loading tool receipts failed");
-            Vec::new()
-        });
+) -> Result<Vec<(ToolReceipt, bool)>, StoreError> {
+    retry_store_op(|| store.load_tool_receipts(instance_id)).await
+}
+
+pub(crate) fn receipts_recovered(stored: Vec<(ToolReceipt, bool)>) -> Vec<KernelEvent> {
     let mut turns: Vec<(String, bool, Vec<ToolReceipt>)> = Vec::new();
     for (receipt, turn_ended) in stored {
         match turns.iter_mut().find(|(id, ..)| *id == receipt.turn_id) {
@@ -107,7 +105,11 @@ pub(crate) async fn note_receipts_before_a_stop(
     if let Some(cancel) = cancel {
         cancel.cancel();
     }
-    for recovered in recovered_receipts(store, &state.id).await {
+    let stored = load_receipts(store, &state.id).await.unwrap_or_else(|e| {
+        tracing::error!(instance_id = %state.id.canonical(), error = %e, "loading tool receipts failed");
+        Vec::new()
+    });
+    for recovered in receipts_recovered(stored) {
         if matches!(&recovered, KernelEvent::ReceiptsRecovered { turn_id: id, .. } if *id == turn_id)
         {
             borril_kernel::step(state, recovered);

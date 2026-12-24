@@ -1329,7 +1329,7 @@ impl RuntimeInner {
             .ok_or_else(|| self.missing_provider(provider_id))?;
 
         let cfg = self.config_snapshot();
-        let (hydrated, held_lease) = match self
+        let (mut hydrated, held_lease) = match self
             .claim_instance_hydrated(instance_id, cfg.lease_ms)
             .await
         {
@@ -1346,6 +1346,7 @@ impl RuntimeInner {
         };
 
         let last_active_at_ms = hydrated.last_active_at_ms;
+        let unread_receipts = std::mem::take(&mut hydrated.receipts);
         let timezone = Arc::new(StdMutex::new(hydrated.timezone.clone()));
         let permission_mode = Arc::new(StdMutex::new(hydrated.permission_mode));
         let tree_budget = fresh_turn_tree_budget(&template);
@@ -1439,6 +1440,7 @@ impl RuntimeInner {
             let _held_lease = held_lease;
             run_instance_actor(
                 state,
+                unread_receipts,
                 last_active_at_ms,
                 handles,
                 residency_gate,

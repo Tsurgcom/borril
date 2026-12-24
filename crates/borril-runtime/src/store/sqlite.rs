@@ -28,7 +28,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
 pub(super) use super::shared::{
-    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, read_receipts, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 
@@ -1563,6 +1563,43 @@ fn interrupted_turn_in(
     interrupted_turn_of(id_str, turn_id, entries, &receipts)
 }
 
+fn receipts_in(conn: &Connection, id_str: &str) -> Result<Vec<(ToolReceipt, bool)>, StoreError> {
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT {RECEIPT_COLUMNS}, {RECEIPT_TURN_ENDED} FROM tool_receipts
+             WHERE instance_id = ?1 ORDER BY created_at_ms, call_id"
+        ))
+        .map_err(map_sql_err)?;
+    let rows = stmt.query(params![id_str]).map_err(map_sql_err)?;
+    decode_rows(rows, |r| Ok((receipt_from_row(r)?, r.flag(5)?)))
+}
+
+fn drop_read_receipts(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    turn_id: &str,
+) -> Result<(), StoreError> {
+    let stored = tx
+        .prepare_cached("SELECT turn_id, call_id FROM tool_receipts WHERE instance_id = ?1")
+        .map_err(map_sql_err)?
+        .query_map(params![id_str], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<(String, String)>, _>>()
+        .map_err(map_sql_err)?;
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let entries = turn_tool_entries(tx, id_str, turn_id);
+    for (turn, call) in read_receipts(id_str, turn_id, entries, stored)? {
+        tx.execute_cached(
+            "DELETE FROM tool_receipts WHERE instance_id = ?1 AND turn_id = ?2 AND call_id = ?3",
+            params![id_str, turn, call],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
 fn turn_tool_entries(
     tx: &rusqlite::Transaction<'_>,
     id_str: &str,
@@ -2197,6 +2234,7 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             let frame_entries = decode_rows(rows, |r| frame_from_row(r))?;
             drop(stmt);
+            let receipts = receipts_in(&tx, &id_str)?;
 
             let host_truth_baseline: Value = serde_json::from_str(&host_truth_str)?;
             let core_profile: CoreProfile = serde_json::from_str(&core_profile_str)?;
@@ -2227,6 +2265,7 @@ impl BorrilStore for SqliteStore {
                 last_message_at_ms,
                 permission_mode: permission_mode.as_deref().and_then(parse_permission_mode),
                 model_override: model_override.as_deref().and_then(parse_model_override),
+                receipts,
             })
         })
         .await
@@ -2723,11 +2762,7 @@ impl BorrilStore for SqliteStore {
                 params![id_str, turn_id, mb_status],
             )
             .map_err(map_sql_err)?;
-            tx.execute_cached(
-                "DELETE FROM tool_receipts WHERE instance_id = ?1",
-                params![id_str],
-            )
-            .map_err(map_sql_err)?;
+            drop_read_receipts(&tx, &id_str, &turn_id)?;
 
             tx.execute_cached(
                 "UPDATE instances
@@ -4044,17 +4079,8 @@ impl BorrilStore for SqliteStore {
         instance_id: &InstanceId,
     ) -> Result<Vec<(ToolReceipt, bool)>, StoreError> {
         let id_str = instance_id.canonical();
-        self.run_blocking(move |conn| {
-            let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT {RECEIPT_COLUMNS}, {RECEIPT_TURN_ENDED} FROM tool_receipts
-                     WHERE instance_id = ?1 ORDER BY created_at_ms, call_id"
-                ))
-                .map_err(map_sql_err)?;
-            let rows = stmt.query(params![id_str]).map_err(map_sql_err)?;
-            decode_rows(rows, |r| Ok((receipt_from_row(r)?, r.flag(5)?)))
-        })
-        .await
+        self.run_blocking(move |conn| receipts_in(conn, &id_str))
+            .await
     }
 
     async fn set_instance_permission_mode(

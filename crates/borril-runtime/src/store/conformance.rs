@@ -72,6 +72,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         an_interrupted_turn_resumes_unless_an_undeclared_call_is_open,
         a_receipt_settles_its_call_until_a_turn_end_commits,
         a_receipt_never_settles_a_later_call_with_the_same_id,
+        a_turn_end_keeps_the_receipts_nobody_has_read,
         own_leases_are_listed_once_they_expire_or_hold_up_a_message,
         approval_snapshot_survives_interruption_until_cleared,
         recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled,
@@ -3294,6 +3295,11 @@ async fn a_receipt_settles_its_call_until_a_turn_end_commits<B: ConformanceBacke
         .claim_and_hydrate(&id, "boot-3", 30_000, 80_000)
         .await
         .unwrap();
+    assert_eq!(
+        third.receipts,
+        store.load_tool_receipts(&id).await.unwrap(),
+        "the load brings the receipts along"
+    );
     run_turn(&store, &id, third.fence, 3, "t-next", 80_001).await;
     assert!(store.load_tool_receipts(&id).await.unwrap().is_empty());
 }
@@ -3342,6 +3348,89 @@ async fn a_receipt_never_settles_a_later_call_with_the_same_id<B: ConformanceBac
         finished_outcomes(&store, &id).await,
         [FailureCode::RecoveryRequired]
     );
+}
+
+async fn a_turn_end_keeps_the_receipts_nobody_has_read<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "unread");
+    let lease = store
+        .claim_and_hydrate(&id, "boot-1", 60_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .enqueue_mailbox(&id, &sample_envelope("t", 1_000), None)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(&id, lease.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    let append = async |entries: &[FrameEntry]| {
+        store
+            .append_frame_fenced(&id, lease.fence, entries, &[], None, 60_000, 1_001)
+            .await
+            .unwrap();
+    };
+    let put = async |turn: &str, call: &str| {
+        store
+            .put_tool_receipt_fenced(&id, lease.fence, &receipt(turn, call, json!("sent")))
+            .await
+            .unwrap();
+    };
+    append(&[
+        tool_call_entry(1, "t", "read"),
+        tool_call_entry(2, "t", "again"),
+        tool_result_entry(3, "t", "read"),
+        tool_result_entry(4, "t", "again"),
+        tool_call_entry(5, "t", "again"),
+        tool_call_entry(6, "t", "unread"),
+    ])
+    .await;
+    for (turn, call) in [
+        ("t", "read"),
+        ("t", "again"),
+        ("t", "unread"),
+        ("t", "never-asked-for"),
+        ("t-before", "unread"),
+    ] {
+        put(turn, call).await;
+    }
+    let failed = TurnOutcome::Failed {
+        code: FailureCode::ModelFatal,
+        detail: "the printer is on fire".into(),
+        usage: TokenUsage::default(),
+    };
+    store
+        .commit_turn_fenced(
+            &id,
+            lease.fence,
+            "t",
+            &failed,
+            &CoreProfile::default(),
+            None,
+            60_000,
+            1_002,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load_tool_receipts(&id).await.unwrap(),
+        [
+            (receipt("t", "again", json!("sent")), true),
+            (receipt("t", "unread", json!("sent")), true),
+        ],
+        "the calls without a result keep their receipts"
+    );
+    append(&[
+        tool_result_entry(7, "t", "again"),
+        tool_result_entry(8, "t", "unread"),
+    ])
+    .await;
+    assert!(store.load_tool_receipts(&id).await.unwrap().is_empty());
 }
 
 async fn own_leases_are_listed_once_they_expire_or_hold_up_a_message<B: ConformanceBackend>(

@@ -1,5 +1,6 @@
 use borril_kernel::{
-    FailureCode, FrameEntryKind, HostEvent, INTERRUPTED_CALL_RESULT, InstanceId, TurnOutcome,
+    FailureCode, FrameEntryKind, HostEvent, INTERRUPTED_CALL_RESULT, InstanceId,
+    PendingInteraction, TurnOutcome,
 };
 use borril_providers::ScriptedProvider;
 use borril_runtime::prelude::*;
@@ -67,6 +68,34 @@ fn agent(calls: &Calls) -> AgentDef {
         .with_tool(blocking_once("refresh_cache", calls, Recovery::Rerun))
         .with_tool(blocking_once("charge_card", calls, Recovery::Report))
         .with_tool(refund(calls))
+        .with_tool(tool_fn("broken", |_: Args, _: ToolCx| async {
+            Err::<String, _>(ToolError::fatal("the printer is on fire"))
+        }))
+        .with_tool(
+            tool_fn("ping", {
+                let calls = calls.clone();
+                move |_: Args, cx: ToolCx| {
+                    calls.record("ping", &cx.call_id);
+                    async { Ok::<_, ToolError>("pong".to_string()) }
+                }
+            })
+            .mutating()
+            .permission(borril_kernel::Permission::Allow),
+        )
+        .with_tool(tool_fn(
+            "refund_and_ask",
+            |_: Args, cx: ToolCx| async move {
+                cx.receipt(json!({ "refund_id": "re_1", "token": REFUND_TOKEN }))
+                    .await?;
+                Err::<String, _>(ToolError::suspend(PendingInteraction {
+                    interaction_id: "tell-the-customer".into(),
+                    kind: "question".into(),
+                    prompt: "Tell the customer?".into(),
+                    payload: json!({}),
+                    on_steer: borril_kernel::OnSteerPolicy::Keep,
+                }))
+            },
+        ))
 }
 
 const REFUND_TOKEN: &str = "sk-ant-api03-receipt-secret-0123456789abcdefghijklmnop";
@@ -84,6 +113,7 @@ fn refund(calls: &Calls) -> FnTool<Args> {
                 "fails" => Err(ToolError::model("the printer is out of paper")),
                 "panics" => panic!("no paper"),
                 "returns" => Ok("Refunded.".to_string()),
+                "fatal" => Err(ToolError::fatal("the printer is on fire")),
                 _ => {
                     tokio::time::sleep(Duration::from_secs(600)).await;
                     Ok("too late".to_string())
@@ -117,9 +147,20 @@ enum Point {
     ReceiptStored,
 }
 
+struct TempDb(std::path::PathBuf);
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+        }
+    }
+}
+
 struct Harness {
     store: Arc<dyn BorrilStore>,
     calls: Calls,
+    file: Option<TempDb>,
     #[cfg(feature = "postgres")]
     pg: Option<(
         crate::pg_support::PgSchema,
@@ -132,9 +173,68 @@ impl Harness {
         Self {
             store: Arc::new(SqliteStore::open_in_memory().unwrap()),
             calls: Calls::default(),
+            file: None,
             #[cfg(feature = "postgres")]
             pg: None,
         }
+    }
+
+    fn sqlite_file() -> Self {
+        let file = TempDb(std::env::temp_dir().join(format!(
+            "borril-receipts-{}.db",
+            uuid::Uuid::new_v4().simple()
+        )));
+        Self {
+            store: Arc::new(SqliteStore::open_file(&file.0).unwrap()),
+            file: Some(file),
+            ..Self::sqlite()
+        }
+    }
+
+    async fn execute(&self, sqlite: &str, postgres: &str) {
+        if let Some(file) = &self.file {
+            let conn = rusqlite::Connection::open(&file.0).unwrap();
+            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            conn.execute_batch(sqlite).unwrap();
+            return;
+        }
+        #[cfg(feature = "postgres")]
+        if let Some((schema, _)) = &self.pg {
+            let (client, connection) = tokio_postgres::connect(&schema.url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(connection);
+            client
+                .batch_execute(&format!(
+                    "SET search_path TO \"{}\"; {postgres}",
+                    schema.schema
+                ))
+                .await
+                .unwrap();
+            return;
+        }
+        panic!("no database to change with: {postgres}");
+    }
+
+    async fn refuse_results(&self) {
+        self.execute(
+            r#"CREATE TRIGGER refuse_results BEFORE INSERT ON frame_entries
+               WHEN NEW.kind_json LIKE '{"ToolResult"%'
+               BEGIN SELECT RAISE(ABORT, 'disk full'); END"#,
+            r#"CREATE FUNCTION refuse_result() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RAISE EXCEPTION 'disk full'; END $$;
+               CREATE TRIGGER refuse_results BEFORE INSERT ON frame_entries FOR EACH ROW
+               WHEN (NEW.kind_json LIKE '{"ToolResult"%') EXECUTE FUNCTION refuse_result()"#,
+        )
+        .await;
+    }
+
+    async fn store_results_again(&self) {
+        self.execute(
+            "DROP TRIGGER refuse_results",
+            "DROP TRIGGER refuse_results ON frame_entries",
+        )
+        .await;
     }
 
     #[cfg(feature = "postgres")]
@@ -145,6 +245,7 @@ impl Harness {
         Self {
             store: Arc::new(store),
             calls: Calls::default(),
+            file: None,
             pg: Some((schema, claim)),
         }
     }
@@ -180,16 +281,12 @@ impl Harness {
     ) -> InstanceId {
         let first = self.boot(script.clone()).await;
         let session = first.session("assistant", "ada");
-        let mut events = session.events();
         session.send("do the work").await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             match point {
                 Point::ToolStarted(tool) => {
-                    while let Some(event) = events.recv().await {
-                        if matches!(&event, AgentEvent::ToolCallStarted { tool_name, .. } if tool_name == tool)
-                        {
-                            return;
-                        }
+                    while self.calls.of(tool).is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
                 Point::ModelCalls(n) => {
@@ -447,6 +544,160 @@ async fn a_receipt_beside_an_unknown_call_stays_in_history(mut h: Harness, stop:
     third.shutdown().await;
 }
 
+fn refund_that(item: &str) -> (&str, serde_json::Value) {
+    ("refund", json!({ "item": item }))
+}
+
+async fn first_turn_fails(runtime: &BorrilRuntime) {
+    let turn = runtime
+        .session("assistant", "ada")
+        .send("refund it")
+        .await
+        .unwrap();
+    let outcome = turn.collect_result().await.unwrap().outcome;
+    assert!(matches!(outcome, TurnOutcome::Failed { .. }), "{outcome:?}");
+}
+
+async fn the_next_turn_reads_the_receipt(
+    h: &Harness,
+    runtime: BorrilRuntime,
+    model: &ScriptedProvider,
+) {
+    let session = runtime.session("assistant", "ada");
+    let reply = session.run("what happened?").await.unwrap();
+    assert!(completed(&reply.outcome, "Noted."), "{:?}", reply.outcome);
+    let seen = format!("{:?}", model.seen_requests().last().unwrap());
+    assert!(
+        seen.contains("re_1") && !seen.contains(REFUND_TOKEN),
+        "{seen}"
+    );
+    let id = session.instance_id();
+    let results = h.tool_results(id).await;
+    let receipts = results.iter().filter(|r| **r == receipt_result()).count();
+    assert_eq!(receipts, 1, "{results:?}");
+    assert!(h.store.load_tool_receipts(id).await.unwrap().is_empty());
+    assert_eq!(h.calls.of("refund").len(), 1, "a refund never runs twice");
+    runtime.shutdown().await;
+}
+
+async fn a_failed_turn_keeps_its_receipt(h: Harness, replies: Vec<Vec<(&str, serde_json::Value)>>) {
+    let mut turns: Vec<borril_providers::ScriptedTurn> = replies
+        .into_iter()
+        .map(|calls| ScriptedProvider::tool_calls(calls).into())
+        .collect();
+    turns.push(ScriptedProvider::text("Noted.").into());
+    let model = script(turns);
+    let runtime = h.boot(model.clone()).await;
+    first_turn_fails(&runtime).await;
+    the_next_turn_reads_the_receipt(&h, runtime, &model).await;
+}
+
+async fn a_fatal_error_keeps_the_receipt(h: Harness) {
+    a_failed_turn_keeps_its_receipt(h, vec![vec![refund_that("fatal")]]).await;
+}
+
+async fn a_neighbours_fatal_error_keeps_the_receipt(h: Harness) {
+    a_failed_turn_keeps_its_receipt(h, vec![vec![refund_that("returns"), call("broken")]]).await;
+}
+
+async fn a_refused_result_write_keeps_the_receipt(h: Harness) {
+    let model = script(vec![
+        ScriptedProvider::tool_calls([refund_that("returns")]).into(),
+        ScriptedProvider::text("Noted.").into(),
+    ]);
+    let runtime = h.boot(model.clone()).await;
+    h.refuse_results().await;
+    first_turn_fails(&runtime).await;
+    h.store_results_again().await;
+    the_next_turn_reads_the_receipt(&h, runtime, &model).await;
+}
+
+async fn a_stop_between_the_failure_and_its_history_keeps_the_receipt(mut h: Harness) {
+    let runtime = h
+        .boot(script(vec![
+            ScriptedProvider::tool_calls([refund_that("fatal")]).into(),
+        ]))
+        .await;
+    h.refuse_results().await;
+    first_turn_fails(&runtime).await;
+    let id = runtime.session("assistant", "ada").instance_id().clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime.is_resident(&id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session unloads when its history can't be written");
+    runtime.shutdown().await;
+    assert!(h.tool_results(&id).await.is_empty());
+    assert_eq!(h.store.load_tool_receipts(&id).await.unwrap().len(), 1);
+    h.store_results_again().await;
+    h.reopen().await;
+
+    let model = script(vec![ScriptedProvider::text("Noted.").into()]);
+    let next = h.boot(model.clone()).await;
+    the_next_turn_reads_the_receipt(&h, next, &model).await;
+}
+
+async fn a_session_with_an_unreadable_receipt_is_reported_and_keeps_it(h: Harness) {
+    let runtime = h
+        .boot(script(vec![
+            ScriptedProvider::tool_calls([refund_that("fatal")]).into(),
+        ]))
+        .await;
+    h.refuse_results().await;
+    first_turn_fails(&runtime).await;
+    runtime.shutdown().await;
+    h.store_results_again().await;
+    let id = InstanceId::new("assistant", "ada");
+    let garble = "ALTER TABLE tool_receipts ADD COLUMN kept TEXT;
+         UPDATE tool_receipts SET kept = content_json, content_json = '{'";
+    h.execute(garble, garble).await;
+
+    let model = script(vec![ScriptedProvider::text("Noted.").into()]);
+    let runtime = h.boot(model.clone()).await;
+    let refused = runtime.session("assistant", "ada").send("hello?").await;
+    assert!(
+        refused.is_err(),
+        "a receipt that can't be read is no receipt"
+    );
+    assert!(
+        model.seen_requests().is_empty(),
+        "no turn runs without the receipt"
+    );
+    let repair = "UPDATE tool_receipts SET content_json = kept";
+    h.execute(repair, repair).await;
+    assert_eq!(h.store.load_tool_receipts(&id).await.unwrap().len(), 1);
+    the_next_turn_reads_the_receipt(&h, runtime, &model).await;
+}
+
+macro_rules! sqlite_live {
+    ($name:ident, $case:ident) => {
+        #[tokio::test]
+        async fn $name() {
+            $case(Harness::sqlite_file()).await;
+        }
+    };
+}
+
+sqlite_live!(sqlite_fatal_error, a_fatal_error_keeps_the_receipt);
+sqlite_live!(
+    sqlite_neighbours_fatal_error,
+    a_neighbours_fatal_error_keeps_the_receipt
+);
+sqlite_live!(
+    sqlite_refused_result_write,
+    a_refused_result_write_keeps_the_receipt
+);
+sqlite_live!(
+    sqlite_stop_between_the_failure_and_its_history,
+    a_stop_between_the_failure_and_its_history_keeps_the_receipt
+);
+sqlite_live!(
+    sqlite_unreadable_receipt,
+    a_session_with_an_unreadable_receipt_is_reported_and_keeps_it
+);
+
 #[tokio::test]
 async fn sqlite_crash_after_a_receipt_answers_with_it() {
     a_receipt_answers_an_undeclared_call(Harness::sqlite(), Stop::Crash).await;
@@ -648,6 +899,36 @@ mod postgres {
             }
         };
     }
+
+    macro_rules! pg_live {
+        ($name:ident, $case:ident) => {
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn $name() {
+                let Some(url) = crate::pg_support::url() else {
+                    return;
+                };
+                $case(Harness::postgres(&url).await).await;
+            }
+        };
+    }
+
+    pg_live!(postgres_fatal_error, a_fatal_error_keeps_the_receipt);
+    pg_live!(
+        postgres_neighbours_fatal_error,
+        a_neighbours_fatal_error_keeps_the_receipt
+    );
+    pg_live!(
+        postgres_refused_result_write,
+        a_refused_result_write_keeps_the_receipt
+    );
+    pg_live!(
+        postgres_stop_between_the_failure_and_its_history,
+        a_stop_between_the_failure_and_its_history_keeps_the_receipt
+    );
+    pg_live!(
+        postgres_unreadable_receipt,
+        a_session_with_an_unreadable_receipt_is_reported_and_keeps_it
+    );
 
     pg_case!(
         postgres_every_result_stored_resumes,
