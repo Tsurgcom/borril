@@ -52,6 +52,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `inspect` no longer reports a session that is just hibernating as unloaded but still `active`.
 - A TCP connection that opens but gets no TLS handshake, for example from a load balancer with no daemon behind it, fails after `rpc_timeout` (`rpcTimeoutMs`) with a timeout error. The TypeScript SDK waited forever, in a reconnect too, and Python for a minute.
 - Python: cancelling `connect()`, for example with `asyncio.wait_for`, or cancelling `async with BorrilClient.local()` while it connects, stops the private `borrild` it had started. `close()` during a `connect()` ends that connect.
+- Python: a `before_provider_request` hook may return `extra_headers` as a dictionary, as in TypeScript. The daemon took only pairs and otherwise dropped every override of the hook without a word. It now logs a warning when it can't read the result of this hook, `on_yield` or `before_compact`.
+- TypeScript: `s.integer` refuses an integer beyond 2^53 - 1, and the model is told why. Such a number reached the tool rounded, so a call could change another row than the one the model named. Use `s.string` for larger IDs.
 
 ## [0.4.1] - 2026-12-24
 

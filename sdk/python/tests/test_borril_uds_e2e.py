@@ -38,6 +38,7 @@ class MockSseServer:
         self._responses = list(responses)
         self.seen_bodies: list[dict] = []
         self.seen_paths: list[str] = []
+        self.seen_headers: list[str] = []
         self._server: asyncio.AbstractServer | None = None
         self.base_url: str = ""
 
@@ -61,6 +62,7 @@ class MockSseServer:
             first_line = header_text.splitlines()[0]
             path = first_line.split(" ")[1] if len(first_line.split(" ")) >= 2 else "/"
             self.seen_paths.append(path)
+            self.seen_headers.append(header_text)
 
             content_len = 0
             for line in header_text.splitlines()[1:]:

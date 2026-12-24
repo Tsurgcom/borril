@@ -13,6 +13,7 @@ use borril_runtime::{
     OnYieldInput, ReceiptSink, ToolHandler, ToolProgress, ToolProgressCallback,
     VerifierGateHandler,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1704,6 +1705,20 @@ impl RemoteHostHooks {
     }
 }
 
+fn hook_result<T: DeserializeOwned>(hook_name: &str, result: Value) -> Option<T> {
+    if result.is_null() {
+        return None;
+    }
+    serde_json::from_value(result)
+        .inspect_err(|_| {
+            tracing::warn!(
+                "ignoring the malformed result of the {hook_name} hook; the protocol reference \
+                 gives its shape under host.invoke_hook"
+            );
+        })
+        .ok()
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum WireBeforeToolDecision {
@@ -1725,9 +1740,7 @@ impl HookHandler for RemoteHostHooks {
             .invoke_hook(&instance_id, "before_provider_request", payload)
             .await
         {
-            HookInvocationOutcome::Ok(val) if !val.is_null() => {
-                serde_json::from_value::<ProviderRequestOverrides>(val).ok()
-            }
+            HookInvocationOutcome::Ok(val) => hook_result("before_provider_request", val),
             _ => None,
         }
     }
@@ -1829,8 +1842,8 @@ impl HookHandler for RemoteHostHooks {
         let instance_id = input.instance_id.clone();
         let payload = serde_json::to_value(input).unwrap_or(Value::Null);
         match self.invoke_hook(&instance_id, "on_yield", payload).await {
-            HookInvocationOutcome::Ok(val) if !val.is_null() => {
-                serde_json::from_value::<OnYieldDecision>(val).unwrap_or(OnYieldDecision::Finish)
+            HookInvocationOutcome::Ok(val) => {
+                hook_result("on_yield", val).unwrap_or(OnYieldDecision::Finish)
             }
             _ => OnYieldDecision::Finish,
         }
@@ -1843,9 +1856,8 @@ impl HookHandler for RemoteHostHooks {
             .invoke_hook(&instance_id, "before_compact", payload)
             .await
         {
-            HookInvocationOutcome::Ok(val) if !val.is_null() => {
-                serde_json::from_value::<BeforeCompactDecision>(val)
-                    .unwrap_or(BeforeCompactDecision::Proceed)
+            HookInvocationOutcome::Ok(val) => {
+                hook_result("before_compact", val).unwrap_or(BeforeCompactDecision::Proceed)
             }
             _ => BeforeCompactDecision::Proceed,
         }

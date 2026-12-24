@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from typing import Any
 
-from test_borril_uds_e2e import BORRILD_BIN
+from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 
 from borril import Agent, BorrilClient, ProviderSpec, tool
 
@@ -60,6 +60,46 @@ class TestHooksGuardEveryAgent(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
         self.assertEqual(ran, [])
+
+
+class TestHookResults(unittest.IsolatedAsyncioTestCase):
+    async def request_with(self, overrides: Any) -> tuple[dict[str, Any], str]:
+        server = MockSseServer([(400, "Bad Request", '{"error": {"message": "no"}}')])
+        await server.start()
+        self.addAsyncCleanup(server.stop)
+        agent = Agent(
+            model="local/m",
+            provider=ProviderSpec(
+                id="local", kind="anthropic", base_url=server.base_url, api_key="sk-x"
+            ),
+            borrild_bin=BORRILD_BIN,
+        )
+        agent.client.hook("before_provider_request")(lambda request: overrides)
+        async with agent:
+            async for _ in agent.stream("hi"):
+                pass
+        return server.seen_bodies[0], server.seen_headers[0]
+
+    async def test_extra_headers_may_be_a_dictionary_or_pairs(self) -> None:
+        for headers in ({"X-Team": "a"}, [("X-Team", "a")]):
+            with self.subTest(headers=headers):
+                body, sent = await self.request_with(
+                    {"extra_headers": headers, "extra_body": {"marker": 1}}
+                )
+                self.assertEqual(body["marker"], 1)
+                self.assertIn("x-team: a\r\n", sent.lower())
+
+    async def test_overrides_the_daemon_cannot_read_are_logged(self) -> None:
+        with self.assertLogs("borril.daemon", "WARNING") as logs:
+            body, _ = await self.request_with(
+                {"extra_headers": "X-Team: a", "extra_body": {"marker": 1}}
+            )
+        self.assertNotIn("marker", body)
+        logged = "\n".join(logs.output)
+        self.assertIn(
+            "ignoring the malformed result of the before_provider_request hook", logged
+        )
+        self.assertNotIn("X-Team", logged)
 
 
 if __name__ == "__main__":

@@ -1443,9 +1443,9 @@ class BorrilClient:
         `before_compact` and `after_compact`. `before_tool` returns an action
         such as `{"action": "allow"}`, `{"action": "edit_args", "args": ...}`,
         `{"action": "deny", "reason": ...}` or `{"action": "suspend", ...}`;
-        `before_provider_request` returns request overrides such as
-        `extra_body`, `extra_headers`, `reasoning_effort` and
-        `max_output_tokens`, or `None`.
+        `before_provider_request` returns `None` or a dictionary with any of
+        `extra_body` (a dictionary), `extra_headers` (a dictionary, or a list
+        of name and value pairs), `reasoning_effort` and `max_output_tokens`.
 
         The daemon learns of the handler when the client connects or an agent
         starts on it. For agents that already run on a connected client, call
@@ -6165,9 +6165,12 @@ class BorrilClient:
                 res = await _call_handler(handler, hook_input)
 
                 if isinstance(res, (ToolResult, SuspendResult)):
-                    await self._reply_ok(rpc_id, res.to_wire())
-                else:
-                    await self._reply_ok(rpc_id, res)
+                    res = res.to_wire()
+                elif hook_name == "before_provider_request" and isinstance(res, dict):
+                    headers = res.get("extra_headers")
+                    if isinstance(headers, Mapping):
+                        res = {**res, "extra_headers": list(headers.items())}
+                await self._reply_ok(rpc_id, res)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
