@@ -6,12 +6,13 @@ use crate::actor::{
 };
 use crate::builtins::SPAWN_SUBAGENT_TOOL;
 use crate::compaction::{
-    COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReserveOutcome,
-    ModelCallTracker, bookmark_compaction_entries, bookmark_pruned_candidates,
-    compaction_custom_span, compaction_failure_span, compaction_success_span,
-    derive_compaction_plan, ensure_bookmarks_in_summary, render_bookmark_manifest,
-    reserve_compaction_spend, run_after_compact_hook, run_before_compact_hook,
-    run_compaction_pipeline, settle_compaction_cost, summary_cached_at, transcript_retry_target,
+    COMPACTION_UNAFFORDABLE, CompactionBill, CompactionPipeline, CompactionPipelineError,
+    CompactionReserveOutcome, ModelCallTracker, bookmark_compaction_entries,
+    bookmark_pruned_candidates, compaction_custom_span, compaction_failure_span,
+    compaction_success_span, derive_compaction_plan, ensure_bookmarks_in_summary,
+    render_bookmark_manifest, reserve_compaction_spend, run_after_compact_hook,
+    run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost, summary_cached_at,
+    transcript_retry_target,
 };
 use crate::context::ActorContext;
 use crate::held_lease::HeldLease;
@@ -3279,7 +3280,8 @@ impl ChildLoop {
                     render_bookmark_manifest(&bookmarks),
                     notebook_manifest,
                 );
-                let out = match run_compaction_pipeline(
+                let mut bill = CompactionBill::default();
+                let result = run_compaction_pipeline(
                     CompactionPipeline {
                         conversation_provider,
                         conversation_model,
@@ -3299,9 +3301,21 @@ impl ChildLoop {
                         log_instance_id: self.instance_id.canonical(),
                     },
                     request,
+                    &mut bill,
                 )
-                .await
-                {
+                .await;
+                let cancelled = matches!(result, Err(CompactionPipelineError::Cancelled));
+                let cost_usd = settle_compaction_cost(
+                    self.rt.store.as_ref(),
+                    &self.rt.pricing,
+                    &self.instance_id,
+                    &turn_id,
+                    &self.driver.root_turn_id,
+                    bill,
+                    if cancelled { None } else { held.take() },
+                )
+                .await;
+                let out = match result {
                     Ok(out) => out,
                     Err(CompactionPipelineError::Cancelled) => return Err("cancelled".into()),
                     Err(CompactionPipelineError::Failed(detail)) => {
@@ -3317,17 +3331,6 @@ impl ChildLoop {
                         return Err(detail);
                     }
                 };
-                let cost_usd = settle_compaction_cost(
-                    self.rt.store.as_ref(),
-                    &self.rt.pricing,
-                    &self.instance_id,
-                    &turn_id,
-                    &self.driver.root_turn_id,
-                    &out,
-                    start_ns,
-                    held.take(),
-                )
-                .await;
                 let summary = ensure_bookmarks_in_summary(out.summary.clone(), &bookmarks);
                 (summary, out.used_fallback_digest, Some(cost_usd), Some(out))
             }

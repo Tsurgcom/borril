@@ -3119,6 +3119,64 @@ async fn a_background_review_slower_than_the_idle_window_still_saves_its_memory(
 }
 
 #[tokio::test]
+async fn a_background_review_of_typed_output_answers_with_memories_not_the_agents_schema() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let answer = |text: &str| {
+        vec![
+            ProviderEvent::TextDelta(text.into()),
+            ProviderEvent::Completed {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]
+    };
+    let primary = Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![
+            answer(r#"{"grade": 7}"#),
+            answer(r#"{"memories": [{"category": "preference", "content": "likes marmalade"}]}"#),
+        ],
+    ));
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    let mut tpl = borril_runtime::AgentDef::new("grader")
+        .model("primary/main")
+        .background_review(true)
+        .into_template_spec(&Default::default(), None)
+        .unwrap();
+    tpl.ports[0].output_schema = Some(json!({
+        "type": "object",
+        "properties": {"grade": {"type": "integer"}},
+        "required": ["grade"],
+        "additionalProperties": false
+    }));
+    rt.register_template(tpl).await.unwrap();
+    rt.set_template_permission_mode("grader", borril_kernel::PermissionMode::AllowAll)
+        .unwrap();
+
+    let id = InstanceId::new("grader", "u1");
+    rt.session("grader", "u1")
+        .run("Grade me. I like marmalade.")
+        .await
+        .unwrap();
+    let namespace = format!("vault:{}", id.canonical());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while store
+        .vault_recall(&namespace, "marmalade", 5)
+        .await
+        .unwrap()
+        .is_empty()
+    {
+        assert!(std::time::Instant::now() < deadline, "nothing was saved");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let requests = primary.seen_requests();
+    assert!(requests[0].layer1_output_schema.is_some());
+    assert!(requests[1].layer1_output_schema.is_none());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn e2e_otel_genai_spans_emitted_to_jsonl_for_chat_tool_recall_and_compact() {
     let tmp_path = std::env::temp_dir().join(format!(
         "borril-runtime-otel-e2e-{}.jsonl",

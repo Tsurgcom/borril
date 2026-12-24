@@ -4,22 +4,22 @@ use crate::hooks::{AfterCompactInput, BeforeCompactDecision, BeforeCompactInput,
 use crate::spend_gate::{Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
 use crate::store::{ArtifactRecord, BorrilStore, LastModelCall, TraceRecord};
 use crate::stream::{FenceScrubber, collect_provider_stream};
-use crate::telemetry::{GenAiSpan, now_unix_nano};
+use crate::telemetry::GenAiSpan;
 use crate::time::now_epoch_ms;
 use borril_kernel::{
     CompactionReason, ContextEditReplacement, CoreProfile, FrameEntry, FrameEntryKind, InstanceId,
     InstanceState, ModelRef, PRUNE_MIN_BYTES, ProjectedBlock, ProjectedMessage, ProjectedRequest,
     ProjectedRole, PruneCandidate, PruneReason, StreamMode, TokenUsage, TrustLevel,
 };
-use borril_providers::PricingRegistry;
 #[cfg(test)]
 use borril_providers::ProviderEvent;
 use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
+use borril_providers::{CostBreakdown, PricingRegistry};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// How a compaction requested with [`BorrilRuntime::compact`](crate::BorrilRuntime::compact) ended.
@@ -634,6 +634,22 @@ impl std::fmt::Display for CachedCompactionError {
     }
 }
 
+/// A summary attempt on the cached conversation that failed, with what the provider billed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedCachedCompaction {
+    pub error: CachedCompactionError,
+    pub usage: TokenUsage,
+}
+
+impl From<CachedCompactionError> for FailedCachedCompaction {
+    fn from(error: CachedCompactionError) -> Self {
+        Self {
+            error,
+            usage: TokenUsage::default(),
+        }
+    }
+}
+
 fn transcript_prompt_cap(context_window: Option<u32>) -> usize {
     context_window
         .map(|tokens| (tokens as usize).saturating_mul(2))
@@ -661,7 +677,7 @@ pub async fn run_cached_compaction(
     request: ProjectedRequest,
     max_output_tokens: Option<u32>,
     cancel: CancellationToken,
-) -> Result<CompactionSummaryOutput, CachedCompactionError> {
+) -> Result<CompactionSummaryOutput, FailedCachedCompaction> {
     let provider_id = provider.id().to_string();
     let model = session.model.clone();
     let mut opened = provider
@@ -678,22 +694,26 @@ pub async fn run_cached_compaction(
     {
         Ok(stream) => stream,
         Err(borril_providers::ProviderError::ContextOverflow { .. }) => {
-            return Err(CachedCompactionError::ContextOverflow);
+            return Err(CachedCompactionError::ContextOverflow.into());
         }
-        Err(e) => return Err(CachedCompactionError::Provider(e.to_string())),
+        Err(e) => return Err(CachedCompactionError::Provider(e.to_string()).into()),
     };
     let mut scrubber = FenceScrubber::with_reasoning_tags();
     let collected = collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
+    let failed = |error| FailedCachedCompaction {
+        error,
+        usage: collected.usage,
+    };
     if collected.cancelled {
-        return Err(CachedCompactionError::Cancelled);
+        return Err(failed(CachedCompactionError::Cancelled));
     }
-    if let Some(error) = collected.error {
-        return Err(match error {
+    if let Some(error) = &collected.error {
+        return Err(failed(match error {
             borril_providers::ProviderError::ContextOverflow { .. } => {
                 CachedCompactionError::ContextOverflow
             }
             other => CachedCompactionError::Provider(other.to_string()),
-        });
+        }));
     }
     let summary = extract_summary(&collected.text);
     if summary.is_empty() {
@@ -703,7 +723,7 @@ pub async fn run_cached_compaction(
         } else {
             "the response was empty"
         };
-        return Err(CachedCompactionError::NoSummary(detail.into()));
+        return Err(failed(CachedCompactionError::NoSummary(detail.into())));
     }
     Ok(CompactionSummaryOutput {
         summary,
@@ -788,6 +808,47 @@ pub(crate) struct CompactionPipeline<'a> {
     pub log_instance_id: String,
 }
 
+/// The model calls one compaction made, including the ones that failed.
+#[derive(Default)]
+pub(crate) struct CompactionBill {
+    calls: Vec<CompactionCall>,
+}
+
+struct CompactionCall {
+    provider_id: String,
+    model: String,
+    usage: TokenUsage,
+    latency_ms: u64,
+    failed: bool,
+    fallback_digest: bool,
+}
+
+impl CompactionBill {
+    fn answered(&mut self, out: &CompactionSummaryOutput, started: Instant) {
+        self.calls.push(CompactionCall {
+            provider_id: out.provider_id.clone(),
+            model: out.model.clone(),
+            usage: out.usage,
+            latency_ms: started.elapsed().as_millis() as u64,
+            failed: false,
+            fallback_digest: out.used_fallback_digest,
+        });
+    }
+
+    fn failed(&mut self, provider_id: &str, model: &str, usage: TokenUsage, started: Instant) {
+        if usage != TokenUsage::default() {
+            self.calls.push(CompactionCall {
+                provider_id: provider_id.to_string(),
+                model: model.to_string(),
+                usage,
+                latency_ms: started.elapsed().as_millis() as u64,
+                failed: true,
+                fallback_digest: false,
+            });
+        }
+    }
+}
+
 pub(crate) enum CompactionPipelineError {
     Cancelled,
     Failed(String),
@@ -796,6 +857,7 @@ pub(crate) enum CompactionPipelineError {
 pub(crate) async fn run_compaction_pipeline(
     pipeline: CompactionPipeline<'_>,
     mut request: ProjectedRequest,
+    bill: &mut CompactionBill,
 ) -> Result<CompactionSummaryOutput, CompactionPipelineError> {
     if let Some(manifest) = pipeline.bookmark_manifest
         && let Some(last) = request.layer3_messages.last_mut()
@@ -805,8 +867,9 @@ pub(crate) async fn run_compaction_pipeline(
         text.push_str(manifest);
     }
     let cached = if pipeline.reuse_cache {
-        match run_cached_compaction(
-            pipeline.conversation_provider,
+        let started = Instant::now();
+        let cached = run_cached_compaction(
+            pipeline.conversation_provider.clone(),
             SessionConfig {
                 model: pipeline.conversation_model.model.clone(),
                 prompt_cache_key: Some(pipeline.prompt_cache_key.clone()),
@@ -816,19 +879,28 @@ pub(crate) async fn run_compaction_pipeline(
             pipeline.per_call_output,
             pipeline.cancel.clone(),
         )
-        .await
-        {
-            Ok(out) => Some(out),
-            Err(CachedCompactionError::Cancelled) => {
-                return Err(CompactionPipelineError::Cancelled);
+        .await;
+        match cached {
+            Ok(out) => {
+                bill.answered(&out, started);
+                Some(out)
             }
-            Err(err) if pipeline.idle => {
-                return Err(CompactionPipelineError::Failed(err.to_string()));
-            }
-            Err(err) => {
+            Err(FailedCachedCompaction { error, usage }) => {
+                bill.failed(
+                    pipeline.conversation_provider.id(),
+                    &pipeline.conversation_model.model,
+                    usage,
+                    started,
+                );
+                if error == CachedCompactionError::Cancelled {
+                    return Err(CompactionPipelineError::Cancelled);
+                }
+                if pipeline.idle {
+                    return Err(CompactionPipelineError::Failed(error.to_string()));
+                }
                 tracing::warn!(
                     instance_id = %pipeline.log_instance_id,
-                    error = %err,
+                    %error,
                     "cache-reusing compaction failed; summarizing a transcript instead"
                 );
                 None
@@ -846,6 +918,7 @@ pub(crate) async fn run_compaction_pipeline(
                 (None, Some(manifest)) => Some(manifest.to_string()),
                 (None, None) => None,
             };
+            let started = Instant::now();
             let out = run_compaction_summary(
                 pipeline.transcript_provider,
                 &pipeline.transcript_model,
@@ -866,7 +939,9 @@ pub(crate) async fn run_compaction_pipeline(
                         utility_model = %pipeline.transcript_model.model,
                         "utility model could not summarize; using the conversation model"
                     );
-                    run_compaction_summary(
+                    bill.failed(&out.provider_id, &out.model, out.usage, started);
+                    let started = Instant::now();
+                    let out = run_compaction_summary(
                         provider,
                         &model,
                         window,
@@ -876,9 +951,14 @@ pub(crate) async fn run_compaction_pipeline(
                         pipeline.per_call_output,
                         pipeline.cancel.clone(),
                     )
-                    .await
+                    .await;
+                    bill.answered(&out, started);
+                    out
                 }
-                _ => out,
+                _ => {
+                    bill.answered(&out, started);
+                    out
+                }
             }
         }
     };
@@ -926,22 +1006,22 @@ pub(crate) fn compaction_failure_span(
     }
 }
 
-pub(crate) async fn record_compaction_cost(
+async fn record_compaction_call(
     store: &dyn BorrilStore,
     pricing: &PricingRegistry,
     instance_id: &InstanceId,
     turn_id: &str,
     root_turn_id: &str,
-    out: &CompactionSummaryOutput,
-    latency_ms: u64,
-) -> u64 {
-    let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
+    call: CompactionCall,
+) -> CostBreakdown {
+    let cost = pricing.calculate(&call.provider_id, &call.model, &call.usage);
     let trace = TraceRecord {
-        latency_ms,
+        latency_ms: call.latency_ms,
         payload: serde_json::json!({
             "cost_usd": cost.total_usd,
             "pricing_known": cost.pricing_known,
-            "fallback_digest": out.used_fallback_digest,
+            "fallback_digest": call.fallback_digest,
+            "failed": call.failed,
         }),
         ..TraceRecord::new(
             instance_id.canonical(),
@@ -951,44 +1031,42 @@ pub(crate) async fn record_compaction_cost(
             now_epoch_ms(),
         )
         .with_model_usage(
-            out.provider_id.clone(),
-            out.model.clone(),
-            &out.usage,
+            call.provider_id,
+            call.model,
+            &call.usage,
             cost.cost_microdollars,
         )
     };
     if let Err(error) = store.append_instance_trace(&trace).await {
         tracing::warn!(%error, instance_id = %instance_id.canonical(), "compaction trace not recorded");
     }
-    u64::try_from(cost.cost_microdollars).unwrap_or(0)
+    cost
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Records every call of a compaction, charges them to the turn that reserved spend for it,
+/// and returns what they cost in dollars.
 pub(crate) async fn settle_compaction_cost(
     store: &dyn BorrilStore,
     pricing: &PricingRegistry,
     instance_id: &InstanceId,
     turn_id: &str,
     root_turn_id: &str,
-    out: &CompactionSummaryOutput,
-    start_ns: u64,
+    bill: CompactionBill,
     held: Option<HeldSpend>,
 ) -> f64 {
-    let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
-    let cost_microdollars = record_compaction_cost(
-        store,
-        pricing,
-        instance_id,
-        turn_id,
-        root_turn_id,
-        out,
-        now_unix_nano().saturating_sub(start_ns) / 1_000_000,
-    )
-    .await;
+    let mut cost_microdollars = 0u64;
+    let mut cost_usd = 0.0;
+    for call in bill.calls {
+        let cost =
+            record_compaction_call(store, pricing, instance_id, turn_id, root_turn_id, call).await;
+        cost_microdollars =
+            cost_microdollars.saturating_add(u64::try_from(cost.cost_microdollars).unwrap_or(0));
+        cost_usd += cost.total_usd;
+    }
     if let Some(held) = held {
         held.settle(cost_microdollars);
     }
-    cost.total_usd
+    cost_usd
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1607,7 +1685,7 @@ mod tests {
         )
         .await
         .expect_err("no summary");
-        assert!(matches!(err, CachedCompactionError::NoSummary(_)));
+        assert!(matches!(err.error, CachedCompactionError::NoSummary(_)));
     }
 
     #[tokio::test]
@@ -1628,7 +1706,7 @@ mod tests {
         )
         .await
         .expect_err("overflow");
-        assert_eq!(err, CachedCompactionError::ContextOverflow);
+        assert_eq!(err.error, CachedCompactionError::ContextOverflow);
     }
 
     #[test]

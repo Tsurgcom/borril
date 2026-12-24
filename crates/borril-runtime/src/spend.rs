@@ -129,6 +129,24 @@ impl RuntimeInner {
         }
         Ok(())
     }
+
+    /// Returns whether a paid call nobody asked for, such as an idle summary, may run now.
+    pub(crate) async fn may_spend_unasked(&self, instance_id: &InstanceId, call: &str) -> bool {
+        match self
+            .check_daily_spend(instance_id, crate::time::now_epoch_ms())
+            .await
+        {
+            Ok(()) => true,
+            Err(RuntimeError::DailySpendLimitReached { .. }) => {
+                tracing::debug!(instance_id = %instance_id.canonical(), call, "skipped at the daily limit");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(instance_id = %instance_id.canonical(), call, %error, "skipped: the daily spend could not be read");
+                false
+            }
+        }
+    }
 }
 
 impl BorrilRuntime {

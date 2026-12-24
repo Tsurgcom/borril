@@ -1,12 +1,13 @@
 use crate::compaction::{
-    COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReport,
-    CompactionReserveOutcome, CompactionStatus, ModelCallTracker, bookmark_compaction_entries,
-    bookmark_pruned_candidates, compaction_custom_span, compaction_failure_span,
-    compaction_success_span, conversation_cached_at, derive_compaction_plan,
-    emit_compaction_failed, emit_compaction_finished, emit_compaction_started,
-    ensure_bookmarks_in_summary, prompt_cache_cold, render_bookmark_manifest,
-    reserve_compaction_spend, run_after_compact_hook, run_before_compact_hook,
-    run_compaction_pipeline, settle_compaction_cost, summary_cached_at, transcript_retry_target,
+    COMPACTION_UNAFFORDABLE, CompactionBill, CompactionPipeline, CompactionPipelineError,
+    CompactionReport, CompactionReserveOutcome, CompactionStatus, ModelCallTracker,
+    bookmark_compaction_entries, bookmark_pruned_candidates, compaction_custom_span,
+    compaction_failure_span, compaction_success_span, conversation_cached_at,
+    derive_compaction_plan, emit_compaction_failed, emit_compaction_finished,
+    emit_compaction_started, ensure_bookmarks_in_summary, prompt_cache_cold,
+    render_bookmark_manifest, reserve_compaction_spend, run_after_compact_hook,
+    run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost, summary_cached_at,
+    transcript_retry_target,
 };
 use crate::context::ActorContext;
 use crate::event_channel;
@@ -3242,6 +3243,15 @@ impl<'a> ActorDriver<'a> {
                 host_truth_baseline,
                 core_profile_baseline,
             } => {
+                if reason == CompactionReason::Background
+                    && let Some(runtime) = self.handles.runtime.upgrade()
+                    && !runtime
+                        .may_spend_unasked(&state.id, "background summary")
+                        .await
+                {
+                    state.background_compaction = None;
+                    return EffectStep::Done;
+                }
                 let idle = reason == CompactionReason::Idle;
                 let background = matches!(
                     reason,
@@ -3485,7 +3495,8 @@ impl<'a> ActorDriver<'a> {
                                 render_bookmark_manifest(&bookmarks),
                                 notebook_manifest,
                             );
-                            let out = match run_compaction_pipeline(
+                            let mut bill = CompactionBill::default();
+                            let result = run_compaction_pipeline(
                                 CompactionPipeline {
                                     conversation_provider,
                                     conversation_model,
@@ -3505,9 +3516,22 @@ impl<'a> ActorDriver<'a> {
                                     log_instance_id: instance_id.canonical(),
                                 },
                                 request,
+                                &mut bill,
                             )
-                            .await
-                            {
+                            .await;
+                            let cancelled =
+                                matches!(result, Err(CompactionPipelineError::Cancelled));
+                            let cost_usd = settle_compaction_cost(
+                                store.as_ref(),
+                                &pricing,
+                                &instance_id,
+                                &turn_id,
+                                &turn_id,
+                                bill,
+                                if cancelled { None } else { held.take() },
+                            )
+                            .await;
+                            let out = match result {
                                 Ok(out) => out,
                                 Err(CompactionPipelineError::Cancelled) => return,
                                 Err(CompactionPipelineError::Failed(detail)) => {
@@ -3531,17 +3555,6 @@ impl<'a> ActorDriver<'a> {
                                     return;
                                 }
                             };
-                            let cost_usd = settle_compaction_cost(
-                                store.as_ref(),
-                                &pricing,
-                                &instance_id,
-                                &turn_id,
-                                &turn_id,
-                                &out,
-                                start_ns,
-                                held.take(),
-                            )
-                            .await;
                             let summary =
                                 ensure_bookmarks_in_summary(out.summary.clone(), &bookmarks);
                             (summary, out.used_fallback_digest, Some(cost_usd), Some(out))
@@ -6619,6 +6632,13 @@ async fn spawn_background_review(
 
     let fut = async move {
         let _finished = finished;
+        if let Some(rt) = weak_runtime.upgrade()
+            && !rt
+                .may_spend_unasked(&instance_id, "background review")
+                .await
+        {
+            return;
+        }
         if cancel.is_cancelled() {
             return;
         }
@@ -6636,7 +6656,7 @@ async fn spawn_background_review(
                 ..Default::default()
             },
         );
-        let request = project_request(
+        let mut request = project_request(
             &template,
             &port_id,
             &core_profile,
@@ -6647,6 +6667,7 @@ async fn spawn_background_review(
             1,
             thinking_floor_seq,
         );
+        request.layer1_output_schema = None;
         let mut session = match provider
             .open_session(SessionConfig {
                 model: template.model_policy.primary.model.clone(),
@@ -6667,11 +6688,12 @@ async fn spawn_background_review(
         let mut scrubber = FenceScrubber::with_reasoning_tags();
         let collected =
             crate::stream::collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
-        if collected.cancelled || collected.error.is_some() {
-            return;
-        }
+        let interrupted = collected.cancelled || collected.error.is_some();
         let usage = collected.usage;
         let collected = collected.text;
+        if interrupted && usage == TokenUsage::default() {
+            return;
+        }
         let model = &template.model_policy.primary;
         let cost = pricing.calculate(&model.provider, &model.model, &usage);
         let trace = TraceRecord {
@@ -6694,7 +6716,7 @@ async fn spawn_background_review(
         if let Err(error) = store.append_instance_trace(&trace).await {
             tracing::warn!(%error, "background review trace not recorded");
         }
-        if cancel.is_cancelled() {
+        if interrupted || cancel.is_cancelled() {
             return;
         }
 

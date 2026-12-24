@@ -190,6 +190,7 @@ Once a user hits their daily cap, Borril rejects new turns for that user:
 - A message queued before the cap was reached fails when its turn would start, with the code `BudgetExhausted` and the same message. No model is called.
 - Due one-off schedules pause and fire automatically once the user has budget again.
 - Repeating schedules skip that occurrence.
+- Borril writes no summaries between turns and runs no background reviews for the user. A turn in progress can still compact, and so can a call to compact the session.
 
 <Language only="python typescript">
 

@@ -86,6 +86,9 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A context overflow is compacted once even when an earlier compaction in the same turn didn't help.
 - A summary no longer resends a whole conversation at full price to a model that never read it, as could happen after a failover, or after a restart that followed a model switch. It uses a capped transcript instead.
 - An agent with typed output is no longer compacted while idle, and its other summaries use a transcript. Its output schema is part of the cached prompt, so these summaries paid full price for the whole history.
+- A user over the daily spend cap no longer pays for summaries written between turns or for background reviews. They ran after the cap was reached.
+- A summary attempt or background review that failed after the model had started to answer now counts in the traces and toward spend caps.
+- Background review saves memories for agents with typed output. It used to be held to the agent's output schema, so nothing was ever saved.
 - `prompt_cache_expires_at_ms` is empty after a switch to another model, which has nothing cached yet.
 - The context estimate no longer counts the last reply twice, so a conversation with long replies is not compacted too early and its reported context size is right.
 

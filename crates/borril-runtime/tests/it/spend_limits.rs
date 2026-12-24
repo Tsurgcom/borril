@@ -1277,3 +1277,188 @@ async fn at_the_cap_a_subagent_stops_hands_back_its_latest_work_and_no_new_one_s
     assert!(spent <= 800_000, "{spent}");
     rt.shutdown().await;
 }
+
+fn unattended_spender() -> AgentDef {
+    AgentDef::new("assistant")
+        .model("mock/demo-1")
+        .budget_policy(borril_kernel::BudgetPolicy {
+            max_context_tokens: 20_000,
+            compact_reserve_tokens: 100,
+            compact_keep_recent_tokens: 10,
+            ..Default::default()
+        })
+}
+
+async fn capped_runtime(provider: &Arc<ScriptedProvider>, agent: AgentDef) -> BorrilRuntime {
+    let rt = BorrilRuntime::builder()
+        .limit(LimitName::DailySpend, Limit::At(5_000))
+        .unwrap()
+        .provider(provider.clone())
+        .agent(agent)
+        .build()
+        .await
+        .unwrap();
+    rt.register_pricing("demo-1", pricing());
+    rt.set_template_permission_mode("assistant", borril_kernel::PermissionMode::AllowAll)
+        .unwrap();
+    rt
+}
+
+fn long_priced_answer() -> Vec<ProviderEvent> {
+    priced_answer(&"A pendulum swings under gravity. ".repeat(400), 100)
+}
+
+fn summary_requests(provider: &ScriptedProvider) -> usize {
+    let is_summary = |r: &borril_kernel::ProjectedRequest| {
+        r.layer3_messages.last().is_some_and(|m| {
+            m.blocks.iter().any(|b| {
+                matches!(b, borril_kernel::ProjectedBlock::Text { text }
+                    if text.starts_with("Context checkpoint"))
+            })
+        })
+    };
+    let requests = provider.seen_requests();
+    requests.iter().filter(|r| is_summary(r)).count()
+}
+
+async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done().await {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_user_over_the_daily_cap_pays_for_no_review_or_summary_after_a_turn() {
+    let nothing_new = r#"{"memories": []}"#;
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            long_priced_answer(),
+            priced_answer(nothing_new, 10),
+            priced_answer("Yes.", 12_000),
+            priced_answer("Sure.", 12_000),
+            priced_answer("The user asks about pendulums.", 10),
+            priced_answer(nothing_new, 10),
+        ],
+    ));
+    let agent =
+        unattended_spender()
+            .background_review(true)
+            .budget_policy(borril_kernel::BudgetPolicy {
+                max_context_tokens: 20_000,
+                compact_reserve_tokens: 100,
+                compact_keep_recent_tokens: 10,
+                compact_ahead_percent: 50,
+                ..Default::default()
+            });
+    let rt = capped_runtime(&provider, agent).await;
+    let session = rt.session("assistant", "alice");
+    session.run("Explain pendulums").await.unwrap();
+    eventually("the first turn is reviewed", async || {
+        traced_spend(&rt).await == 110
+    })
+    .await;
+
+    session.run("Is that all?").await.unwrap();
+    assert!(rt.daily_spend("alice").await.unwrap().limit_reached());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(provider.seen_requests().len(), 3, "only the two turns ran");
+
+    rt.set_daily_spend_cap("alice", Some(Limit::Unlimited))
+        .await
+        .unwrap();
+    session.run("Thanks").await.unwrap();
+    eventually(
+        "the summary is written once the cap allows it",
+        async || summary_requests(&provider) == 1 && provider.seen_requests().len() == 6,
+    )
+    .await;
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_user_over_the_daily_cap_pays_for_no_idle_summary() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            long_priced_answer(),
+            priced_answer("Yes.", 6_000),
+            long_priced_answer(),
+            priced_answer("Yes.", 4_000),
+            priced_answer("The user asks about pendulums.", 10),
+        ],
+    ));
+    let agent = unattended_spender().budget_policy(borril_kernel::BudgetPolicy {
+        max_context_tokens: 20_000,
+        compact_reserve_tokens: 100,
+        compact_keep_recent_tokens: 10,
+        compact_ahead_percent: 0,
+        idle_compaction_min_tokens: Some(50),
+        ..Default::default()
+    });
+    let rt = capped_runtime(&provider, agent).await;
+    for (user, woken) in [("alice", 0), ("bob", 1)] {
+        let session = rt.session("assistant", user);
+        session.run("Explain pendulums").await.unwrap();
+        session.run("Is that all?").await.unwrap();
+        let info = rt.inspect(session.instance_id()).await.unwrap().unwrap();
+        let due = info.idle_compaction_due_at_ms.unwrap();
+        assert_eq!(rt.sweep_idle_compactions_at(due).await, woken, "{user}");
+    }
+    eventually("the user under the cap gets a summary", async || {
+        summary_requests(&provider) == 1
+    })
+    .await;
+    assert_eq!(provider.seen_requests().len(), 5);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_summary_that_failed_is_billed_with_the_one_that_replaced_it() {
+    let tool_call_instead = vec![
+        ProviderEvent::ToolCallReady {
+            index: 0,
+            call_id: "c1".into(),
+            name: "lookup".into(),
+            args: json!({}),
+        },
+        ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 3_000,
+                ..Default::default()
+            },
+        },
+    ];
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            long_priced_answer(),
+            priced_answer("Yes.", 100),
+            tool_call_instead,
+            priced_answer("The user asks about pendulums.", 40),
+        ],
+    ));
+    let rt = capped_runtime(&provider, unattended_spender()).await;
+    let session = rt.session("assistant", "alice");
+    session.run("Explain pendulums").await.unwrap();
+    session.run("Is that all?").await.unwrap();
+    let report = rt.compact(session.instance_id(), None).await.unwrap();
+    assert_eq!(report.status, borril_runtime::CompactionStatus::Compacted);
+    let mut summaries: Vec<i64> = rt
+        .query_traces(&borril_runtime::store::TraceQuery {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .iter()
+        .filter(|t| t.event_type == "compaction_call")
+        .map(|t| t.cost_microdollars)
+        .collect();
+    summaries.sort_unstable();
+    assert_eq!(summaries, [40, 3_000]);
+    rt.shutdown().await;
+}

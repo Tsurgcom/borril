@@ -1774,6 +1774,12 @@ impl BorrilRuntime {
                 )
             })
             .map(|compaction| async move {
+                if !inner
+                    .may_spend_unasked(&compaction.instance_id, "idle summary")
+                    .await
+                {
+                    return false;
+                }
                 inner
                     .send_command_to_existing(&compaction.instance_id, |guard| {
                         ActorCommand::IdleCompaction {
