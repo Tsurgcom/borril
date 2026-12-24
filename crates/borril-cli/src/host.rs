@@ -986,13 +986,19 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("borril-no-sdk-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("python");
+        let script = dir.join("script");
         std::fs::write(
-            &program,
+            &script,
             "#!/bin/sh\necho \"ModuleNotFoundError: No module named 'borril'\" >&2\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = dir.join("python");
+        let copied = std::process::Command::new("cp")
+            .args([&script, &program])
+            .status()
+            .unwrap();
+        assert!(copied.success());
         let python = Interpreter {
             language: Language::Python,
             program,

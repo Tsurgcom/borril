@@ -563,11 +563,14 @@ async fn a_large_file_that_appears_while_a_snapshot_is_taken_is_never_touched() 
     let dir = TempDir::new();
     let tools = TempDir::new();
     tools.put(
-        "git",
+        "script",
         "#!/bin/sh\nfor arg; do\n  if [ \"$arg\" = add ] && [ -e made.txt ] && [ ! -e big.bin ]; then\n    head -c 5000 /dev/zero > big.bin\n  fi\ndone\nexec git \"$@\"\n",
     );
+    let script = tools.proj().join("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let git = tools.proj().join("git");
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copied = Command::new("cp").args([&script, &git]).status().unwrap();
+    assert!(copied.success());
     let agent = Agent::new(
         CodingPlugin::new(dir.proj()).checkpoints(
             Checkpoints::new(dir.store())

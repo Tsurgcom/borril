@@ -236,7 +236,11 @@ class ProviderSoup(unittest.TestCase):
 
     def stored(self) -> str:
         files = [f for f in (self.home / "data").rglob("*") if f.is_file()]
-        return "\n".join(f.read_bytes().decode(errors="replace") for f in files)
+        texts = []
+        for file in files:
+            with contextlib.suppress(FileNotFoundError):
+                texts.append(file.read_bytes().decode(errors="replace"))
+        return "\n".join(texts)
 
     def test_connect_without_a_provider_leads_to_a_model_that_works_later(self) -> None:
         with self.screen("connect") as screen:
