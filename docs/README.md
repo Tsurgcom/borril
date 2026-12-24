@@ -4,7 +4,7 @@
 
 ## Working on Borril
 
-- [Development workflow](../AGENTS.md) lists the project rules and checks.
+- [Development workflow](../AGENTS.md) lists the project rules and checks, and [Developing Borril](../DEVELOPING.md) the details for particular kinds of change.
 - [Design decisions](design/README.md) explain why the implementation works this way. Update the relevant entry when a decision changes.
 - [Website guide](../website/WRITING.md) covers examples, terminology and documentation checks.
 

@@ -61,7 +61,7 @@ Hidden entries stay stored. `history` leaves them out, `export` includes them ma
 
 ## Context is passed explicitly
 
-**Decision.** The runtime passes an explicit context to every function. New code adds no task-locals, thread-locals or ambient process state; `AGENTS.md` lists the few existing exceptions.
+**Decision.** The runtime passes an explicit context to every function. New code adds no task-locals, thread-locals or ambient process state; [`DEVELOPING.md`](../../DEVELOPING.md#approved-exceptions) lists the few existing exceptions.
 
 **Why.** Task-local state is silently lost across `tokio::spawn`, and ambient state has leaked secrets and profiles between sessions in other harnesses. Explicit context makes data flow visible in the signatures.
 
