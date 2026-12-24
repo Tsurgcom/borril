@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 
 pub(crate) const MAX_PARTIAL_LINE: usize = 4096;
+const MAX_ESCAPE_STRING: usize = 4096;
+const TOKEN_LENGTHS: std::ops::RangeInclusive<usize> = 16..=1024;
 
 pub(crate) fn after_newline(bytes: &[u8], from: usize) -> usize {
     bytes[from.min(bytes.len())..]
@@ -15,25 +17,83 @@ fn token_byte(b: &u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'=' | b'.')
 }
 
+fn token_len(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|b| token_byte(b)).count()
+}
+
+fn char_start(bytes: &[u8], from: usize) -> usize {
+    let continued = |b: &&u8| (**b & 0xC0) == 0x80;
+    from + bytes[from..].iter().take(3).take_while(continued).count()
+}
+
+fn complete_chars(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let at = bytes.len() - back;
+        let width = match bytes[at] {
+            0x80..=0xBF => continue,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xFF => 4,
+            _ => 1,
+        };
+        return if width > back { at } else { bytes.len() };
+    }
+    bytes.len()
+}
+
+fn after_partial_token(bytes: &[u8]) -> usize {
+    let first = token_len(bytes);
+    let gap = bytes[first..]
+        .iter()
+        .take(4)
+        .take_while(|b| matches!(b, b' ' | b'\t' | b':' | b'"' | b'\''))
+        .count();
+    let next = token_len(&bytes[first + gap..]);
+    let named = bytes[first..first + gap].contains(&b':');
+    if gap > 0 && (named || TOKEN_LENGTHS.contains(&next)) {
+        first + gap + next
+    } else {
+        char_start(bytes, first)
+    }
+}
+
+fn before_partial_token(bytes: &[u8]) -> usize {
+    let end = bytes.len() - bytes.iter().rev().take_while(|b| token_byte(b)).count();
+    complete_chars(&bytes[..end])
+}
+
+pub(crate) fn clean_start(bytes: &[u8]) -> usize {
+    match bytes.iter().position(|b| *b == b'\n') {
+        Some(at) if at < MAX_PARTIAL_LINE || bytes.len() - at > MAX_PARTIAL_LINE => at + 1,
+        None if bytes.len() <= MAX_PARTIAL_LINE => bytes.len(),
+        _ => after_partial_token(bytes),
+    }
+}
+
+fn clean_end(bytes: &[u8]) -> usize {
+    match bytes.iter().rposition(|b| *b == b'\n') {
+        Some(at) if bytes.len() - at <= MAX_PARTIAL_LINE || at >= MAX_PARTIAL_LINE => at + 1,
+        None if bytes.len() <= MAX_PARTIAL_LINE => 0,
+        _ => before_partial_token(bytes),
+    }
+}
+
 pub(crate) fn tail(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
     let cut = text.len() - max;
-    let bytes = text.as_bytes();
-    let mut start = after_newline(bytes, cut);
-    if start == cut {
-        start += bytes[cut..].iter().take_while(|b| token_byte(b)).count();
-    }
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let kept = &text.as_bytes()[cut..];
+    let start = match clean_start(kept) {
+        start if start < kept.len() => cut + start,
+        _ => cut + after_partial_token(kept),
+    };
     format!("[{} earlier bytes not shown]\n{}", start, &text[start..])
 }
 
 pub(crate) fn progress_chunk(chunk: &[u8]) -> String {
     let keep = match chunk.len().checked_sub(4096) {
-        Some(cut) if cut > 0 => after_newline(chunk, cut),
+        Some(cut) if cut > 0 => char_start(chunk, after_newline(chunk, cut)),
         _ => 0,
     };
     String::from_utf8_lossy(&chunk[keep..]).into_owned()
@@ -74,7 +134,7 @@ impl ProgressMasker {
         }
         if self.partial.len() >= MAX_PARTIAL_LINE {
             let line = std::mem::take(&mut self.partial);
-            let text = String::from_utf8_lossy(&line);
+            let text = String::from_utf8_lossy(&line[..complete_chars(&line)]);
             let masked = self.masker.mask_line(&text);
             out.extend_from_slice(masked.as_bytes());
             self.long_line = true;
@@ -111,12 +171,10 @@ impl StreamMasker {
                     .rev()
                     .take_while(|b| token_byte(b))
                     .count();
-            while cut > 0 && cut < self.partial.len() && (self.partial[cut] & 0xC0) == 0x80 {
-                cut -= 1;
-            }
             if cut == 0 {
                 cut = self.partial.len();
             }
+            cut = complete_chars(&self.partial[..cut]);
             let line: Vec<u8> = self.partial.drain(..cut).collect();
             self.mask_into(&line, &mut out);
         }
@@ -143,8 +201,8 @@ enum EscapeState {
     Normal,
     Esc,
     Csi,
-    Osc,
-    OscEsc,
+    Osc(usize),
+    OscEsc(usize),
 }
 
 struct TerminalNoiseFilter {
@@ -174,7 +232,7 @@ impl TerminalNoiseFilter {
                 }
                 EscapeState::Esc => match b {
                     b'[' => self.state = EscapeState::Csi,
-                    b']' => self.state = EscapeState::Osc,
+                    b']' => self.state = EscapeState::Osc(0),
                     _ => {
                         self.state = EscapeState::Normal;
                         self.push_plain(0x1b, &mut emit);
@@ -186,23 +244,32 @@ impl TerminalNoiseFilter {
                     }
                 },
                 EscapeState::Csi => {
-                    if (0x40..=0x7e).contains(&b) {
+                    if b == b'\n' || (0x40..=0x7e).contains(&b) {
                         self.state = EscapeState::Normal;
+                    }
+                    if b == b'\n' {
+                        self.push_plain(b, &mut emit);
                     }
                 }
-                EscapeState::Osc => {
-                    if b == 0x07 {
-                        self.state = EscapeState::Normal;
-                    } else if b == 0x1b {
-                        self.state = EscapeState::OscEsc;
-                    }
+                EscapeState::Osc(len) | EscapeState::OscEsc(len)
+                    if b == b'\n' || len >= MAX_ESCAPE_STRING =>
+                {
+                    self.state = EscapeState::Normal;
+                    self.push_plain(b, &mut emit);
                 }
-                EscapeState::OscEsc => {
-                    if b == b'\\' {
-                        self.state = EscapeState::Normal;
-                    } else if b != 0x1b {
-                        self.state = EscapeState::Osc;
-                    }
+                EscapeState::Osc(len) => {
+                    self.state = match b {
+                        0x07 => EscapeState::Normal,
+                        0x1b => EscapeState::OscEsc(len + 1),
+                        _ => EscapeState::Osc(len + 1),
+                    };
+                }
+                EscapeState::OscEsc(len) => {
+                    self.state = match b {
+                        b'\\' | 0x07 => EscapeState::Normal,
+                        0x1b => EscapeState::OscEsc(len + 1),
+                        _ => EscapeState::Osc(len + 1),
+                    };
                 }
             }
         }
@@ -287,26 +354,9 @@ pub(crate) fn collect_output(
         return (String::from_utf8_lossy(&head).into_owned(), total);
     }
     let (head_end, tail_start) = if align_lines {
-        let head_end = match head.iter().rposition(|b| *b == b'\n') {
-            Some(at) => at + 1,
-            None if head.len() > MAX_PARTIAL_LINE => {
-                head.len() - head.iter().rev().take_while(|b| token_byte(b)).count()
-            }
-            None => 0,
-        };
-        let tail_start = match tail.iter().position(|b| *b == b'\n') {
-            Some(at) => at + 1,
-            None if tail.len() > MAX_PARTIAL_LINE => {
-                tail.iter().take_while(|b| token_byte(b)).count()
-            }
-            None => tail.len(),
-        };
-        (head_end, tail_start)
+        (clean_end(&head), clean_start(&tail))
     } else {
-        (
-            head.len() - head.iter().rev().take_while(|b| token_byte(b)).count(),
-            tail.iter().take_while(|b| token_byte(b)).count(),
-        )
+        (before_partial_token(&head), after_partial_token(&tail))
     };
     let (head, tail) = (&head[..head_end], &tail[tail_start..]);
     let text = format!(
@@ -395,6 +445,69 @@ mod tests {
         assert!(!cut.contains("ghp_"), "{cut}");
         assert!(!cut.contains(&token[20..]), "{cut}");
         assert!(cut.ends_with(" done"), "{cut}");
+    }
+
+    #[test]
+    fn a_long_line_that_ends_in_a_newline_keeps_its_two_ends() {
+        let token = "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI";
+        let long = "word ".repeat(24_000);
+        for input in [
+            format!("start\n{long}{token} end\n"),
+            format!("{long}\n{token} end\n"),
+        ] {
+            let (text, total) = collect_output(input.as_bytes(), 16_000, true, |_| {});
+            assert_eq!(total, input.len());
+            let (head, rest) = text.split_once("\n[output truncated: ").unwrap();
+            assert!(head.len() > 4_000, "{}", head.len());
+            assert!(rest.len() > 10_000, "{}", rest.len());
+            assert!(rest.ends_with(" end\n"), "{}", &rest[rest.len() - 60..]);
+        }
+        let cut = tail(&format!("start\n{long}end\n"), 16_000);
+        assert!(cut.len() > 15_000, "{cut}");
+        assert!(cut.ends_with("word end\n"), "{}", &cut[cut.len() - 60..]);
+        assert_eq!(
+            tail(&format!("{long}\nlast lines\nstay\n"), 100),
+            format!(
+                "[{} earlier bytes not shown]\nlast lines\nstay\n",
+                long.len() + 1
+            )
+        );
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character() {
+        let line = format!("{}\n", "漢字".repeat(20_000));
+        let (text, _) = collect_output(line.as_bytes(), 16_000, true, |_| {});
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(text.len() > 15_000, "{}", text.len());
+    }
+
+    #[test]
+    fn a_flush_never_splits_a_character() {
+        let line = format!("{}\n", "漢字".repeat(20_000));
+        for split in [MAX_PARTIAL_LINE, MAX_PARTIAL_LINE + 1, MAX_PARTIAL_LINE + 2] {
+            let mut masker = StreamMasker::new();
+            let mut out = masker.push(&line.as_bytes()[..split]);
+            out.extend(masker.push(&line.as_bytes()[split..]));
+            out.extend(masker.finish());
+            assert!(String::from_utf8(out).unwrap() == line, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn an_unterminated_escape_sequence_does_not_swallow_later_output() {
+        for raw in [
+            "a\n\x1b]0;title\nb\n",
+            "a\n\x1b]0;title\x1b\nb\n",
+            "a\n\x1b[12\nb\n",
+        ] {
+            let (text, _) = collect_output(raw.as_bytes(), 1024, true, |_| {});
+            assert_eq!(text, "a\n\nb\n", "{raw:?}");
+        }
+        let raw = format!("\x1b]0;{}b", "x".repeat(2 * MAX_ESCAPE_STRING));
+        let (text, _) = collect_output(raw.as_bytes(), 1 << 20, true, |_| {});
+        assert!(text.ends_with("xb"), "{}", text.len());
+        assert!(text.len() <= MAX_ESCAPE_STRING + 3, "{}", text.len());
     }
 
     #[test]

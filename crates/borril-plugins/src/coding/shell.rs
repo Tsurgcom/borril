@@ -1,6 +1,7 @@
 use crate::bwrap::{self, ProbeError};
 use crate::output::{
-    self, MAX_PARTIAL_LINE, ProgressMasker, StreamMasker, after_newline, progress_chunk, tail,
+    self, MAX_PARTIAL_LINE, ProgressMasker, StreamMasker, after_newline, clean_start,
+    progress_chunk, tail,
 };
 use crate::process::kill_group;
 use crate::seatbelt;
@@ -559,7 +560,7 @@ impl Job {
         let missed = out.dropped.saturating_sub(out.read_to);
         let mut bytes: Vec<u8> = out.text.iter().skip(skipped).copied().collect();
         if missed > 0 {
-            bytes.drain(..after_newline(&bytes, 0));
+            bytes.drain(..clean_start(&bytes));
         }
         if running && let Some(last) = bytes.iter().rposition(|b| *b == b'\n') {
             let held = bytes.len() - last - 1;
