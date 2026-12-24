@@ -374,12 +374,25 @@ fn child_env(
     env: Vec<(OsString, OsString)>,
     approved_by_person: bool,
 ) -> Vec<(OsString, OsString)> {
-    if approved_by_person {
-        return env;
-    }
     env.into_iter()
-        .filter(|(name, value)| !scrubbed(name, value))
+        .filter(|(name, value)| approved_by_person || !scrubbed(name, value))
+        .filter_map(without_other_cd_targets)
         .collect()
+}
+
+fn without_other_cd_targets((name, value): (OsString, OsString)) -> Option<(OsString, OsString)> {
+    if name == "CDPATH" {
+        return None;
+    }
+    if name != "BASHOPTS" {
+        return Some((name, value));
+    }
+    let options: Vec<&str> = value
+        .to_str()?
+        .split(':')
+        .filter(|option| *option != "cdable_vars")
+        .collect();
+    (!options.is_empty()).then(|| (name, options.join(":").into()))
 }
 
 pub(crate) struct SecretFiles {
@@ -1683,6 +1696,44 @@ mod tests {
             .iter()
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect()
+    }
+
+    #[test]
+    fn a_directory_change_goes_where_the_command_says() {
+        let base = std::env::temp_dir().join(format!("borril-shell-{}", uuid::Uuid::new_v4()));
+        let (project, elsewhere) = (base.join("project"), base.join("elsewhere"));
+        std::fs::create_dir_all(project.join("a")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("a")).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let elsewhere = elsewhere.to_string_lossy();
+        let env = vars(&[
+            ("PATH", &path),
+            ("CDPATH", &elsewhere),
+            ("PLACE", &elsewhere),
+            ("BASHOPTS", "cdable_vars:nullglob"),
+            ("SHELLOPTS", "pipefail"),
+            ("BASH_ENV", "/dev/null"),
+        ]);
+        for approved in [false, true] {
+            let run = |command: &str| {
+                let out = std::process::Command::new("bash")
+                    .args(["-c", command])
+                    .current_dir(&project)
+                    .env_clear()
+                    .envs(child_env(env.clone(), approved))
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            let inside = std::fs::canonicalize(project.join("a")).unwrap();
+            assert_eq!(run("cd a >/dev/null && pwd -P"), inside.to_string_lossy());
+            assert_eq!(run("cd PLACE >/dev/null 2>&1 || echo stayed"), "stayed");
+            assert_eq!(
+                run("echo no*; false | true || echo failed; echo $BASH_ENV"),
+                "failed\n/dev/null"
+            );
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
