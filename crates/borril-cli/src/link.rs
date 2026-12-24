@@ -325,7 +325,8 @@ impl Link {
     }
 
     /// How the conversation's latest finished turn ended, read from the stored event log, so
-    /// a terminal that opens after the turn ended still learns of it.
+    /// a terminal that opens after the turn ended still learns of it. `None` when something
+    /// other than failed proactive checks came after it.
     ///
     /// # Errors
     ///
@@ -334,17 +335,31 @@ impl Link {
         let Some(info) = self.inspect().await? else {
             return Ok(None);
         };
-        let after = info.latest_event_seq.saturating_sub(1);
+        for after in (0..info.latest_event_seq).rev() {
+            match self.event_after(after).await? {
+                Latest::Finished(turn_id, outcome) => return Ok(Some((turn_id, outcome))),
+                Latest::CheckFailed => {}
+                Latest::Other => break,
+            }
+        }
+        Ok(None)
+    }
+
+    async fn event_after(&self, after: u64) -> Result<Latest, String> {
         match &self.inner {
-            Inner::Local(rt, _) => Ok(rt
-                .events_since(&self.id, after, 1)
-                .await
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find_map(|r| match r.event {
-                    HostEvent::TurnFinished { turn_id, outcome } => Some((turn_id, outcome)),
-                    _ => None,
-                })),
+            Inner::Local(rt, _) => {
+                let records = rt
+                    .events_since(&self.id, after, 1)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(match records.into_iter().next().map(|r| r.event) {
+                    Some(HostEvent::TurnFinished { turn_id, outcome }) => {
+                        Latest::Finished(turn_id, outcome)
+                    }
+                    Some(HostEvent::ProactiveCheckFailed { .. }) => Latest::CheckFailed,
+                    _ => Latest::Other,
+                })
+            }
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
@@ -352,12 +367,7 @@ impl Link {
                         json!({ "instance_id": self.id.canonical(), "after_seq": after, "limit": 1 }),
                     )
                     .await?;
-                Ok(reply
-                    .get("events")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .find_map(finished_turn))
+                Ok(latest_event(&reply))
             }
         }
     }
@@ -1275,6 +1285,25 @@ pub async fn held_by_another(db: &str) -> String {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Latest {
+    Finished(String, TurnOutcome),
+    CheckFailed,
+    Other,
+}
+
+fn latest_event(reply: &Value) -> Latest {
+    let Some(record) = reply.pointer("/events/0") else {
+        return Latest::Other;
+    };
+    if record.get("type").and_then(Value::as_str) == Some("proactive_check.failed") {
+        return Latest::CheckFailed;
+    }
+    finished_turn(record).map_or(Latest::Other, |(turn_id, outcome)| {
+        Latest::Finished(turn_id, outcome)
+    })
+}
+
 fn finished_turn(record: &Value) -> Option<(String, TurnOutcome)> {
     let data = record.get("data")?;
     let usage = data.get("usage").cloned().unwrap_or(Value::Null);
@@ -1305,6 +1334,7 @@ fn finished_turn(record: &Value) -> Option<(String, TurnOutcome)> {
 mod tests {
     use super::*;
     use borril_kernel::{FailureCode, TokenUsage};
+    use borril_runtime::BorrilStore;
 
     #[test]
     fn a_stored_turn_ending_reads_back_as_its_outcome() {
@@ -1364,6 +1394,57 @@ mod tests {
         }
         let other = json!({"type": "turns.undone", "turn_id": "op", "data": {}});
         assert_eq!(finished_turn(&other), None);
+        assert_eq!(latest_event(&json!({"events": [other]})), Latest::Other);
+        assert_eq!(latest_event(&json!({"events": []})), Latest::Other);
+        let failed_check = json!({"type": "proactive_check.failed", "data": {"check_id": "c"}});
+        assert_eq!(
+            latest_event(&json!({"events": [failed_check]})),
+            Latest::CheckFailed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_proactive_check_does_not_hide_how_the_last_turn_ended() {
+        let store = Arc::new(borril_runtime::SqliteStore::open_in_memory().unwrap());
+        let runtime = BorrilRuntime::builder()
+            .store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        let link = Backend::Local(runtime.clone()).session("assistant", "ada".into());
+        assert_eq!(link.last_outcome().await.unwrap(), None);
+        let lease = store
+            .claim_and_hydrate(&link.id, "boot", 60_000, 1)
+            .await
+            .unwrap();
+        let outcome = TurnOutcome::Failed {
+            code: FailureCode::RecoveryRequired,
+            detail: "interrupted".into(),
+            usage: TokenUsage::default(),
+        };
+        let failed_check = HostEvent::ProactiveCheckFailed {
+            check_id: "inbox".into(),
+            error: "offline".into(),
+        };
+        let events = [
+            HostEvent::TurnFinished {
+                turn_id: "t1".into(),
+                outcome: outcome.clone(),
+            },
+            failed_check.clone(),
+            failed_check,
+        ];
+        for event in &events {
+            store
+                .append_durable_event_fenced(&link.id, lease.fence, event, 2)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            link.last_outcome().await.unwrap(),
+            Some(("t1".to_string(), outcome))
+        );
+        runtime.shutdown().await;
     }
 
     #[test]
