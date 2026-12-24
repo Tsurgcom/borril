@@ -9,7 +9,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 ### Security
 
 - `borril agent`, and any tool with a shell policy, ask about shell commands that ran unasked: `git config` calls that change a setting, paths outside the project after a `cd` that may not have worked, a download piped into a shell on the next line, and a redirect to a file whose name starts with a digit. An allow rule such as `bash(echo *)` no longer covers a second command that quoting hid. This matters most where commands run without the sandbox, as on macOS or with `--no-sandbox`.
-- Deny rules and the commands that always ask, such as `git push`, are recognised after quoted text or a here-document that contains an apostrophe, next to an input redirect, in a script given to `bash -c` after more options, such as `bash -ceuo pipefail '...'`, and in every `-exec` of `find`. They were missed there.
+- Deny rules and the commands that always ask, such as `git push`, are recognised after quoted text or a here-document that contains an apostrophe, next to an input redirect, in a script given to `bash -c` after more options, such as `bash -ceuo pipefail '...'`, in every `-exec` of `find`, and in the command of a `trap`. They were missed there.
 - A deny or ask rule for some of a folder's files, such as `read(**/*.pem)=deny`, applies to `cat certs/*` too. The coding plugin already refused those files.
 - `git remote show` and a `printf` that sets a variable ask. The first contacts the remote's address.
 - A long or deeply nested shell command can't block the daemon while its permissions are checked.
@@ -22,7 +22,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - TypeScript: two agents on one client whose tools share a name but are different instances of a class are refused, as in Python. All calls ran on the instance registered last, so one customer's agent could read with another's. Give the tools different names.
 - `borril connect`, `/connect` and the first run hide a provider key from the moment they ask for it. A key pasted at once could show on the screen and be lost.
 - Known limits of the approval checks: when you approve a call because a `before_tool` hook asked, a secret in its arguments isn't asked about separately. A question about several secrets names only the first. A hook registered while a call waits to run can change its arguments without a new check.
-- Known limits of the shell checks: the command in a `trap` isn't looked at. A rule such as `read(**/.env*)=deny` also refuses some harmless patterns, such as `cat chat-*.ts`; name the files instead.
+- Known limit of the shell checks: a rule such as `read(**/.env*)=deny` also refuses some harmless patterns, such as `cat chat-*.ts`; name the files instead.
 
 ### Added
 

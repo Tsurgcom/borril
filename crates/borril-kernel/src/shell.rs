@@ -1589,6 +1589,29 @@ fn shell_scripts(args: &[String]) -> &[String] {
     &args[at + 1..(end + 1).min(args.len())]
 }
 
+fn trapped(words: &[String]) -> Option<&str> {
+    let (at, _) = unwrapped(words);
+    let (first, args) = words.get(at..)?.split_first()?;
+    if program(first) != "trap" {
+        return None;
+    }
+    let options = args
+        .iter()
+        .take_while(|a| a.len() > 1 && a.starts_with('-') && *a != "--")
+        .count();
+    let args = &args[options..];
+    let ended = args.first().is_some_and(|a| a == "--");
+    args.get(usize::from(ended)).map(String::as_str)
+}
+
+fn moves(command: &str) -> bool {
+    parse(command)
+        .parts
+        .iter()
+        .flat_map(|part| &part.words)
+        .any(|word| matches!(word.as_str(), "cd" | "pushd" | "popd" | "eval"))
+}
+
 fn stop_at(words: &[String], budget: &Budget) {
     let (at, _) = unwrapped(words);
     let nested = words.get(at).is_some_and(|first| {
@@ -1601,7 +1624,7 @@ fn stop_at(words: &[String], budget: &Budget) {
                     .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
             || matches!(prog, "find" | "fd" | "fdfind" | "xargs") && !exec_tails(args).is_empty()
     });
-    if nested || !carried(words).is_empty() {
+    if nested || trapped(words).is_some() || !carried(words).is_empty() {
         budget.cut();
     }
 }
@@ -1687,6 +1710,10 @@ fn part_floor(
         }
         if prog == "eval"
             && let Some(reason) = floor_of(cx, &args.join(" "), dirs, depth + 1)
+        {
+            return Some(reason);
+        }
+        if let Some(reason) = trapped(words).and_then(|inner| floor_of(cx, inner, dirs, depth + 1))
         {
             return Some(reason);
         }
@@ -2113,6 +2140,31 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
     }
     let mut end = succeeded;
     merge(&mut end, &failed);
+    let traps: Vec<(usize, &str)> = parts
+        .iter()
+        .enumerate()
+        .filter_map(|(at, part)| Some((at, trapped(&part.words)?)))
+        .collect();
+    if !traps.is_empty() {
+        let length = traps.iter().map(|(_, inner)| inner.len()).sum();
+        if !cx.budget.spend(length) || traps.iter().any(|(_, inner)| moves(inner)) {
+            return unfinished(Vec::new()).lose(cx, parts);
+        }
+        let mut later = seen;
+        merge(&mut later, &end);
+        for (_, dirs) in &out {
+            merge(&mut later, dirs);
+        }
+        if depth > 0 {
+            merge(&mut later, &[LOST_DIR.into()]);
+        }
+        if !cx.budget.spend(size(&later).saturating_mul(traps.len())) {
+            return unfinished(Vec::new()).lose(cx, parts);
+        }
+        for (at, _) in traps {
+            out[at].1.clone_from(&later);
+        }
+    }
     Placed {
         parts: out,
         end,
@@ -2224,6 +2276,9 @@ fn views_of(command: &str, depth: usize, budget: &Budget, out: &mut Vec<String>)
         }
         if prog == "eval" {
             views_of(&args.join(" "), depth + 1, budget, out);
+        }
+        if let Some(inner) = trapped(&part.words) {
+            views_of(inner, depth + 1, budget, out);
         }
         if matches!(prog, "find" | "fd" | "fdfind") {
             for tail in exec_tails(args) {
@@ -2548,6 +2603,9 @@ fn reads_of(
         }
         if prog == "eval" {
             collect_reads(cx, &args.join(" "), dirs, depth + 1, out);
+        }
+        if let Some(inner) = trapped(words) {
+            collect_reads(cx, inner, dirs, depth + 1, out);
         }
         if matches!(prog, "find" | "fd" | "fdfind" | "xargs") {
             for tail in exec_tails(args) {
