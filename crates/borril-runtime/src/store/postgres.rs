@@ -25,7 +25,11 @@ pub(super) use super::shared::{
     answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
     client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row,
     interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire,
-    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases, parse_model_override, parse_permission_mode, permission_mode_text, read_receipts, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_leases,
+    parse_model_override, parse_permission_mode, permission_mode_text, read_receipts,
+    receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row,
+    split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group,
+    vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 use crate::client_token::{ClientGrant, StoredClientToken};

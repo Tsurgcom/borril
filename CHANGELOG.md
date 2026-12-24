@@ -16,7 +16,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - provider-soup no longer drops what it can't convert between API formats without a word. A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it. Any other setting is left out, earlier results of a provider's own tools become text, and the `x-provider-soup-changed` header names both.
 - Idempotency keys that start with `sched:` or `proactive:` belong to schedules and proactive checks. The daemon refuses a message sent under one, so it can't be taken for a schedule's firing. Rename such keys if your app uses them.
 - Rust: `BorrilStore` has five new required methods for client tokens: `insert_client_token`, `client_token`, `live_client_tokens`, `list_client_tokens` and `revoke_client_tokens`. `InstanceExport` has a new public field, `client_tokens`, and `GcStats` has `client_tokens_deleted`.
-- Rust: `BorrilStore` has a new required method, `list_own_leases_page`, and `HydratedInstance` a new public field, `receipts`. `commit_turn_fenced` must keep the receipts of calls that have no stored result.
+- Rust: a store of your own needs three more methods, `list_own_leases_page`, `put_tool_receipt_fenced` and `load_tool_receipts`, and `reap_orphaned_leases` takes a `limit`. `HydratedInstance` has a new public field, `receipts`, and `InstanceExport` has `tool_receipts`. `commit_turn_fenced` must keep the receipts of calls that have no stored result.
+- Rust: `ToolBatchOptions` has two new public fields, `started` and `fatal_ends_turn`, and `run_instance_actor` is no longer public; start agents through `BorrilRuntime`. If you drive `borril-kernel` yourself, handle `Effect::StopToolBatch` and answer it with `KernelEvent::CallsStopped`.
 
 ### Fixed
 

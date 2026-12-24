@@ -3360,6 +3360,8 @@ async fn a_store_without_suspended_turn_id_still_finds_the_waiting_turn() {
         fail_next_commit: AtomicBool::new(false),
         idle_before_claim_ms: 0,
         hold: None,
+        refuse_reads: AtomicBool::new(false),
+        refused_reads: AtomicUsize::new(0),
     });
     let note = tool_fn("note", |_: EmptyArgs, _: ToolCx| async {
         Ok::<_, ToolError>("noted".to_string())
