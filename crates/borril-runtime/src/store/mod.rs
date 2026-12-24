@@ -123,6 +123,21 @@ pub struct NotebookDoc {
     pub updated_at_ms: u64,
 }
 
+impl NotebookDoc {
+    pub(crate) fn refuse_unless_writable(&self, lifecycle: Option<&str>) -> Result<(), StoreError> {
+        let writable = match lifecycle {
+            Some(lifecycle) => lifecycle != "deleting",
+            None => self.last_writer == NotebookWriter::User,
+        };
+        if writable {
+            return Ok(());
+        }
+        Err(StoreError::InstanceNotFound {
+            instance_id: self.instance_id.clone(),
+        })
+    }
+}
+
 /// Metadata for a notebook document without its content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotebookEntry {
@@ -1870,7 +1885,9 @@ pub trait BorrilStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when the store cannot write.
+    /// Returns [`StoreError::InstanceNotFound`] when the instance is being deleted, or when the
+    /// model writes to an instance that doesn't exist. A host may write before the first turn.
+    /// Returns another [`StoreError`] when the store cannot write.
     async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError>;
 
     /// Atomically creates or updates a notebook document only when its current revision matches
@@ -1884,7 +1901,8 @@ pub trait BorrilStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when the store cannot write.
+    /// Refuses the same writes as [`notebook_put`](Self::notebook_put), and returns
+    /// [`StoreError`] when the store cannot write.
     async fn notebook_put_if_rev(
         &self,
         doc: &NotebookDoc,
@@ -1900,6 +1918,19 @@ pub trait BorrilStore: Send + Sync {
         &self,
         instance_id: &InstanceId,
         path: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// Deletes one notebook document only while its revision is `expected_rev`, returning whether
+    /// a row was removed. The comparison and the deletion are one atomic step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot write.
+    async fn notebook_delete_if_rev(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+        expected_rev: &str,
     ) -> Result<bool, StoreError>;
 
     /// Lists notebook document metadata for `instance_id` in path order, optionally filtered

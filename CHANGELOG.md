@@ -19,6 +19,13 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Rust: a store of your own needs three more methods, `list_own_leases_page`, `put_tool_receipt_fenced` and `load_tool_receipts`, and `reap_orphaned_leases` takes a `limit`. `HydratedInstance` has a new public field, `receipts`, and `InstanceExport` has `tool_receipts`. `commit_turn_fenced` must keep the receipts of calls that have no stored result.
 - Rust: `ToolBatchOptions` has two new public fields, `started` and `fatal_ends_turn`, and `run_instance_actor` is no longer public; start agents through `BorrilRuntime`. If you drive `borril-kernel` yourself, handle `Effect::StopToolBatch` and answer it with `KernelEvent::CallsStopped`.
 - What `read` and `grep` return from a notebook, and `read_file` from a sandbox, is marked untrusted, as project files already were.
+- `BorrilStore` in Rust has a new required method, `notebook_delete_if_rev`, and refuses notebook writes for a session that is being deleted. The conformance suite checks both.
+
+### Fixed
+
+- Agents and subagents that write to one notebook document at the same time no longer overwrite each other's text. A document that changes while it is being moved is kept.
+- A notebook upload or write that is still under way when its session is deleted no longer survives the deletion.
+- Notebook text with a NUL character is refused with an error instead of failing the turn on PostgreSQL, and a message sent to a running turn may contain one.
 
 ### Fixed
 

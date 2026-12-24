@@ -1108,7 +1108,7 @@ impl RuntimeInner {
                 preamble: Vec::new(),
                 provenance: borril_kernel::Provenance::default(),
             };
-            let enq = self.enqueue_admitted(target, &env, None).await?;
+            let enq = self.enqueue_admitted(target, env, None, None).await?;
             let is_res = self
                 .residents
                 .read()
@@ -3203,28 +3203,6 @@ impl BorrilRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .get(&instance_id.template_id)
             .cloned();
-        let (payload, attachments) = if let Some(cfg) = notebook_cfg {
-            let attachments = if cfg.route_uploads_over_bytes.is_some() && !attachments.is_empty() {
-                crate::notebook::route_inbound_uploads(
-                    self.inner.store.as_ref(),
-                    instance_id,
-                    &cfg,
-                    attachments,
-                )
-                .await
-            } else {
-                attachments
-            };
-            let payload = if cfg.expand_macros {
-                crate::notebook::expand_user_macros(self.inner.store.as_ref(), instance_id, payload)
-                    .await
-            } else {
-                payload
-            };
-            (payload, attachments)
-        } else {
-            (payload, attachments)
-        };
         let env = Envelope {
             turn_id: format!("turn_{}", Uuid::new_v4().simple()),
             port_id,
@@ -3243,7 +3221,7 @@ impl BorrilRuntime {
         };
         let enq = self
             .inner
-            .enqueue_admitted(instance_id, &env, idempotency_key)
+            .enqueue_admitted(instance_id, env, idempotency_key, notebook_cfg.as_ref())
             .await?;
         let woken = match resident {
             Some((tx, guard, events, agent_events)) => {

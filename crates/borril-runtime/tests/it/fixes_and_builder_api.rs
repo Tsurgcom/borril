@@ -1062,6 +1062,16 @@ impl BorrilStore for FaultyStore {
     ) -> Result<bool, borril_runtime::store::StoreError> {
         self.inner.notebook_put_if_rev(doc, expected_rev).await
     }
+    async fn notebook_delete_if_rev(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+        expected_rev: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .notebook_delete_if_rev(instance_id, path, expected_rev)
+            .await
+    }
     async fn notebook_delete(
         &self,
         instance_id: &InstanceId,

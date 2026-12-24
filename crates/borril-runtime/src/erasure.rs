@@ -1,4 +1,5 @@
 use crate::actor::ActorControlCommand;
+use crate::notebook::{NotebookConfig, expand_user_macros, route_inbound_uploads};
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use crate::store::{EnqueueResult, InstanceDeletion, InstanceExport, StoreError};
 use crate::time::now_epoch_ms;
@@ -120,8 +121,9 @@ impl RuntimeInner {
     pub(crate) async fn enqueue_admitted(
         &self,
         instance_id: &InstanceId,
-        envelope: &Envelope,
+        mut envelope: Envelope,
         idempotency_key: Option<&str>,
+        notebook: Option<&NotebookConfig>,
     ) -> Result<EnqueueResult, RuntimeError> {
         let retry = match idempotency_key {
             Some(key) => self.store.has_idempotency_key(instance_id, key).await?,
@@ -131,11 +133,20 @@ impl RuntimeInner {
             self.check_daily_spend(instance_id, crate::time::now_epoch_ms())
                 .await?;
         }
-        let envelope = &self.hygiene.mask_envelope(envelope.clone());
-        self.admitted(instance_id, || async {
+        self.admitted(instance_id, || async move {
+            if let Some(config) = notebook {
+                let store = self.store.as_ref();
+                envelope.attachments =
+                    route_inbound_uploads(store, instance_id, config, envelope.attachments).await;
+                if config.expand_macros {
+                    envelope.payload =
+                        expand_user_macros(store, instance_id, envelope.payload).await;
+                }
+            }
+            let envelope = self.hygiene.mask_envelope(envelope);
             Ok(self
                 .store
-                .enqueue_mailbox(instance_id, envelope, idempotency_key)
+                .enqueue_mailbox(instance_id, &envelope, idempotency_key)
                 .await?)
         })
         .await

@@ -20,7 +20,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
@@ -29,6 +28,7 @@ const DEFAULT_READ_LINES: usize = 2000;
 const MAX_READ_BYTES: usize = 16 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
 const MAX_LIST_ENTRIES: usize = 1000;
+const MAX_WRITE_ATTEMPTS: usize = 64;
 const DEFAULT_GREP_RESULTS: usize = 250;
 const MAX_GREP_RESULTS: usize = 2000;
 const MAX_GREP_CONTEXT: usize = 10;
@@ -546,7 +546,7 @@ pub(crate) async fn route_inbound_uploads(
             }
             _ => None,
         };
-        let Some((raw_name, body)) = candidate else {
+        let Some((raw_name, body)) = candidate.filter(|(_, body)| !body.contains('\0')) else {
             routed.push(part);
             continue;
         };
@@ -612,7 +612,7 @@ pub(crate) async fn route_inbound_uploads(
                 created_at_ms: now,
                 updated_at_ms: now,
             };
-            if store.notebook_put(&doc).await.is_err() {
+            if !matches!(store.notebook_put_if_rev(&doc, Some("")).await, Ok(true)) {
                 routed.push(part);
                 continue;
             }
@@ -1107,35 +1107,15 @@ impl NotebookHandle {
         raw_path: &str,
         content: &str,
     ) -> Result<(NotebookDoc, bool), ToolError> {
-        let path = normalize_path(raw_path)?;
-        let existing = self
-            .store
-            .notebook_get(&self.instance_id, &path)
-            .await
-            .map_err(store_err)?;
-        check_write_limits(
+        let (update, ()) = update_doc(
             self.store.as_ref(),
             &self.instance_id,
             &self.config,
-            existing.as_ref(),
-            content.len(),
+            &normalize_path(raw_path)?,
+            |_| Ok((content.to_string(), ())),
         )
         .await?;
-        let now = now_epoch_ms();
-        let created = existing.is_none();
-        let doc = NotebookDoc {
-            instance_id: self.instance_id.canonical(),
-            path,
-            content: content.to_string(),
-            byte_len: content.len() as u64,
-            rev: plain_rev(content.as_bytes()),
-            pinned: existing.as_ref().is_some_and(|d| d.pinned),
-            last_writer: NotebookWriter::Model,
-            created_at_ms: existing.as_ref().map_or(now, |d| d.created_at_ms),
-            updated_at_ms: now,
-        };
-        self.store.notebook_put(&doc).await.map_err(store_err)?;
-        Ok((doc, created))
+        Ok((update.doc, update.before.is_none()))
     }
 
     /// Deletes a document from the notebook, returning whether it existed.
@@ -1321,6 +1301,103 @@ fn store_err(err: crate::store::StoreError) -> ToolError {
     ToolError::fatal(format!("notebook store error: {err}"))
 }
 
+struct DocUpdate {
+    before: Option<NotebookDoc>,
+    doc: NotebookDoc,
+}
+
+impl DocUpdate {
+    fn with_diff(&self, result: Value) -> ToolOutput {
+        with_diff(
+            result,
+            &self.doc.path,
+            self.before.as_ref().map_or("", |d| d.content.as_str()),
+            &self.doc.content,
+        )
+    }
+}
+
+fn check_text(content: &str) -> Result<(), ToolError> {
+    if content.contains('\0') {
+        return Err(ToolError::model(
+            "notebook documents hold text and can't contain NUL characters (U+0000)",
+        ));
+    }
+    Ok(())
+}
+
+fn existing_doc<'a>(
+    path: &str,
+    existing: Option<&'a NotebookDoc>,
+) -> Result<&'a NotebookDoc, ToolError> {
+    existing.ok_or_else(|| ToolError::model(format!("{path}: not found in notebook")))
+}
+
+fn kept_changing(path: &str) -> ToolError {
+    ToolError::model(format!(
+        "{path}: not written, because other writers kept changing it; try again"
+    ))
+}
+
+async fn update_doc<T: Send>(
+    store: &dyn BorrilStore,
+    instance_id: &InstanceId,
+    config: &NotebookConfig,
+    path: &str,
+    change: impl Fn(Option<&NotebookDoc>) -> Result<(String, T), ToolError> + Send + Sync,
+) -> Result<(DocUpdate, T), ToolError> {
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        let before = store
+            .notebook_get(instance_id, path)
+            .await
+            .map_err(store_err)?;
+        let (content, detail) = change(before.as_ref())?;
+        check_text(&content)?;
+        check_write_limits(store, instance_id, config, before.as_ref(), content.len()).await?;
+        let now = now_epoch_ms();
+        let doc = NotebookDoc {
+            instance_id: instance_id.canonical(),
+            path: path.to_string(),
+            byte_len: content.len() as u64,
+            rev: plain_rev(content.as_bytes()),
+            content,
+            pinned: before.as_ref().is_some_and(|d| d.pinned),
+            last_writer: NotebookWriter::Model,
+            created_at_ms: before.as_ref().map_or(now, |d| d.created_at_ms),
+            updated_at_ms: now,
+        };
+        let expected = before.as_ref().map_or("", |d| d.rev.as_str());
+        if store
+            .notebook_put_if_rev(&doc, Some(expected))
+            .await
+            .map_err(store_err)?
+        {
+            return Ok((DocUpdate { before, doc }, detail));
+        }
+    }
+    Err(kept_changing(path))
+}
+
+async fn remove_moved(
+    store: &dyn BorrilStore,
+    instance_id: &InstanceId,
+    src: &NotebookDoc,
+    to: &str,
+) -> Result<(), ToolError> {
+    if store
+        .notebook_delete_if_rev(instance_id, &src.path, &src.rev)
+        .await
+        .map_err(store_err)?
+    {
+        return Ok(());
+    }
+    Err(ToolError::model(format!(
+        "%/{} changed while it was being moved, so it was kept; {to} holds the earlier \
+         text (rev {}). Move it again to replace that text.",
+        src.path, src.rev
+    )))
+}
+
 async fn check_write_limits(
     store: &dyn BorrilStore,
     instance_id: &InstanceId,
@@ -1426,6 +1503,7 @@ pub(crate) async fn put_host_doc(
 ) -> Result<(NotebookDoc, Option<NotebookDoc>), crate::runtime::RuntimeError> {
     let path = normalize_path(raw_path)
         .map_err(|e| crate::runtime::RuntimeError::Validation(e.to_string()))?;
+    check_text(content).map_err(|e| crate::runtime::RuntimeError::Validation(e.to_string()))?;
     let existing = store.notebook_get(instance_id, &path).await?;
     if let Some(cfg) = config {
         check_write_limits(store, instance_id, cfg, existing.as_ref(), content.len())
@@ -1444,7 +1522,13 @@ pub(crate) async fn put_host_doc(
         created_at_ms: existing.as_ref().map_or(now, |d| d.created_at_ms),
         updated_at_ms: now,
     };
-    if !store.notebook_put_if_rev(&doc, expected_rev).await? {
+    let written = match store.notebook_put_if_rev(&doc, expected_rev).await {
+        Err(crate::store::StoreError::InstanceNotFound { instance_id }) => {
+            return Err(crate::runtime::RuntimeError::Deleting(instance_id));
+        }
+        written => written?,
+    };
+    if !written {
         let current = store.notebook_get(instance_id, &path).await?;
         let detail = match (expected_rev, current) {
             (Some(""), Some(cur)) => format!(
@@ -1508,62 +1592,24 @@ async fn write_doc(
     append: bool,
 ) -> Result<ToolOutput, ToolError> {
     let path = normalize_path(raw_path)?;
-    let existing = store
-        .notebook_get(instance_id, &path)
-        .await
-        .map_err(store_err)?;
-    let final_content: Cow<'_, str> = if append {
-        match existing.as_ref() {
-            Some(doc) if !doc.content.is_empty() => {
-                let mut combined = String::with_capacity(doc.content.len() + content.len());
-                combined.push_str(&doc.content);
-                combined.push_str(content);
-                Cow::Owned(combined)
-            }
-            _ => Cow::Borrowed(content),
-        }
-    } else {
-        Cow::Borrowed(content)
-    };
-    check_write_limits(
-        store,
-        instance_id,
-        config,
-        existing.as_ref(),
-        final_content.len(),
-    )
+    let (update, ()) = update_doc(store, instance_id, config, &path, |existing| {
+        let kept = existing
+            .filter(|_| append)
+            .map_or("", |doc| doc.content.as_str());
+        Ok(([kept, content].concat(), ()))
+    })
     .await?;
-    let now = now_epoch_ms();
-    let created = existing.is_none();
-    let rev = plain_rev(final_content.as_bytes());
-    let doc = NotebookDoc {
-        instance_id: instance_id.canonical(),
-        path: path.clone(),
-        content: final_content.as_ref().to_string(),
-        byte_len: final_content.len() as u64,
-        rev: rev.clone(),
-        pinned: existing.as_ref().is_some_and(|d| d.pinned),
-        last_writer: NotebookWriter::Model,
-        created_at_ms: existing.as_ref().map_or(now, |d| d.created_at_ms),
-        updated_at_ms: now,
-    };
-    store.notebook_put(&doc).await.map_err(store_err)?;
     let mut result = json!({
         "path": path,
-        "rev": rev,
+        "rev": update.doc.rev,
         "bytes_written": content.len(),
-        "created": created,
+        "created": update.before.is_none(),
     });
     if append {
         result["appended"] = json!(true);
-        result["total_bytes"] = json!(final_content.len());
+        result["total_bytes"] = json!(update.doc.byte_len);
     }
-    Ok(with_diff(
-        result,
-        &path,
-        existing.as_ref().map_or("", |d| d.content.as_str()),
-        final_content.as_ref(),
-    ))
+    Ok(update.with_diff(result))
 }
 
 fn apply_exact(
@@ -1618,27 +1664,15 @@ async fn edit_doc(
     edit: &TextReplacement,
 ) -> Result<ToolOutput, ToolError> {
     let path = normalize_path(raw_path)?;
-    let Some(existing) = store
-        .notebook_get(instance_id, &path)
-        .await
-        .map_err(store_err)?
-    else {
-        return Err(ToolError::model(format!("{path}: not found in notebook")));
-    };
-    let (updated, replaced) = apply_exact(&existing.content, edit, &path, None)?;
-    check_write_limits(store, instance_id, config, Some(&existing), updated.len()).await?;
-    let rev = plain_rev(updated.as_bytes());
-    let doc = NotebookDoc {
-        content: updated.clone(),
-        byte_len: updated.len() as u64,
-        rev: rev.clone(),
-        last_writer: NotebookWriter::Model,
-        updated_at_ms: now_epoch_ms(),
-        ..existing.clone()
-    };
-    store.notebook_put(&doc).await.map_err(store_err)?;
-    let result = json!({ "path": path, "rev": rev, "replacements": replaced });
-    Ok(with_diff(result, &path, &existing.content, &updated))
+    let (update, replaced) = update_doc(store, instance_id, config, &path, |existing| {
+        apply_exact(&existing_doc(&path, existing)?.content, edit, &path, None)
+    })
+    .await?;
+    Ok(update.with_diff(json!({
+        "path": path,
+        "rev": update.doc.rev,
+        "replacements": replaced,
+    })))
 }
 
 async fn edit_lines_doc(
@@ -1648,41 +1682,26 @@ async fn edit_lines_doc(
     args: &EditLinesArgs,
 ) -> Result<ToolOutput, ToolError> {
     let path = normalize_path(&args.path)?;
-    let Some(existing) = store
-        .notebook_get(instance_id, &path)
-        .await
-        .map_err(store_err)?
-    else {
-        return Err(ToolError::model(format!("{path}: not found in notebook")));
-    };
-    check_rev(&path, &existing.rev, &args.rev)?;
     let end_line = args.end_line.unwrap_or(args.start_line);
-    let (updated, _) = apply_line_range(
-        &existing.content,
-        args.start_line,
-        end_line,
-        &args.new_string,
-        &path,
-        "",
-    )?;
-    check_write_limits(store, instance_id, config, Some(&existing), updated.len()).await?;
-    let next_rev = plain_rev(updated.as_bytes());
-    let doc = NotebookDoc {
-        content: updated.clone(),
-        byte_len: updated.len() as u64,
-        rev: next_rev.clone(),
-        last_writer: NotebookWriter::Model,
-        updated_at_ms: now_epoch_ms(),
-        ..existing.clone()
-    };
-    store.notebook_put(&doc).await.map_err(store_err)?;
-    let result = json!({
+    let (update, _) = update_doc(store, instance_id, config, &path, |existing| {
+        let doc = existing_doc(&path, existing)?;
+        check_rev(&path, &doc.rev, &args.rev)?;
+        apply_line_range(
+            &doc.content,
+            args.start_line,
+            end_line,
+            &args.new_string,
+            &path,
+            "",
+        )
+    })
+    .await?;
+    Ok(update.with_diff(json!({
         "path": path,
-        "rev": next_rev,
+        "rev": update.doc.rev,
         "start_line": args.start_line,
         "end_line": end_line,
-    });
-    Ok(with_diff(result, &path, &existing.content, &updated))
+    })))
 }
 
 async fn multi_edit_doc(
@@ -1696,40 +1715,28 @@ async fn multi_edit_doc(
         return Err(ToolError::model("edits is empty; give at least one edit"));
     }
     let path = normalize_path(raw_path)?;
-    let Some(existing) = store
-        .notebook_get(instance_id, &path)
-        .await
-        .map_err(store_err)?
-    else {
-        return Err(ToolError::model(format!("{path}: not found in notebook")));
-    };
-    let mut text: Cow<'_, str> = Cow::Borrowed(&existing.content);
-    let mut replaced = 0usize;
-    for (i, one) in edits.iter().enumerate() {
-        let (updated, n) = apply_exact(&text, one, &path, Some(i)).map_err(|e| match e {
-            ToolError::Model(msg) => {
-                ToolError::model(format!("{msg} No edit was made: the file is unchanged."))
-            }
-            other => other,
-        })?;
-        text = Cow::Owned(updated);
-        replaced += n;
-    }
-    let updated = text.into_owned();
-    check_write_limits(store, instance_id, config, Some(&existing), updated.len()).await?;
-    let rev = plain_rev(updated.as_bytes());
-    let doc = NotebookDoc {
-        content: updated.clone(),
-        byte_len: updated.len() as u64,
-        rev: rev.clone(),
-        last_writer: NotebookWriter::Model,
-        updated_at_ms: now_epoch_ms(),
-        ..existing.clone()
-    };
-    store.notebook_put(&doc).await.map_err(store_err)?;
-    let result =
-        json!({ "path": path, "rev": rev, "edits": edits.len(), "replacements": replaced });
-    Ok(with_diff(result, &path, &existing.content, &updated))
+    let (update, replaced) = update_doc(store, instance_id, config, &path, |existing| {
+        let mut text = existing_doc(&path, existing)?.content.clone();
+        let mut replaced = 0usize;
+        for (i, one) in edits.iter().enumerate() {
+            let (updated, n) = apply_exact(&text, one, &path, Some(i)).map_err(|e| match e {
+                ToolError::Model(msg) => {
+                    ToolError::model(format!("{msg} No edit was made: the file is unchanged."))
+                }
+                other => other,
+            })?;
+            text = updated;
+            replaced += n;
+        }
+        Ok((text, replaced))
+    })
+    .await?;
+    Ok(update.with_diff(json!({
+        "path": path,
+        "rev": update.doc.rev,
+        "edits": edits.len(),
+        "replacements": replaced,
+    })))
 }
 
 async fn multi_edit_lines_doc(
@@ -1744,32 +1751,17 @@ async fn multi_edit_lines_doc(
         return Err(ToolError::model("edits is empty; give at least one edit"));
     }
     let path = normalize_path(raw_path)?;
-    let Some(existing) = store
-        .notebook_get(instance_id, &path)
-        .await
-        .map_err(store_err)?
-    else {
-        return Err(ToolError::model(format!("{path}: not found in notebook")));
-    };
-    check_rev(&path, &existing.rev, rev)?;
-    let (updated, _) = apply_line_ranges(&existing.content, edits, &path)?;
-    check_write_limits(store, instance_id, config, Some(&existing), updated.len()).await?;
-    let next_rev = plain_rev(updated.as_bytes());
-    let doc = NotebookDoc {
-        content: updated.clone(),
-        byte_len: updated.len() as u64,
-        rev: next_rev.clone(),
-        last_writer: NotebookWriter::Model,
-        updated_at_ms: now_epoch_ms(),
-        ..existing.clone()
-    };
-    store.notebook_put(&doc).await.map_err(store_err)?;
-    let result = json!({
+    let (update, _) = update_doc(store, instance_id, config, &path, |existing| {
+        let doc = existing_doc(&path, existing)?;
+        check_rev(&path, &doc.rev, rev)?;
+        apply_line_ranges(&doc.content, edits, &path)
+    })
+    .await?;
+    Ok(update.with_diff(json!({
         "path": path,
-        "rev": next_rev,
+        "rev": update.doc.rev,
         "edits": edits.len(),
-    });
-    Ok(with_diff(result, &path, &existing.content, &updated))
+    })))
 }
 
 async fn list_docs(
@@ -2195,64 +2187,61 @@ async fn transfer_within_notebook(
             "source and destination are the same notebook path '{from}'"
         )));
     }
-    let Some(src) = store
-        .notebook_get(instance_id, &from)
-        .await
-        .map_err(store_err)?
-    else {
-        return Err(ToolError::model(format!("{from}: not found in notebook")));
-    };
-    let dest = store
-        .notebook_get(instance_id, &to)
-        .await
-        .map_err(store_err)?;
-    if is_move {
-        if src.content.len() > config.max_file_bytes {
-            return Err(ToolError::model(format!(
-                "notebook file is {} bytes, over the {} byte per-file limit",
-                src.content.len(),
-                config.max_file_bytes
-            )));
-        }
-    } else {
-        check_write_limits(store, instance_id, config, dest.as_ref(), src.content.len()).await?;
-    }
-    let now = now_epoch_ms();
-    let created = dest.is_none();
-    let pinned = if is_move {
-        src.pinned || dest.as_ref().is_some_and(|d| d.pinned)
-    } else {
-        dest.as_ref().is_some_and(|d| d.pinned)
-    };
-    let doc = NotebookDoc {
-        instance_id: instance_id.canonical(),
-        path: to.clone(),
-        content: src.content.clone(),
-        byte_len: src.byte_len,
-        rev: src.rev.clone(),
-        pinned,
-        last_writer: NotebookWriter::Model,
-        created_at_ms: dest.as_ref().map_or(now, |d| d.created_at_ms),
-        updated_at_ms: now,
-    };
-    store.notebook_put(&doc).await.map_err(store_err)?;
-    if is_move {
-        store
-            .notebook_delete(instance_id, &from)
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        let src = store
+            .notebook_get(instance_id, &from)
             .await
             .map_err(store_err)?;
+        let src = existing_doc(&from, src.as_ref())?;
+        let dest = store
+            .notebook_get(instance_id, &to)
+            .await
+            .map_err(store_err)?;
+        if is_move {
+            if src.content.len() > config.max_file_bytes {
+                return Err(ToolError::model(format!(
+                    "notebook file is {} bytes, over the {} byte per-file limit",
+                    src.content.len(),
+                    config.max_file_bytes
+                )));
+            }
+        } else {
+            check_write_limits(store, instance_id, config, dest.as_ref(), src.content.len())
+                .await?;
+        }
+        let now = now_epoch_ms();
+        let doc = NotebookDoc {
+            path: to.clone(),
+            pinned: (is_move && src.pinned) || dest.as_ref().is_some_and(|d| d.pinned),
+            last_writer: NotebookWriter::Model,
+            created_at_ms: dest.as_ref().map_or(now, |d| d.created_at_ms),
+            updated_at_ms: now,
+            ..src.clone()
+        };
+        let expected = dest.as_ref().map_or("", |d| d.rev.as_str());
+        if !store
+            .notebook_put_if_rev(&doc, Some(expected))
+            .await
+            .map_err(store_err)?
+        {
+            continue;
+        }
+        if is_move {
+            remove_moved(store, instance_id, src, &format!("%/{to}")).await?;
+        }
+        let mut result = json!({
+            "from": format!("%/{from}"),
+            "to": format!("%/{to}"),
+            "rev": doc.rev,
+            "bytes_written": doc.byte_len,
+            "created": dest.is_none(),
+        });
+        if is_move {
+            result["moved"] = json!(true);
+        }
+        return Ok(ToolOutput::json(result));
     }
-    let mut result = json!({
-        "from": format!("%/{from}"),
-        "to": format!("%/{to}"),
-        "rev": doc.rev,
-        "bytes_written": doc.byte_len,
-        "created": created,
-    });
-    if is_move {
-        result["moved"] = json!(true);
-    }
-    Ok(ToolOutput::json(result))
+    Err(kept_changing(&to))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2301,10 +2290,7 @@ async fn transfer_file(
             };
             let mut out = root.write_text(cx, raw_to, &src.content).await?;
             if is_move {
-                store
-                    .notebook_delete(&cx.session, &from)
-                    .await
-                    .map_err(store_err)?;
+                remove_moved(store.as_ref(), &cx.session, &src, raw_to).await?;
             }
             let mut result = json!({
                 "from": format!("%/{from}"),
@@ -2679,6 +2665,161 @@ pub(crate) fn notebook_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::sqlite::SqliteStore;
+    use futures::future::join_all;
+
+    async fn shared_notebook() -> (SqliteStore, InstanceId, NotebookConfig) {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = InstanceId::new("lead", "ada");
+        store
+            .claim_and_hydrate(&id, "boot", 60_000, 1)
+            .await
+            .unwrap();
+        (store, id, NotebookConfig::default())
+    }
+
+    async fn text(store: &SqliteStore, id: &InstanceId, path: &str) -> Option<String> {
+        store
+            .notebook_get(id, path)
+            .await
+            .unwrap()
+            .map(|doc| doc.content)
+    }
+
+    #[tokio::test]
+    async fn concurrent_appends_and_edits_all_land() {
+        let (store, id, cfg) = shared_notebook().await;
+        let lines: Vec<String> = (0..12).map(|n| format!("finding {n}\n")).collect();
+        for done in join_all(
+            lines
+                .iter()
+                .map(|line| write_doc(&store, &id, &cfg, "findings.md", line, true)),
+        )
+        .await
+        {
+            done.unwrap();
+        }
+        let content = text(&store, &id, "findings.md").await.unwrap();
+        for line in &lines {
+            assert_eq!(content.matches(line.as_str()).count(), 1, "{content}");
+        }
+
+        let edits: Vec<TextReplacement> = (0..12)
+            .map(|n| TextReplacement {
+                old_string: format!("finding {n}\n"),
+                new_string: format!("checked {n}\n"),
+                replace_all: false,
+            })
+            .collect();
+        for done in join_all(
+            edits
+                .iter()
+                .map(|edit| edit_doc(&store, &id, &cfg, "findings.md", edit)),
+        )
+        .await
+        {
+            done.unwrap();
+        }
+        let content = text(&store, &id, "findings.md").await.unwrap();
+        assert!(!content.contains("finding"), "{content}");
+        assert_eq!(content.matches("checked").count(), 12, "{content}");
+    }
+
+    #[tokio::test]
+    async fn of_two_line_edits_at_one_revision_only_one_succeeds() {
+        let (store, id, cfg) = shared_notebook().await;
+        write_doc(&store, &id, &cfg, "plan.md", "one\ntwo\n", false)
+            .await
+            .unwrap();
+        let rev = store
+            .notebook_get(&id, "plan.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .rev;
+        let edit = |start_line: usize, text: &str| EditLinesArgs {
+            path: "plan.md".into(),
+            rev: rev.clone(),
+            start_line,
+            end_line: None,
+            new_string: text.into(),
+        };
+        let (first, second) = (edit(1, "ONE"), edit(2, "TWO"));
+        let (a, b) = tokio::join!(
+            edit_lines_doc(&store, &id, &cfg, &first),
+            edit_lines_doc(&store, &id, &cfg, &second),
+        );
+        assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+        let refused = a.err().or(b.err()).unwrap().to_string();
+        assert!(refused.contains("revision mismatch"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_move_never_drops_text_appended_while_it_runs() {
+        let (store, id, cfg) = shared_notebook().await;
+        for round in 0..20 {
+            let (from, to) = (format!("from{round}.md"), format!("to{round}.md"));
+            write_doc(&store, &id, &cfg, &from, "early\n", false)
+                .await
+                .unwrap();
+            let (moved, appended) = tokio::join!(
+                transfer_within_notebook(&store, &id, &cfg, &from, &to, true),
+                write_doc(&store, &id, &cfg, &from, "late\n", true),
+            );
+            appended.unwrap();
+            let kept = [
+                text(&store, &id, &from).await.unwrap_or_default(),
+                text(&store, &id, &to).await.unwrap_or_default(),
+            ]
+            .concat();
+            assert!(kept.contains("late\n"), "round {round}: {kept:?}");
+            assert!(kept.contains("early\n"), "round {round}: {kept:?}");
+            if text(&store, &id, &from)
+                .await
+                .is_some_and(|t| t.contains("early"))
+            {
+                assert!(
+                    moved.unwrap_err().to_string().contains("changed"),
+                    "round {round}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn text_with_a_nul_character_is_refused_before_it_reaches_the_store() {
+        let (store, id, cfg) = shared_notebook().await;
+        let refused = write_doc(&store, &id, &cfg, "a.md", "a\0b", false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, ToolError::Model(m) if m.contains("NUL")),
+            "{refused:?}"
+        );
+        assert_eq!(text(&store, &id, "a.md").await, None);
+        let refused = put_host_doc(&store, &id, None, "a.md", "a\0b", false, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, crate::runtime::RuntimeError::Validation(m) if m.contains("NUL")),
+            "{refused:?}"
+        );
+        write_doc(&store, &id, &cfg, "a.md", "a-b", false)
+            .await
+            .unwrap();
+        let edit = TextReplacement {
+            old_string: "-".into(),
+            new_string: "\0".into(),
+            replace_all: false,
+        };
+        let refused = edit_doc(&store, &id, &cfg, "a.md", &edit)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, ToolError::Model(m) if m.contains("NUL")),
+            "{refused:?}"
+        );
+    }
 
     #[test]
     fn normalize_path_handles_prefix_and_rejects_traversal() {

@@ -362,6 +362,12 @@ async fn runtime_with_gate(
                 .model("mock/m1")
                 .instructions("NOTES"),
         )
+        .agent(
+            AgentDef::new("clerk")
+                .model("mock/m1")
+                .instructions("CLERK")
+                .notebook(NotebookConfig::default().route_uploads_over_bytes(Some(8))),
+        )
         .build()
         .await
         .unwrap();
@@ -1890,14 +1896,26 @@ impl BorrilStore for LaggingStore {
         &self,
         doc: &borril_runtime::store::NotebookDoc,
     ) -> Result<(), StoreError> {
-        self.inner.notebook_put(doc).await
+        self.notebook_put_if_rev(doc, None).await.map(|_| ())
     }
     async fn notebook_put_if_rev(
         &self,
         doc: &borril_runtime::store::NotebookDoc,
         expected_rev: Option<&str>,
     ) -> Result<bool, StoreError> {
+        let _ = self.submitted.send(());
+        let _ = self.release.clone().wait_for(|released| *released).await;
         self.inner.notebook_put_if_rev(doc, expected_rev).await
+    }
+    async fn notebook_delete_if_rev(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+        expected_rev: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .notebook_delete_if_rev(instance_id, path, expected_rev)
+            .await
     }
     async fn notebook_delete(
         &self,
@@ -1957,6 +1975,105 @@ async fn a_spill_still_in_flight_when_the_tool_is_aborted_cannot_land_after_the_
     assert_eq!(stored, Ok(false));
     let _ = tokio::time::timeout(Duration::from_secs(5), turn).await;
     assert!(all_empty(&path), "{:?}", table_counts(&path));
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_still_being_saved_cannot_outlive_its_deleted_session() {
+    let path = temp_db();
+    let (submitted_tx, mut submitted) = mpsc::unbounded_channel();
+    let (landed, _landed_rx) = mpsc::unbounded_channel();
+    let (release, release_rx) = tokio::sync::watch::channel(false);
+    let store = Arc::new(LaggingStore {
+        inner: Arc::new(SqliteStore::open_file(&path).unwrap()),
+        submitted: submitted_tx,
+        release: release_rx,
+        landed,
+    });
+    let rt = runtime(store, Janitor::default()).await;
+    let clerk = rt.session("clerk", "ola");
+    let sender = clerk.clone();
+    let sending = tokio::spawn(async move {
+        let file = borril_kernel::ContentPart::Text {
+            text: "<file path=\"diary.txt\">\ndear diary, a private note\n</file>".into(),
+        };
+        sender
+            .run(TurnInput::text("keep this").with_attachments(vec![file]))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), submitted.recv())
+        .await
+        .expect("the upload was never saved")
+        .unwrap();
+    let leaving = clerk.clone();
+    let deleting = tokio::spawn(async move { leaving.delete().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), deleting)
+        .await
+        .expect("the deletion never finished")
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), sending).await;
+    let left: Vec<_> = table_counts(&path)
+        .into_iter()
+        .filter(|(table, rows)| *table != "instances" && *rows > 0)
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_upload_never_replaces_a_document_written_while_it_is_being_saved() {
+    let path = temp_db();
+    let inner = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let (submitted_tx, mut submitted) = mpsc::unbounded_channel();
+    let (landed, _landed_rx) = mpsc::unbounded_channel();
+    let (release, release_rx) = tokio::sync::watch::channel(false);
+    let store = Arc::new(LaggingStore {
+        inner: inner.clone(),
+        submitted: submitted_tx,
+        release: release_rx,
+        landed,
+    });
+    let rt = runtime(store, Janitor::default()).await;
+    let clerk = rt.session("clerk", "ola");
+    let sender = clerk.clone();
+    let sending = tokio::spawn(async move {
+        let file = borril_kernel::ContentPart::Text {
+            text: "<file path=\"diary.txt\">\ndear diary, a private note\n</file>".into(),
+        };
+        sender
+            .run(TurnInput::text("keep this").with_attachments(vec![file]))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), submitted.recv())
+        .await
+        .expect("the upload was never saved")
+        .unwrap();
+    inner
+        .notebook_put(&borril_runtime::store::NotebookDoc {
+            instance_id: InstanceId::new("clerk", "ola").canonical(),
+            path: "uploads/diary.txt".into(),
+            content: "written meanwhile".into(),
+            byte_len: 17,
+            rev: "0a1b2c3d".into(),
+            pinned: false,
+            last_writer: borril_runtime::store::NotebookWriter::User,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .await
+        .unwrap();
+    release.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), sending)
+        .await
+        .expect("the turn never finished")
+        .unwrap();
+    let doc = clerk.notebook_get("uploads/diary.txt").await.unwrap();
+    assert_eq!(doc.unwrap().content, "written meanwhile");
     rt.shutdown().await;
     let _ = std::fs::remove_file(&path);
 }

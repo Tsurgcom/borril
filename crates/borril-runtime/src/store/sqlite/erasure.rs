@@ -11,7 +11,7 @@ use crate::store::shared::{
     export_message_from_row, export_state_from_row, export_steer_from_row, hidden_history_seqs,
     non_empty_export, notebook_doc_from_row, receipt_from_row, vault_namespace,
 };
-use crate::store::{ExportedSubagent, InstanceDeletion, InstanceExport, StoreError};
+use crate::store::{ExportedSubagent, InstanceDeletion, InstanceExport, NotebookDoc, StoreError};
 use borril_kernel::InstanceId;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeSet;
@@ -108,6 +108,18 @@ pub(super) fn instance_alive(conn: &Connection, instance_id: &str) -> Result<boo
         |r| r.get::<_, bool>(0),
     )
     .map_err(map_sql_err)
+}
+
+pub(super) fn check_notebook_write(conn: &Connection, doc: &NotebookDoc) -> Result<(), StoreError> {
+    let lifecycle: Option<String> = conn
+        .query_row(
+            "SELECT lifecycle FROM instances WHERE instance_id = ?1",
+            params![doc.instance_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    doc.refuse_unless_writable(lifecycle.as_deref())
 }
 
 pub(super) fn turn_alive(

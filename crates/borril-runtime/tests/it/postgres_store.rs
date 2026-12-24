@@ -8,8 +8,8 @@ use borril_kernel::{
 };
 use borril_runtime::store::conformance::{ConformanceBackend, run_conformance};
 use borril_runtime::{
-    ArtifactRecord, BorrilStore, PostgresStore, Schedule, ScheduleCreator, ScheduleKind,
-    StoreError, VaultEntry,
+    ArtifactRecord, BorrilStore, NotebookDoc, NotebookWriter, PostgresStore, Schedule,
+    ScheduleCreator, ScheduleKind, StoreError, VaultEntry,
 };
 use serde_json::json;
 
@@ -393,6 +393,19 @@ async fn writes_racing_a_deletion_leave_no_rows() {
                         })
                         .await
                         .unwrap();
+                    let _ = a
+                        .notebook_put(&NotebookDoc {
+                            instance_id: canonical.clone(),
+                            path: format!("note{n}.md"),
+                            content: "late".into(),
+                            byte_len: 4,
+                            rev: "0a1b2c3d".into(),
+                            pinned: false,
+                            last_writer: NotebookWriter::Model,
+                            created_at_ms: 1_200,
+                            updated_at_ms: 1_200,
+                        })
+                        .await;
                 }
             })
         };
@@ -454,6 +467,28 @@ async fn text_with_nul_bytes_round_trips_or_is_replaced() {
         .unwrap();
     assert_eq!(recalled.len(), 1);
     assert_eq!(recalled[0].content, "green\u{FFFD} tea");
+
+    let id = InstanceId::new("assistant", "nul");
+    let lease = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .insert_pending_steer_fenced(
+            &id,
+            lease.fence,
+            "t1",
+            &borril_kernel::SteerMessage {
+                content: "also\0 this".into(),
+                timestamp_ms: 1_001,
+                seq: 0,
+                sender: None,
+            },
+        )
+        .await
+        .unwrap();
+    let steers = store.load_pending_steers(&id).await.unwrap();
+    assert_eq!(steers[0].1.content, "also\u{FFFD} this");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

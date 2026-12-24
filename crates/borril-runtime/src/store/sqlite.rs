@@ -5624,7 +5624,11 @@ impl BorrilStore for SqliteStore {
     async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError> {
         let doc = doc.clone();
         self.run_blocking(move |conn| {
-            conn.execute_cached(
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            erasure::check_notebook_write(&tx, &doc)?;
+            tx.execute_cached(
                 "INSERT INTO notebook_files
                  (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -5648,7 +5652,7 @@ impl BorrilStore for SqliteStore {
                 ],
             )
             .map_err(map_sql_err)?;
-            Ok(())
+            tx.commit().map_err(map_sql_err)
         })
         .await
     }
@@ -5665,8 +5669,12 @@ impl BorrilStore for SqliteStore {
         let doc = doc.clone();
         let expected = expected.to_string();
         self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            erasure::check_notebook_write(&tx, &doc)?;
             let changed = if expected.is_empty() {
-                conn.execute_cached(
+                tx.execute_cached(
                     "INSERT OR IGNORE INTO notebook_files
                      (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -5684,7 +5692,7 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?
             } else {
-                conn.execute_cached(
+                tx.execute_cached(
                     "UPDATE notebook_files SET
                          content       = ?3,
                          byte_len      = ?4,
@@ -5707,7 +5715,29 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?
             };
+            tx.commit().map_err(map_sql_err)?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn notebook_delete_if_rev(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+        expected_rev: &str,
+    ) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        let path = path.to_string();
+        let expected = expected_rev.to_string();
+        self.run_blocking(move |conn| {
+            let removed = conn
+                .execute_cached(
+                    "DELETE FROM notebook_files WHERE instance_id = ?1 AND path = ?2 AND rev = ?3",
+                    params![id_str, path, expected],
+                )
+                .map_err(map_sql_err)?;
+            Ok(removed > 0)
         })
         .await
     }

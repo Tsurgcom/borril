@@ -811,7 +811,7 @@ impl RuntimeInner {
             },
         };
         let turn_id = match self
-            .enqueue_admitted(instance_id, &envelope, Some(&dispatch_id))
+            .enqueue_admitted(instance_id, envelope, Some(&dispatch_id), None)
             .await
         {
             Ok(enqueued) => {

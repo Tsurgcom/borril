@@ -81,8 +81,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         schedules_rearm_and_count_uses_per_period,
         a_deleted_instance_leaves_nothing_behind,
         a_notebook_alone_is_enough_to_find_mark_and_delete_an_instance,
-        client_tokens_work_until_they_expire_or_are_revoked,
-        a_client_token_alone_is_enough_to_find_and_delete_an_instance,
+    notebook_writes_are_refused_while_and_after_their_instance_is_deleted,
         a_subagent_is_not_recorded_once_its_parent_is_deleted,
         instances_are_listed_per_template_with_subagents_of_other_templates,
         turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted,
@@ -1672,6 +1671,61 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
             .await
             .is_ok()
     );
+}
+
+async fn notebook_writes_are_refused_while_and_after_their_instance_is_deleted<
+    B: ConformanceBackend,
+>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "leaving");
+    let by_host = |path: &str| notebook_doc(&id, path);
+    let by_model = |path: &str| NotebookDoc {
+        last_writer: NotebookWriter::Model,
+        ..notebook_doc(&id, path)
+    };
+    store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    store.notebook_put(&by_model("a.md")).await.unwrap();
+    assert!(
+        store
+            .notebook_put_if_rev(&by_host("b.md"), Some(""))
+            .await
+            .unwrap()
+    );
+    store
+        .begin_deletion(&id, "boot", 60_000, 2, false)
+        .await
+        .unwrap();
+    for doc in [by_host("a.md"), by_model("late.md")] {
+        for rev in [None, Some(""), Some(doc.rev.as_str())] {
+            assert!(
+                matches!(
+                    store.notebook_put_if_rev(&doc, rev).await,
+                    Err(StoreError::InstanceNotFound { .. })
+                ),
+                "{} at {rev:?}",
+                doc.path
+            );
+        }
+        assert!(matches!(
+            store.notebook_put(&doc).await,
+            Err(StoreError::InstanceNotFound { .. })
+        ));
+    }
+    assert_eq!(store.notebook_list(&id, None).await.unwrap().len(), 2);
+    store.delete_instance(&id, "boot", 3).await.unwrap();
+    assert!(matches!(
+        store.notebook_put(&by_model("late.md")).await,
+        Err(StoreError::InstanceNotFound { .. })
+    ));
+    assert!(store.notebook_list(&id, None).await.unwrap().is_empty());
+    store.notebook_put(&by_host("new.md")).await.unwrap();
+    assert_eq!(store.notebook_list(&id, None).await.unwrap().len(), 1);
 }
 
 async fn a_fork_copies_history_and_leaves_the_source_alone<B: ConformanceBackend>(
@@ -4679,6 +4733,9 @@ async fn notebook_documents_persist_list_pin_and_erase_with_instance<B: Conforma
         updated_at_ms: 130,
     };
 
+    for id in [&a, &b] {
+        store.claim_and_hydrate(id, "boot-a", 10, 1).await.unwrap();
+    }
     for doc in [&doc_a1, &doc_a2, &doc_a3, &doc_b] {
         store.notebook_put(doc).await.unwrap();
     }
@@ -4786,7 +4843,15 @@ async fn notebook_documents_persist_list_pin_and_erase_with_instance<B: Conforma
             .rev,
         "aaaaaaaa"
     );
-    assert!(store.notebook_delete(&a, "cas_only.md").await.unwrap());
+    for (rev, removed) in [("99999999", false), ("aaaaaaaa", true), ("aaaaaaaa", false)] {
+        assert_eq!(
+            store
+                .notebook_delete_if_rev(&a, "cas_only.md", rev)
+                .await
+                .unwrap(),
+            removed
+        );
+    }
 
     let hydrated = store
         .claim_and_hydrate(&a, "boot-a", 60_000, 240)

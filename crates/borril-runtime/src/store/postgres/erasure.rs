@@ -19,7 +19,7 @@ use crate::store::shared::{
     non_empty_export, notebook_doc_from_row, receipt_from_row, vault_namespace,
 };
 use crate::store::{
-    ExportedSubagent, InstanceDeletion, InstanceExport, StoreError, SubagentRecord,
+    ExportedSubagent, InstanceDeletion, InstanceExport, NotebookDoc, StoreError, SubagentRecord,
 };
 
 const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
@@ -126,6 +126,14 @@ async fn lifecycle_for_write(
         .await
         .map_err(map_pg_err)?
         .map(|row| row.get(0)))
+}
+
+pub(super) async fn check_notebook_write(
+    tx: &Transaction<'_>,
+    doc: &NotebookDoc,
+) -> Result<(), StoreError> {
+    let lifecycle = lifecycle_for_write(tx, &doc.instance_id).await?;
+    doc.refuse_unless_writable(lifecycle.as_deref())
 }
 
 pub(super) async fn instance_alive(

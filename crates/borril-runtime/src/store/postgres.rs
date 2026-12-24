@@ -2743,7 +2743,7 @@ impl BorrilStore for PostgresStore {
                 &[
                     &id_str,
                     &turn_id,
-                    &steer.content,
+                    &without_nul(&steer.content).as_ref(),
                     &(steer.timestamp_ms as i64),
                 ],
             )
@@ -4206,19 +4206,55 @@ impl BorrilStore for PostgresStore {
     }
 
     async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError> {
-        let client = self.pool.get().await?;
-        client
-            .execute(
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        erasure::check_notebook_write(&tx, doc).await?;
+        tx.execute(
+            "INSERT INTO notebook_files
+             (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (instance_id, path) DO UPDATE SET
+                 content       = EXCLUDED.content,
+                 byte_len      = EXCLUDED.byte_len,
+                 rev           = EXCLUDED.rev,
+                 pinned        = EXCLUDED.pinned,
+                 last_writer   = EXCLUDED.last_writer,
+                 updated_at_ms = EXCLUDED.updated_at_ms",
+            &[
+                &doc.instance_id,
+                &doc.path,
+                &doc.content,
+                &(doc.byte_len as i64),
+                &doc.rev,
+                &doc.pinned,
+                &doc.last_writer.as_str(),
+                &(doc.created_at_ms as i64),
+                &(doc.updated_at_ms as i64),
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)
+    }
+
+    async fn notebook_put_if_rev(
+        &self,
+        doc: &NotebookDoc,
+        expected_rev: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let Some(expected) = expected_rev else {
+            self.notebook_put(doc).await?;
+            return Ok(true);
+        };
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        erasure::check_notebook_write(&tx, doc).await?;
+        let changed = if expected.is_empty() {
+            tx.execute(
                 "INSERT INTO notebook_files
                  (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (instance_id, path) DO UPDATE SET
-                     content       = EXCLUDED.content,
-                     byte_len      = EXCLUDED.byte_len,
-                     rev           = EXCLUDED.rev,
-                     pinned        = EXCLUDED.pinned,
-                     last_writer   = EXCLUDED.last_writer,
-                     updated_at_ms = EXCLUDED.updated_at_ms",
+                 ON CONFLICT (instance_id, path) DO NOTHING",
                 &[
                     &doc.instance_id,
                     &doc.path,
@@ -4232,68 +4268,52 @@ impl BorrilStore for PostgresStore {
                 ],
             )
             .await
-            .map_err(map_pg_err)?;
-        Ok(())
+            .map_err(map_pg_err)?
+        } else {
+            tx.execute(
+                "UPDATE notebook_files SET
+                     content       = $3,
+                     byte_len      = $4,
+                     rev           = $5,
+                     pinned        = $6,
+                     last_writer   = $7,
+                     updated_at_ms = $8
+                 WHERE instance_id = $1 AND path = $2 AND rev = $9",
+                &[
+                    &doc.instance_id,
+                    &doc.path,
+                    &doc.content,
+                    &(doc.byte_len as i64),
+                    &doc.rev,
+                    &doc.pinned,
+                    &doc.last_writer.as_str(),
+                    &(doc.updated_at_ms as i64),
+                    &expected,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?
+        };
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(changed > 0)
     }
 
-    async fn notebook_put_if_rev(
+    async fn notebook_delete_if_rev(
         &self,
-        doc: &NotebookDoc,
-        expected_rev: Option<&str>,
+        instance_id: &InstanceId,
+        path: &str,
+        expected_rev: &str,
     ) -> Result<bool, StoreError> {
-        let Some(expected) = expected_rev else {
-            self.notebook_put(doc).await?;
-            return Ok(true);
-        };
+        let id_str = instance_id.canonical();
         let client = self.pool.get().await?;
-        let changed = if expected.is_empty() {
-            client
-                .execute(
-                    "INSERT INTO notebook_files
-                     (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                     ON CONFLICT (instance_id, path) DO NOTHING",
-                    &[
-                        &doc.instance_id,
-                        &doc.path,
-                        &doc.content,
-                        &(doc.byte_len as i64),
-                        &doc.rev,
-                        &doc.pinned,
-                        &doc.last_writer.as_str(),
-                        &(doc.created_at_ms as i64),
-                        &(doc.updated_at_ms as i64),
-                    ],
-                )
-                .await
-                .map_err(map_pg_err)?
-        } else {
-            client
-                .execute(
-                    "UPDATE notebook_files SET
-                         content       = $3,
-                         byte_len      = $4,
-                         rev           = $5,
-                         pinned        = $6,
-                         last_writer   = $7,
-                         updated_at_ms = $8
-                     WHERE instance_id = $1 AND path = $2 AND rev = $9",
-                    &[
-                        &doc.instance_id,
-                        &doc.path,
-                        &doc.content,
-                        &(doc.byte_len as i64),
-                        &doc.rev,
-                        &doc.pinned,
-                        &doc.last_writer.as_str(),
-                        &(doc.updated_at_ms as i64),
-                        &expected,
-                    ],
-                )
-                .await
-                .map_err(map_pg_err)?
-        };
-        Ok(changed > 0)
+        let removed = client
+            .execute(
+                "DELETE FROM notebook_files WHERE instance_id = $1 AND path = $2 AND rev = $3",
+                &[&id_str, &path, &expected_rev],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(removed > 0)
     }
 
     async fn notebook_delete(
