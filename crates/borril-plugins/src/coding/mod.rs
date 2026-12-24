@@ -429,6 +429,10 @@ struct GrepArgs {
     /// The most results to return, at most 2000. Defaults to 250.
     #[serde(default)]
     max_results: Option<usize>,
+    /// The most matching lines to return from any one file in `content` mode. `capped_files`
+    /// names each file that has more, as `path:total`.
+    #[serde(default)]
+    max_per_file: Option<usize>,
 }
 
 /// List a project directory. Directories end in `/` and symbolic links in `@`. Skips what
@@ -1472,6 +1476,7 @@ impl Plugin for CodingPlugin {
                                 case_insensitive: args.case_insensitive,
                                 context: args.context,
                                 max_results: args.max_results,
+                                max_per_file: args.max_per_file,
                             })
                             .await;
                     }
@@ -1490,6 +1495,7 @@ impl Plugin for CodingPlugin {
                                 include_ignored: args.include_ignored,
                                 context: args.context.unwrap_or(0),
                                 max_results: args.max_results,
+                                max_per_file: args.max_per_file,
                                 access: &access,
                                 known: &known,
                             },

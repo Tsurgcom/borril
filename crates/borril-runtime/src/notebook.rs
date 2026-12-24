@@ -986,6 +986,8 @@ pub struct NotebookGrep<'a> {
     pub context: Option<usize>,
     /// Optional result cap.
     pub max_results: Option<usize>,
+    /// Optional cap on the matching lines of any one document in `Content` mode.
+    pub max_per_file: Option<usize>,
 }
 
 /// Content read from a [`FileRoot`] for outbound delivery via `send_file`.
@@ -1274,18 +1276,7 @@ impl NotebookHandle {
     /// Searches notebook documents with a regular expression.
     pub async fn grep(&self, query: NotebookGrep<'_>) -> Result<ToolOutput, ToolError> {
         Ok(ToolOutput::json(
-            grep_docs(
-                self.store.as_ref(),
-                &self.instance_id,
-                query.pattern,
-                query.path,
-                query.glob,
-                query.mode,
-                query.case_insensitive,
-                query.context,
-                query.max_results,
-            )
-            .await?,
+            grep_docs(self.store.as_ref(), &self.instance_id, &query).await?,
         ))
     }
 
@@ -1874,37 +1865,33 @@ fn clip_grep_line(line: &str, re: &regex::Regex, is_hit: bool, max_chars: usize)
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn grep_docs(
     store: &dyn BorrilStore,
     instance_id: &InstanceId,
-    pattern: &str,
-    raw_path: Option<&str>,
-    glob: Option<&str>,
-    mode: NotebookGrepMode,
-    case_insensitive: bool,
-    context: Option<usize>,
-    max_results: Option<usize>,
+    query: &NotebookGrep<'_>,
 ) -> Result<Value, ToolError> {
+    let (pattern, mode) = (query.pattern, query.mode);
     let re = RegexBuilder::new(pattern)
-        .case_insensitive(case_insensitive)
+        .case_insensitive(query.case_insensitive)
         .build()
         .map_err(|e| ToolError::model(format!("invalid regex '{pattern}': {e}")))?;
-    let prefix = normalize_prefix(raw_path)?;
+    let prefix = normalize_prefix(query.path)?;
     let entries = store
         .notebook_list(instance_id, prefix.as_deref())
         .await
         .map_err(store_err)?;
-    let limit = max_results
+    let limit = query
+        .max_results
         .unwrap_or(DEFAULT_GREP_RESULTS)
         .clamp(1, MAX_GREP_RESULTS);
-    let context = context.unwrap_or(0).min(MAX_GREP_CONTEXT);
+    let context = query.context.unwrap_or(0).min(MAX_GREP_CONTEXT);
     let mut results: Vec<String> = Vec::new();
     let mut matched_paths: Vec<String> = Vec::new();
+    let mut capped: Vec<String> = Vec::new();
     let mut truncated = false;
 
     for entry in entries {
-        if let Some(g) = glob
+        if let Some(g) = query.glob
             && !match_notebook_glob(g, &entry.path)
         {
             continue;
@@ -1943,11 +1930,16 @@ async fn grep_docs(
             }
             NotebookGrepMode::Content => {
                 matched_paths.push(doc.path.clone());
+                let kept = query.max_per_file.map_or(hits.len(), |max| max.max(1));
+                let end = hits.get(kept).copied().unwrap_or(lines.len());
+                if kept < hits.len() {
+                    capped.push(format!("{}:{}", doc.path, hits.len()));
+                }
                 let mut emit: BTreeMap<usize, bool> = BTreeMap::new();
-                for &idx in &hits {
+                for &idx in hits.iter().take(kept) {
                     let lo = idx.saturating_sub(context);
-                    let hi = (idx + context).min(lines.len().saturating_sub(1));
-                    for line_idx in lo..=hi {
+                    let hi = (idx + context + 1).min(end);
+                    for line_idx in lo..hi {
                         let is_hit = line_idx == idx;
                         emit.entry(line_idx)
                             .and_modify(|h| *h |= is_hit)
@@ -1977,6 +1969,9 @@ async fn grep_docs(
     });
     if matches!(mode, NotebookGrepMode::Content) && !matched_paths.is_empty() {
         out["paths"] = json!(matched_paths);
+    }
+    if !capped.is_empty() {
+        out["capped_files"] = json!(capped);
     }
     Ok(out)
 }
@@ -2111,6 +2106,25 @@ struct GrepArgs {
     /// Most results to return, at most 2000. Defaults to 250.
     #[serde(default)]
     max_results: Option<usize>,
+    /// Most matching lines to return from any one document in `content` mode. `capped_files`
+    /// names each document that has more, as `path:total`.
+    #[serde(default)]
+    max_per_file: Option<usize>,
+}
+
+impl GrepArgs {
+    fn query(&self) -> NotebookGrep<'_> {
+        NotebookGrep {
+            pattern: &self.pattern,
+            path: self.path.as_deref(),
+            glob: self.glob.as_deref(),
+            mode: self.output_mode,
+            case_insensitive: self.case_insensitive,
+            context: self.context,
+            max_results: self.max_results,
+            max_per_file: self.max_per_file,
+        }
+    }
 }
 
 /// List documents and virtual folders in the session notebook. Folders end in `/`.
@@ -2537,20 +2551,7 @@ pub(crate) fn notebook_tools(
             rt,
             tool_fn("grep", move |args: GrepArgs, cx: ToolCx| {
                 let store = s.clone();
-                async move {
-                    grep_docs(
-                        store.as_ref(),
-                        &cx.session,
-                        &args.pattern,
-                        args.path.as_deref(),
-                        args.glob.as_deref(),
-                        args.output_mode,
-                        args.case_insensitive,
-                        args.context,
-                        args.max_results,
-                    )
-                    .await
-                }
+                async move { grep_docs(store.as_ref(), &cx.session, &args.query()).await }
             })
             .read_only()
             .untrusted(),
@@ -2784,6 +2785,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn grep_caps_the_matches_of_one_document() {
+        let (store, id, cfg) = shared_notebook().await;
+        for (path, content) in [
+            ("a.log", "plain\nhit\nhit\nhit\n"),
+            ("b.md", "hit\nafter\n"),
+        ] {
+            write_doc(&store, &id, &cfg, path, content, false)
+                .await
+                .unwrap();
+        }
+        let handle = NotebookHandle::new(Arc::new(store), id, cfg);
+        let args: GrepArgs = serde_json::from_value(json!({
+            "pattern": "hit", "output_mode": "content", "context": 1, "max_per_file": 1
+        }))
+        .unwrap();
+        let found = handle.grep(args.query()).await.unwrap().content;
+        assert_eq!(
+            found["results"],
+            json!(["a.log-1-plain", "a.log:2:hit", "b.md:1:hit", "b.md-2-after"])
+        );
+        assert_eq!(found["capped_files"], json!(["a.log:3"]));
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `inspect` says why a session's stored messages don't run, in `blocked`, and how many wait, in `pending_messages` (`pendingMessages` in TypeScript). `daemon.stats` counts such sessions by agent and reason, and `borrild` logs a warning for each.
 - `borrild health --ready` exits 0 once the daemon can serve its agents: its stored work is recovered, an agent is registered, and no agent misses a tool or a gate. `daemon.stats` has the same answer in `ready` and `not_ready`.
 - Client tokens, each limited to one session: `session.client_token()` issues one and `session.revoke_client_tokens()` revokes them (`clientToken()` and `revokeClientTokens()` in TypeScript, `issue_client_token` in Rust). A token allows reading, sending or approving, expires after 15 minutes unless you say otherwise, and is stored only as a hash. No interface of `borrild` accepts one yet; a Rust host can check one with `client_grant`.
+- `max_per_file` on `grep`, for project files and the notebook, caps the matching lines of each file in `content` mode, so that one noisy file can't hide the matches in others. `capped_files` in the result names the files with more.
 
 ### Changed
 
@@ -22,6 +23,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `BorrilStore` in Rust has a new required method, `notebook_delete_if_rev`, and refuses notebook writes for a session that is being deleted. The conformance suite checks both.
 - Starting or resuming a subagent may take 30 minutes (`max_tool_timeout` in Rust) instead of the 30 seconds of an ordinary tool. A `tool_timeout` above `max_tool_timeout` now raises it.
 - A line that a command prints many times in a row is shown to the model once, followed by `[repeated N more times]`, in `bash` and `bash_output`.
+- `NotebookGrep` in Rust has a new field, `max_per_file`.
 
 ### Fixed
 
@@ -69,6 +71,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Python: requests held back by the daemon's limit on requests in flight are sent after a reconnect, as in TypeScript. They failed with "BorrilClient is not connected".
 - Command output that ends in a very long line shows both ends of that line instead of nothing, and is no longer cut inside a character.
 - An unfinished terminal escape sequence no longer hides the rest of a command's output.
+- `glob` returns the newest 1000 files instead of the first 1000 it found, and `grep` says when it skipped text files over 16 MiB.
 
 ## [0.4.1] - 2026-12-24
 

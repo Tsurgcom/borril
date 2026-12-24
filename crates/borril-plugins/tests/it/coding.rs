@@ -985,6 +985,144 @@ async fn bash_output_keeps_a_long_line_and_collapses_repeated_ones() {
 }
 
 #[tokio::test]
+async fn glob_returns_the_newest_files_when_it_cuts() {
+    let dir = TempDir::new();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let mut newest = Vec::new();
+    for n in 0..1100 {
+        let name = format!("a{n:04}.txt");
+        dir.put(&name, "");
+        if n % 10 == 0 {
+            newest.push(name);
+        } else {
+            std::fs::File::open(dir.proj().join(&name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("g", "glob", json!({ "pattern": "**/*.txt" }))]],
+    )
+    .await;
+    let found = ok(&run.requests, "g");
+    assert_eq!(found["truncated"], true);
+    let files = found["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1000);
+    let mut first: Vec<&str> = files[..newest.len()]
+        .iter()
+        .map(|file| file.as_str().unwrap())
+        .collect();
+    first.sort_unstable();
+    assert_eq!(first, newest);
+}
+
+#[tokio::test]
+async fn one_noisy_file_cannot_use_up_the_grep_results() {
+    let dir = TempDir::new();
+    dir.put("a.log", &"plain\nneedle\nneedle\n".repeat(200));
+    dir.put("b.rs", "before\nneedle here\nafter\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            (
+                "capped",
+                "grep",
+                json!({
+                    "pattern": "needle", "output_mode": "content",
+                    "max_results": 20, "max_per_file": 2
+                }),
+            ),
+            (
+                "context",
+                "grep",
+                json!({
+                    "pattern": "needle", "output_mode": "content",
+                    "context": 1, "max_per_file": 1
+                }),
+            ),
+            (
+                "exact",
+                "grep",
+                json!({
+                    "pattern": "needle", "path": "b.rs",
+                    "output_mode": "content", "max_per_file": 1
+                }),
+            ),
+        ]],
+    )
+    .await;
+    let capped = ok(&run.requests, "capped");
+    assert_eq!(
+        capped["results"],
+        json!(["a.log:2:needle", "a.log:3:needle", "b.rs:2:needle here"])
+    );
+    assert_eq!(capped["capped_files"], json!(["a.log:400"]));
+    assert_eq!(capped["truncated"], false);
+    let context = ok(&run.requests, "context");
+    assert_eq!(
+        context["results"],
+        json!([
+            "a.log-1-plain",
+            "a.log:2:needle",
+            "b.rs-1-before",
+            "b.rs:2:needle here",
+            "b.rs-3-after"
+        ])
+    );
+    let exact = ok(&run.requests, "exact");
+    assert!(exact.get("capped_files").is_none(), "{exact}");
+}
+
+#[tokio::test]
+async fn grep_says_which_files_were_too_large_to_search() {
+    let dir = TempDir::new();
+    dir.put("small.log", "needle\n");
+    dir.put("big.log", &"needle in a long log\n".repeat(900_000));
+    std::fs::File::create(dir.proj().join("big.bin"))
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("all", "grep", json!({ "pattern": "needle" })),
+            (
+                "one",
+                "grep",
+                json!({ "pattern": "needle", "path": "big.log" }),
+            ),
+            (
+                "none",
+                "grep",
+                json!({ "pattern": "needle", "path": "small.log" }),
+            ),
+        ]],
+    )
+    .await;
+    for id in ["all", "one"] {
+        let value = ok(&run.requests, id);
+        assert_eq!(value["skipped_large_files"], json!(["big.log"]), "{value}");
+        assert!(
+            value["skipped_large_files_note"]
+                .as_str()
+                .unwrap()
+                .contains("16 MiB"),
+            "{value}"
+        );
+    }
+    let none = ok(&run.requests, "none");
+    assert!(none.get("skipped_large_files").is_none(), "{none}");
+}
+
+#[tokio::test]
 async fn children_of_a_finished_background_command_are_stopped() {
     let dir = TempDir::new();
     let run = run(

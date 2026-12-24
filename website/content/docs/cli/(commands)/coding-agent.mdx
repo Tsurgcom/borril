@@ -110,8 +110,8 @@ A one-turn run, such as `-m`, does not attach. It fails at once while another pr
 | `edit_lines` | Replace or delete a 1-based line range guarded by `rev` without repeating existing code. |
 | `multi_edit` | Make several exact-text replacements in one file, all or nothing. |
 | `multi_edit_lines` | Replace or delete several non-overlapping 1-based line ranges against one `rev`, all or nothing. |
-| `glob` | Find files by name pattern (pass `include_ignored: true` to search ignored directories). |
-| `grep` | Search file contents with a regular expression (supports `include_ignored: true`). |
+| `glob` | Find files by name pattern, the 1000 newest first (pass `include_ignored: true` to search ignored directories). |
+| `grep` | Search file contents with a regular expression (supports `include_ignored: true`, and `max_per_file` to cap the matches shown from one file). Names text files over 16 MiB, which it skips. |
 | `list` | List a directory (supports `include_ignored: true`). |
 | `bash` | Run a command in the project root, in the foreground or the background. |
 | `bash_output`, `bash_stop` | Read from or stop a background command. |

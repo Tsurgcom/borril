@@ -7,6 +7,8 @@ use regex::RegexBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -15,6 +17,8 @@ const MAX_GREP_RESULTS: usize = 2000;
 const MAX_MATCH_LINE_CHARS: usize = 500;
 const MAX_CONTEXT: usize = 10;
 const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_NAMED_FILES: usize = 20;
+const SNIFFED_BYTES: u64 = 8192;
 
 pub(crate) fn walker(base: &Path, include_ignored: bool) -> WalkBuilder {
     let mut builder = WalkBuilder::new(base);
@@ -90,7 +94,6 @@ pub(crate) fn glob(
     }
     let glob = matcher(pattern)?;
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
-    let mut truncated = false;
     for entry in walker(base, include_ignored).build() {
         let Ok(entry) = entry else { continue };
         if !entry
@@ -102,10 +105,6 @@ pub(crate) fn glob(
         if !glob_matches(&glob, base, entry.path()) {
             continue;
         }
-        if found.len() >= MAX_ENTRIES {
-            truncated = true;
-            break;
-        }
         let modified = entry
             .metadata()
             .ok()
@@ -114,6 +113,8 @@ pub(crate) fn glob(
         found.push((modified, entry.into_path()));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let truncated = found.len() > MAX_ENTRIES;
+    found.truncate(MAX_ENTRIES);
     let files: Vec<String> = found.iter().map(|(_, p)| project.show(p)).collect();
     let mut result = json!({ "files": files, "truncated": truncated });
     if found.is_empty() && !include_ignored {
@@ -173,8 +174,16 @@ pub(crate) struct GrepQuery<'a> {
     pub(crate) include_ignored: bool,
     pub(crate) context: usize,
     pub(crate) max_results: Option<usize>,
+    pub(crate) max_per_file: Option<usize>,
     pub(crate) access: &'a (dyn Fn(&Path) -> Access + Sync),
     pub(crate) known: &'a [String],
+}
+
+fn text_file(path: &Path) -> bool {
+    let mut start = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(SNIFFED_BYTES).read_to_end(&mut start))
+        .is_ok_and(|_| !looks_binary(&start))
 }
 
 pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, ToolError> {
@@ -214,6 +223,8 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     let mut truncated = false;
     let mut matched_files = 0usize;
     let mut skipped = 0usize;
+    let mut too_large: Vec<PathBuf> = Vec::new();
+    let mut capped: Vec<String> = Vec::new();
     'files: for file in files {
         let access = (query.access)(&file);
         if access == Access::Skipped {
@@ -224,6 +235,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             continue;
         };
         if meta.len() > MAX_GREP_FILE_BYTES {
+            if text_file(&file) {
+                too_large.push(file);
+            }
             continue;
         }
         let Ok(bytes) = std::fs::read(&file) else {
@@ -254,10 +268,15 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             OutputMode::Count => results.push(format!("{shown}:{}", hits.len())),
             OutputMode::Content => {
                 paths.push(shown.clone());
+                let kept = query.max_per_file.map_or(hits.len(), |max| max.max(1));
+                let end = hits.get(kept).copied().unwrap_or(lines.len());
+                if kept < hits.len() {
+                    capped.push(format!("{shown}:{}", hits.len()));
+                }
                 let mut printed_to = 0usize;
-                for &hit in &hits {
+                for &hit in hits.iter().take(kept) {
                     let from = hit.saturating_sub(context).max(printed_to);
-                    let to = (hit + context + 1).min(lines.len());
+                    let to = (hit + context + 1).min(end);
                     if from > printed_to && printed_to > 0 && context > 0 {
                         if results.len() >= limit {
                             truncated = true;
@@ -302,8 +321,27 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     if query.mode == OutputMode::Content && !paths.is_empty() {
         out["paths"] = json!(paths);
     }
+    if !capped.is_empty() {
+        out["capped_files"] = json!(capped);
+    }
     if skipped > 0 {
         out["skipped_protected_files"] = json!(skipped);
+    }
+    if !too_large.is_empty() {
+        let named: Vec<String> = too_large
+            .iter()
+            .take(MAX_NAMED_FILES)
+            .map(|file| project.show(file))
+            .collect();
+        out["skipped_large_files"] = json!(named);
+        out["skipped_large_files_note"] = json!(format!(
+            "{} not searched, being over {} MiB; search with bash instead.",
+            match too_large.len() {
+                1 => "1 file was".to_string(),
+                n => format!("{n} files were"),
+            },
+            MAX_GREP_FILE_BYTES >> 20
+        ));
     }
     if results.is_empty() && searched_files == 0 && !query.include_ignored && base.is_dir() {
         let probe_root = query
