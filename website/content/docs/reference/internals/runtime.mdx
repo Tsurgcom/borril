@@ -95,7 +95,7 @@ When the kernel emits `ExecuteToolBatch`, the actor runs each call with an `Acto
 - the template generation;
 - whether the call runs in plan mode, and whether a person approved it.
 
-Calls that the kernel classified as parallel run together, and exclusive calls run alone. Each call's timeout is the tool's own declared timeout if it has one, else `RuntimeConfig::tool_timeout`, never above `max_tool_timeout`.
+Calls that the kernel classified as parallel run together, and exclusive calls run alone. A call may run for `RuntimeConfig::tool_timeout`, or for the timeout its tool declares, which is capped at the longer of `max_tool_timeout` and `tool_timeout`. The tools that start and resume a subagent declare the longest there is.
 
 Every result passes through the runtime's output hygiene before the kernel, the store or any event sees it. That is where credentials are masked and oversized output is spilled to an artifact (see [Permissions and safety](/docs/reference/internals/permissions-and-safety#credential-masking)).
 

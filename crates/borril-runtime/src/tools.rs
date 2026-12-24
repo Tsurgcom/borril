@@ -43,7 +43,8 @@ pub trait ToolHandler: Send + Sync {
     /// [`tool_timeout`](crate::RuntimeBuilder::tool_timeout).
     ///
     /// The runtime caps a declared limit at its
-    /// [`max_tool_timeout`](crate::RuntimeBuilder::max_tool_timeout).
+    /// [`max_tool_timeout`](crate::RuntimeBuilder::max_tool_timeout), or at its `tool_timeout`
+    /// when that is longer.
     fn timeout(&self) -> Option<Duration> {
         None
     }
@@ -78,7 +79,7 @@ pub(crate) fn call_timeout(
 ) -> Duration {
     handler
         .timeout()
-        .map_or(default, |declared| declared.min(max))
+        .map_or(default, |declared| declared.min(max.max(default)))
 }
 
 #[async_trait]
@@ -550,6 +551,10 @@ impl ToolHandler for BorrilSpawnSubagentHandler {
                 message: e.to_string(),
             },
         }
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::MAX)
     }
 }
 

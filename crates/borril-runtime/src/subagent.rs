@@ -3493,4 +3493,8 @@ impl ToolHandler for SubagentToolHandler {
             }
         }
     }
+
+    fn timeout(&self) -> Option<Duration> {
+        matches!(self.op, SubagentOp::Resume).then_some(Duration::MAX)
+    }
 }

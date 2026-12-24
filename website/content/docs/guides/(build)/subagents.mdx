@@ -172,7 +172,7 @@ It needs at least one entry in `subagents`, or registration fails.
 | `max_concurrent_subagents`: subagents running at once under one session | 8 in development, 3 in production. |
 
 - `max_turn_spend_usd` and `max_turn_model_calls` count the whole tree: the turn, its subagents and theirs. A turn that reached its spending limit can't start or resume a subagent.
-- A spawn waits within the per-call tool timeout. A subagent still running when it expires is stopped, and the parent gets its ID to resume it.
+- Starting or resuming a subagent may take 30 minutes, however short the timeout of other tools is.<Language only="rust"> `max_tool_timeout` on the builder changes that.</Language> A subagent still running then is stopped, and the parent gets its ID to resume it.
 
 [Production](/docs/guides/production) lists every limit with its default.
 

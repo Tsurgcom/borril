@@ -20,15 +20,13 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Rust: `ToolBatchOptions` has two new public fields, `started` and `fatal_ends_turn`, and `run_instance_actor` is no longer public; start agents through `BorrilRuntime`. If you drive `borril-kernel` yourself, handle `Effect::StopToolBatch` and answer it with `KernelEvent::CallsStopped`.
 - What `read` and `grep` return from a notebook, and `read_file` from a sandbox, is marked untrusted, as project files already were.
 - `BorrilStore` in Rust has a new required method, `notebook_delete_if_rev`, and refuses notebook writes for a session that is being deleted. The conformance suite checks both.
+- Starting or resuming a subagent may take 30 minutes (`max_tool_timeout` in Rust) instead of the 30 seconds of an ordinary tool. A `tool_timeout` above `max_tool_timeout` now raises it.
 
 ### Fixed
 
 - Agents and subagents that write to one notebook document at the same time no longer overwrite each other's text. A document that changes while it is being moved is kept.
 - A notebook upload or write that is still under way when its session is deleted no longer survives the deletion.
 - Notebook text with a NUL character is refused with an error instead of failing the turn on PostgreSQL, and a message sent to a running turn may contain one.
-
-### Fixed
-
 - provider-soup passes on the status of an error that a provider sends inside a successful answer, such as 401, instead of 502, which clients retry. An empty `error` beside an answer no longer counts as one.
 - provider-soup no longer asks for the same page of a model list again and again when a provider ignores the page it was asked for.
 - A `borril-eval` run record holds the whole history of a long run, instead of its first 500 entries.

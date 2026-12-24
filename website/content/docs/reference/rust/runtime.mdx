@@ -110,7 +110,7 @@ When exactly one provider is registered, an agent may name its model without a p
 | Method | Default | Does |
 | --- | --- | --- |
 | `tool_timeout(Duration)` | 30 s | Longest a tool runs when it declares no timeout. |
-| `max_tool_timeout(Duration)` | 30 min | Cap on a timeout a tool declares itself. |
+| `max_tool_timeout(Duration)` | 30 min | Cap on a timeout a tool declares itself, and the longest a call that starts or resumes a subagent runs. A longer `tool_timeout` raises it. |
 | `hook_timeout(Duration)` | 10 s | Longest a hook runs. |
 | `hitl_timeout(Duration)` | 300 s | Longest the runtime waits on a host callback for a person's answer. |
 | `max_tool_error_bytes(usize)` | 16 KiB | Longest tool error the model sees. At least 256. |

@@ -14,7 +14,7 @@ The text is original, written from patterns in Codex, OpenCode, Pi, Gemini CLI a
 
 ## A tool may declare its own timeout
 
-**Decision.** Every tool call is bounded by the runtime's tool timeout. A tool may declare a longer or shorter limit of its own, which the runtime enforces instead, capped by a host maximum configured on the runtime. A wire host tool declares its wall-clock ceiling.
+**Decision.** Every tool call is bounded by the runtime's tool timeout. A tool may declare a longer or shorter limit of its own, which the runtime enforces instead, capped by a host maximum configured on the runtime. A tool timeout longer than that maximum raises it. A wire host tool declares its wall-clock ceiling.
 
 **Why.** One runtime-wide value either cuts a long build or test short or leaves a hung lookup running for minutes. The tool knows how long its work can take, and the host maximum keeps a tool from holding a turn indefinitely.
 

@@ -1099,6 +1099,7 @@ async fn delegating_runtime(
     let rt = BorrilRuntime::builder()
         .provider(router)
         .tool_timeout(tool_timeout)
+        .max_tool_timeout(tool_timeout)
         .tool(Probe { runs: probes })
         .tool(Gate { entered })
         .agent(
@@ -1211,8 +1212,97 @@ async fn cancelling_the_parent_turn_stops_the_subagent_with_its_work() {
     rt.shutdown().await;
 }
 
+struct Nap;
+
+#[async_trait]
+impl Tool for Nap {
+    type Args = EmptyArgs;
+    fn name(&self) -> &str {
+        "nap"
+    }
+    fn description(&self) -> &str {
+        "Takes a while."
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(5))
+    }
+    async fn call(&self, _: EmptyArgs, _: ToolCx) -> Result<ToolOutput, ToolError> {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        Ok(ToolOutput::text("rested"))
+    }
+}
+
+fn napping_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request);
+    if request.layer1_persona == "HELPER" {
+        return match result {
+            None => call("c_nap", "nap", json!({})),
+            Some((id, _)) if id == "c_nap" && last_user_mentions(request, "again") => {
+                text("helper done again")
+            }
+            Some(_) => text("helper done"),
+        };
+    }
+    match result {
+        None => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "rest"}),
+        ),
+        Some((id, value)) if id == "c_spawn" => call(
+            "c_resume",
+            "resume_subagent",
+            json!({
+                "subagent_id": borril_kernel::unmark_untrusted(&value)["subagent_id"],
+                "message": "again"
+            }),
+        ),
+        Some(_) => text("boss done"),
+    }
+}
+
 #[tokio::test]
-async fn a_subagent_that_outlives_the_tool_timeout_is_stopped_and_reported() {
+async fn a_subagent_may_run_longer_than_the_default_tool_timeout() {
+    let router = Router::new(napping_script);
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .tool_timeout(Duration::from_millis(300))
+        .tool(Nap)
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"])
+                .manage_subagents(true),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["nap"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    allow_spawns(&rt, &["boss"]);
+    let session = rt.session("boss", "alice");
+    tokio::time::timeout(Duration::from_secs(20), session.run("delegate"))
+        .await
+        .unwrap()
+        .unwrap();
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    for id in ["c_spawn", "c_resume"] {
+        let result = result_for(&boss, id).unwrap();
+        assert_eq!(result["status"], json!("completed"), "{id}: {result}");
+    }
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_subagent_that_outlives_the_longest_tool_timeout_is_stopped_and_reported() {
     let router = Router::new(delegating_script);
     let (entered_tx, _entered_rx) = mpsc::unbounded_channel();
     let rt = delegating_runtime(

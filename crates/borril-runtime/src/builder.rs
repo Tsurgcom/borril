@@ -232,7 +232,8 @@ impl RuntimeBuilder {
     ///
     /// A tool without its own timeout runs for at most [`tool_timeout`](Self::tool_timeout).
     /// A tool that declares one, such as a shell whose commands may run for minutes, runs
-    /// for its declared time, capped at this.
+    /// for its declared time, capped at this. Starting or resuming a subagent may take all of
+    /// it. A longer `tool_timeout` raises this limit to match.
     pub fn max_tool_timeout(mut self, timeout: Duration) -> Self {
         self.config.max_tool_timeout = timeout;
         self
