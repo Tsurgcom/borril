@@ -257,7 +257,10 @@ impl RuntimeInner {
                 )
                 .await
             {
-                Ok(tree) => return Ok(tree),
+                Ok(tree) => {
+                    self.client_tokens_revoked.send_replace(());
+                    return Ok(tree);
+                }
                 Err(StoreError::AlreadyLeased { .. })
                     if wait_for_lease && tokio::time::Instant::now() < deadline =>
                 {

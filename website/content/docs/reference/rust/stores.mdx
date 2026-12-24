@@ -198,4 +198,4 @@ All fields are public, and `Default` removes nothing.
 
 ### `GcStats`
 
-What `gc` removed: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted` and `schedules_deleted`, each a `u64`.
+What `gc` removed: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted`, `schedules_deleted` and `client_tokens_deleted`, each a `u64`. Expired client tokens are removed whatever the policy says.

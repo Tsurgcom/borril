@@ -310,6 +310,14 @@ async fn the_upgraded_fixture_still_works(store: Arc<dyn BorrilStore>) {
     let recalled = rt.vault_recall(&alice_id, "milk", 5).await.unwrap();
     assert_eq!(recalled.len(), 1);
     assert_eq!(recalled[0].content, "alice likes oat milk");
+    let issued = rt
+        .issue_client_token(&alice_id, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rt.client_grant(&issued.token).await.unwrap(),
+        Some(issued.grant)
+    );
 
     let bob = rt
         .session("assistant", "bob")

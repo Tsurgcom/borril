@@ -22,8 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "instances",
+    "client_tokens",
     "frame_entries",
     "mailbox",
     "durable_events",
@@ -817,7 +818,7 @@ async fn an_export_written_before_notebooks_were_exported_still_reads() {
     let session = rt.session("notes", "ada");
     session.run("hi").await.unwrap();
     let mut export = serde_json::to_value(session.export().await.unwrap().unwrap()).unwrap();
-    for added in ["notebook", "pending_steers"] {
+    for added in ["notebook", "pending_steers", "client_tokens"] {
         assert!(export.as_object_mut().unwrap().remove(added).is_some());
     }
     for added in ["permission_mode", "model_override"] {
@@ -972,6 +973,13 @@ async fn a_new_session_of_an_agent_being_deleted_is_refused_until_the_deletion_e
     let refused = rt
         .session("notes", "newcomer")
         .notebook_put("plan.md", "plans", false)
+        .await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::Deleting(id)) if id == "notes:newcomer"),
+        "{refused:?}"
+    );
+    let refused = rt
+        .issue_client_token(&InstanceId::new("notes", "newcomer"), Default::default())
         .await;
     assert!(
         matches!(&refused, Err(RuntimeError::Deleting(id)) if id == "notes:newcomer"),
@@ -1440,6 +1448,47 @@ impl BorrilStore for LaggingStore {
     ) -> Result<(), borril_runtime::store::StoreError> {
         self.inner
             .put_tool_receipt_fenced(instance_id, expected_fence, receipt)
+            .await
+    }
+
+    async fn insert_client_token(
+        &self,
+        token: &borril_runtime::StoredClientToken,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.insert_client_token(token).await
+    }
+
+    async fn client_token(
+        &self,
+        token_id: &str,
+    ) -> Result<Option<borril_runtime::StoredClientToken>, borril_runtime::store::StoreError> {
+        self.inner.client_token(token_id).await
+    }
+
+    async fn live_client_tokens(
+        &self,
+        token_ids: &[String],
+        now_ms: u64,
+    ) -> Result<Vec<String>, borril_runtime::store::StoreError> {
+        self.inner.live_client_tokens(token_ids, now_ms).await
+    }
+
+    async fn list_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Vec<borril_runtime::ClientGrant>, borril_runtime::store::StoreError> {
+        self.inner.list_client_tokens(instance_id, now_ms).await
+    }
+
+    async fn revoke_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        token_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<u64, borril_runtime::store::StoreError> {
+        self.inner
+            .revoke_client_tokens(instance_id, token_id, now_ms)
             .await
     }
 

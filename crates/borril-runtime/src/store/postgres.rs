@@ -18,10 +18,20 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 
 use self::conn::{Pool, map_pg_err};
 pub(super) use super::shared::{
-    INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
-    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn,
+    LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
+    NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION,
+    SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER,
+    answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
+    client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row,
+    interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire,
+    notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override,
+    parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle,
+    resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row,
+    summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
+use crate::client_token::{ClientGrant, StoredClientToken};
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
@@ -3960,8 +3970,141 @@ impl BorrilStore for PostgresStore {
         for (counter, sql, vals) in jobs {
             *counter = tx.execute(&sql, &params(&vals)).await.map_err(map_pg_err)?;
         }
+        stats.client_tokens_deleted = tx
+            .execute(
+                "DELETE FROM client_tokens
+                 WHERE expires_at_ms <= $1 AND ($2::text IS NULL OR instance_id = $2)",
+                &[&(crate::time::now_epoch_ms() as i64), &policy.instance_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
         self.pool.commit(tx).await?;
         Ok(stats)
+    }
+
+    async fn insert_client_token(&self, token: &StoredClientToken) -> Result<bool, StoreError> {
+        let grant = &token.grant;
+        let id_str = grant.instance_id.canonical();
+        let host_truth = grant
+            .host_truth
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        if erasure::being_deleted(&tx, &id_str).await? {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM client_tokens WHERE token_id IN (
+                 SELECT token_id FROM client_tokens WHERE expires_at_ms <= $1
+                 ORDER BY expires_at_ms LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            &[
+                &(grant.created_at_ms as i64),
+                &EXPIRED_CLIENT_TOKENS_PER_INSERT,
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        tx.execute(
+            "INSERT INTO client_tokens
+             (token_id, secret_sha256, instance_id, principal, allow_json, show_json,
+              host_truth_json, created_at_ms, expires_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            &[
+                &grant.token_id,
+                &token.secret_sha256,
+                &id_str,
+                &grant.principal,
+                &serde_json::to_string(&grant.allow)?,
+                &serde_json::to_string(&grant.show)?,
+                &host_truth,
+                &(grant.created_at_ms as i64),
+                &(grant.expires_at_ms as i64),
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        self.pool.commit(tx).await?;
+        Ok(true)
+    }
+
+    async fn client_token(&self, token_id: &str) -> Result<Option<StoredClientToken>, StoreError> {
+        let client = self.pool.get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {CLIENT_TOKEN_COLUMNS}, secret_sha256 FROM client_tokens
+                     WHERE token_id = $1"
+                ),
+                &[&token_id],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .map(|row| {
+                Ok(StoredClientToken {
+                    grant: client_grant_from_row(&row)?,
+                    secret_sha256: row.text(8)?,
+                })
+            })
+            .transpose()
+    }
+
+    async fn live_client_tokens(
+        &self,
+        token_ids: &[String],
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT token_id FROM client_tokens
+                 WHERE token_id = ANY($1) AND expires_at_ms > $2",
+                &[&token_ids, &(now_ms as i64)],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    async fn list_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Vec<ClientGrant>, StoreError> {
+        let client = self.pool.get().await?;
+        client
+            .query(
+                &format!(
+                    "SELECT {CLIENT_TOKEN_COLUMNS} FROM client_tokens
+                     WHERE instance_id = $1 AND expires_at_ms > $2
+                     ORDER BY created_at_ms ASC, token_id ASC"
+                ),
+                &[&instance_id.canonical(), &(now_ms as i64)],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .iter()
+            .map(client_grant_from_row)
+            .collect()
+    }
+
+    async fn revoke_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        token_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "DELETE FROM client_tokens
+                 WHERE instance_id = $1 AND expires_at_ms > $2
+                   AND ($3::text IS NULL OR token_id = $3)",
+                &[&instance_id.canonical(), &(now_ms as i64), &token_id],
+            )
+            .await
+            .map_err(map_pg_err)
     }
 
     async fn notebook_get(

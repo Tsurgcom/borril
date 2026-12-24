@@ -281,6 +281,19 @@ CREATE TABLE IF NOT EXISTS tool_receipts (
     created_at_ms BIGINT NOT NULL,
     PRIMARY KEY (instance_id, turn_id, call_id)
 );
+CREATE TABLE IF NOT EXISTS client_tokens (
+    token_id        TEXT COLLATE "C" PRIMARY KEY,
+    secret_sha256   TEXT NOT NULL,
+    instance_id     TEXT COLLATE "C" NOT NULL,
+    principal       TEXT NOT NULL,
+    allow_json      TEXT NOT NULL,
+    show_json       TEXT NOT NULL,
+    host_truth_json TEXT,
+    created_at_ms   BIGINT NOT NULL,
+    expires_at_ms   BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_client_tokens_instance ON client_tokens (instance_id);
+CREATE INDEX IF NOT EXISTS idx_client_tokens_expiry ON client_tokens (expires_at_ms);
 "#;
 
 const SPEND_LEDGER_BACKFILL: &str = "INSERT INTO spend_ledger (key, at_ms, cost_microdollars)

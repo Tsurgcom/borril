@@ -642,6 +642,47 @@ impl BorrilStore for FaultyStore {
             .await
     }
 
+    async fn insert_client_token(
+        &self,
+        token: &borril_runtime::StoredClientToken,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.insert_client_token(token).await
+    }
+
+    async fn client_token(
+        &self,
+        token_id: &str,
+    ) -> Result<Option<borril_runtime::StoredClientToken>, borril_runtime::store::StoreError> {
+        self.inner.client_token(token_id).await
+    }
+
+    async fn live_client_tokens(
+        &self,
+        token_ids: &[String],
+        now_ms: u64,
+    ) -> Result<Vec<String>, borril_runtime::store::StoreError> {
+        self.inner.live_client_tokens(token_ids, now_ms).await
+    }
+
+    async fn list_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Vec<borril_runtime::ClientGrant>, borril_runtime::store::StoreError> {
+        self.inner.list_client_tokens(instance_id, now_ms).await
+    }
+
+    async fn revoke_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        token_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<u64, borril_runtime::store::StoreError> {
+        self.inner
+            .revoke_client_tokens(instance_id, token_id, now_ms)
+            .await
+    }
+
     async fn load_tool_receipts(
         &self,
         instance_id: &InstanceId,

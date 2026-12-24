@@ -11,6 +11,7 @@ pub(crate) use shared::{
     TRACE_PROACTIVE_CHECK, TRACE_REVIEW_CALL, TRACE_SUBAGENT_MODEL_CALL, TRACE_WEB_SEARCH_CALL,
 };
 
+use crate::client_token::{ClientGrant, StoredClientToken};
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, Limit, ModelRef,
@@ -236,6 +237,9 @@ pub struct GcStats {
     pub frame_entries_deleted: u64,
     #[serde(default)]
     pub schedules_deleted: u64,
+    /// Client tokens past their expiry, which every collection removes.
+    #[serde(default)]
+    pub client_tokens_deleted: u64,
 }
 
 pub const DEFAULT_MAILBOX_MAX_ATTEMPTS: u32 = 5;
@@ -905,6 +909,10 @@ pub struct InstanceExport {
     /// Receipts that calls of the running turn left, oldest first.
     #[serde(default)]
     pub tool_receipts: Vec<ToolReceipt>,
+    /// Client tokens issued for the session and not yet removed, oldest first, without anything
+    /// that opens the session.
+    #[serde(default)]
+    pub client_tokens: Vec<ClientGrant>,
     pub events: Vec<DurableEventRecord>,
     pub vault: Vec<VaultEntry>,
     /// Notebook documents with their content, in path order.
@@ -1357,7 +1365,62 @@ pub trait BorrilStore: Send + Sync {
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
+    /// Prunes the rows `policy` names, and client tokens past their expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
     async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, StoreError>;
+
+    /// Stores a client token, and returns `false` without storing it when its session is being
+    /// deleted. Removes some of the tokens that had expired when this one was created.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn insert_client_token(&self, token: &StoredClientToken) -> Result<bool, StoreError>;
+
+    /// Returns the client token with this ID, expired or not, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn client_token(&self, token_id: &str) -> Result<Option<StoredClientToken>, StoreError>;
+
+    /// Returns those of `token_ids` that are stored and expire after `now_ms`, in any order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn live_client_tokens(
+        &self,
+        token_ids: &[String],
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// Lists the session's client tokens that expire after `now_ms`, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn list_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Vec<ClientGrant>, StoreError>;
+
+    /// Removes the session's client tokens that expire after `now_ms`, or the one with
+    /// `token_id` if it is among them, and returns how many it removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn revoke_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        token_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<u64, StoreError>;
 
     #[allow(clippy::too_many_arguments)]
     async fn arm_idle_compaction_fenced(

@@ -12,11 +12,11 @@ use super::{
 };
 pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
 use crate::store::shared::{
-    ARTIFACT_COLUMNS, EXPORT_EVENT_COLUMNS, EXPORT_MESSAGE_COLUMNS, EXPORT_STATE_COLUMNS,
-    EXPORT_STEER_COLUMNS, FRAME_COLUMNS, NOTEBOOK_DOC_COLUMNS, RECEIPT_COLUMNS, VAULT_COLUMNS,
-    export_event_from_row, export_message_from_row, export_state_from_row, export_steer_from_row,
-    hidden_history_seqs, non_empty_export, notebook_doc_from_row, receipt_from_row,
-    vault_namespace,
+    ARTIFACT_COLUMNS, CLIENT_TOKEN_COLUMNS, EXPORT_EVENT_COLUMNS, EXPORT_MESSAGE_COLUMNS,
+    EXPORT_STATE_COLUMNS, EXPORT_STEER_COLUMNS, FRAME_COLUMNS, NOTEBOOK_DOC_COLUMNS,
+    RECEIPT_COLUMNS, VAULT_COLUMNS, client_grant_from_row, export_event_from_row,
+    export_message_from_row, export_state_from_row, export_steer_from_row, hidden_history_seqs,
+    non_empty_export, notebook_doc_from_row, receipt_from_row, vault_namespace,
 };
 use crate::store::{
     ExportedSubagent, InstanceDeletion, InstanceExport, StoreError, SubagentRecord,
@@ -28,6 +28,7 @@ const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
          UNION SELECT instance_id FROM schedules
          UNION SELECT instance_id FROM artifacts
          UNION SELECT instance_id FROM notebook_files
+         UNION SELECT instance_id FROM client_tokens
          UNION SELECT instance_id FROM durable_events
          UNION SELECT instance_id FROM traces
          UNION SELECT parent_id FROM subagents
@@ -43,6 +44,7 @@ const INSTANCES_OF_TEMPLATE: &str = "SELECT id FROM (SELECT DISTINCT u.id AS id 
          UNION SELECT instance_id FROM schedules
          UNION SELECT instance_id FROM artifacts
          UNION SELECT instance_id FROM notebook_files
+         UNION SELECT instance_id FROM client_tokens
          UNION SELECT instance_id FROM durable_events
          UNION SELECT instance_id FROM traces
          UNION SELECT instance_id FROM frame_entries
@@ -112,22 +114,36 @@ async fn lock_tree(tx: &Transaction<'_>, root: &str) -> Result<Vec<String>, Stor
     }
 }
 
-async fn lifecycle_for_write(tx: &Transaction<'_>, instance_id: &str) -> Result<bool, StoreError> {
-    let row = tx
+async fn lifecycle_for_write(
+    tx: &Transaction<'_>,
+    instance_id: &str,
+) -> Result<Option<String>, StoreError> {
+    Ok(tx
         .query_opt(
             "SELECT lifecycle FROM instances WHERE instance_id = $1 FOR SHARE",
             &[&instance_id],
         )
         .await
-        .map_err(map_pg_err)?;
-    Ok(row.is_some_and(|row| row.get::<_, &str>(0) != "deleting"))
+        .map_err(map_pg_err)?
+        .map(|row| row.get(0)))
 }
 
 pub(super) async fn instance_alive(
     tx: &Transaction<'_>,
     instance_id: &str,
 ) -> Result<bool, StoreError> {
-    lifecycle_for_write(tx, instance_id).await
+    Ok(lifecycle_for_write(tx, instance_id)
+        .await?
+        .is_some_and(|lifecycle| lifecycle != "deleting"))
+}
+
+pub(super) async fn being_deleted(
+    tx: &Transaction<'_>,
+    instance_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(lifecycle_for_write(tx, instance_id)
+        .await?
+        .is_some_and(|lifecycle| lifecycle == "deleting"))
 }
 
 pub(super) async fn turn_alive(
@@ -135,7 +151,7 @@ pub(super) async fn turn_alive(
     instance_id: &str,
     turn_id: &str,
 ) -> Result<bool, StoreError> {
-    if !lifecycle_for_write(tx, instance_id).await? {
+    if !instance_alive(tx, instance_id).await? {
         return Ok(false);
     }
     Ok(tx
@@ -186,6 +202,7 @@ pub(super) async fn begin_deletion(
                 OR EXISTS (SELECT 1 FROM schedules WHERE instance_id = $1)
                 OR EXISTS (SELECT 1 FROM artifacts WHERE instance_id = $1)
                 OR EXISTS (SELECT 1 FROM notebook_files WHERE instance_id = $1)
+                OR EXISTS (SELECT 1 FROM client_tokens WHERE instance_id = $1)
                 OR EXISTS (SELECT 1 FROM durable_events WHERE instance_id = $1)
                 OR EXISTS (SELECT 1 FROM traces WHERE instance_id = $1)
                 OR EXISTS (SELECT 1 FROM frame_entries WHERE instance_id = $1)
@@ -199,6 +216,12 @@ pub(super) async fn begin_deletion(
             &vault_namespace(&root),
             &lease_expires_at_ms,
         ],
+    )
+    .await
+    .map_err(map_pg_err)?;
+    tx.execute(
+        "DELETE FROM client_tokens WHERE instance_id = ANY($1)",
+        &[&ids],
     )
     .await
     .map_err(map_pg_err)?;
@@ -319,6 +342,7 @@ pub(super) async fn delete_instance(
         deletion.messages +=
             delete("DELETE FROM pending_steers WHERE instance_id = $1", id).await?;
         rows += delete("DELETE FROM tool_receipts WHERE instance_id = $1", id).await?;
+        rows += delete("DELETE FROM client_tokens WHERE instance_id = $1", id).await?;
         deletion.events += delete("DELETE FROM durable_events WHERE instance_id = $1", id).await?;
         deletion.artifacts += delete("DELETE FROM artifacts WHERE instance_id = $1", id).await?;
         deletion.notebook_documents +=
@@ -438,6 +462,16 @@ fn export_one<'a, C: GenericClient + Sync>(
                 ),
                 id,
                 export_steer_from_row,
+            )
+            .await?,
+            client_tokens: load(
+                client,
+                &format!(
+                    "SELECT {CLIENT_TOKEN_COLUMNS} FROM client_tokens
+                     WHERE instance_id = $1 ORDER BY created_at_ms ASC, token_id ASC"
+                ),
+                id,
+                client_grant_from_row,
             )
             .await?,
             tool_receipts: load(

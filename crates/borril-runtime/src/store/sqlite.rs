@@ -1,6 +1,7 @@
 mod erasure;
 mod group_commit;
 
+use crate::client_token::{ClientGrant, StoredClientToken};
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
@@ -27,8 +28,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
 pub(super) use super::shared::{
-    INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
-    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    CLIENT_TOKEN_COLUMNS, EXPIRED_CLIENT_TOKENS_PER_INSERT, INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, client_grant_from_row, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 
@@ -1078,7 +1078,22 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
                  trusted       INTEGER NOT NULL,
                  created_at_ms INTEGER NOT NULL,
                  PRIMARY KEY (instance_id, turn_id, call_id)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS client_tokens (
+                 token_id        TEXT PRIMARY KEY,
+                 secret_sha256   TEXT NOT NULL,
+                 instance_id     TEXT NOT NULL,
+                 principal       TEXT NOT NULL,
+                 allow_json      TEXT NOT NULL,
+                 show_json       TEXT NOT NULL,
+                 host_truth_json TEXT,
+                 created_at_ms   INTEGER NOT NULL,
+                 expires_at_ms   INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_client_tokens_instance
+                 ON client_tokens (instance_id);
+             CREATE INDEX IF NOT EXISTS idx_client_tokens_expiry
+                 ON client_tokens (expires_at_ms);",
         )
         .map_err(map_sql_err)?;
     }
@@ -5353,9 +5368,160 @@ impl BorrilStore for SqliteStore {
                     .execute(&sql, rusqlite::params_from_iter(vals))
                     .map_err(map_sql_err)? as u64;
             }
+            stats.client_tokens_deleted = tx
+                .execute(
+                    "DELETE FROM client_tokens
+                     WHERE expires_at_ms <= ?1 AND (?2 IS NULL OR instance_id = ?2)",
+                    params![crate::time::now_epoch_ms() as i64, p.instance_id],
+                )
+                .map_err(map_sql_err)? as u64;
 
             tx.commit().map_err(map_sql_err)?;
             Ok(stats)
+        })
+        .await
+    }
+
+    async fn insert_client_token(&self, token: &StoredClientToken) -> Result<bool, StoreError> {
+        let token = token.clone();
+        self.run_blocking(move |conn| {
+            let grant = &token.grant;
+            let id_str = grant.instance_id.canonical();
+            let host_truth = grant
+                .host_truth
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let deleting: bool = tx
+                .query_row_cached(
+                    "SELECT EXISTS (SELECT 1 FROM instances
+                                    WHERE instance_id = ?1 AND lifecycle = 'deleting')",
+                    params![id_str],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if deleting {
+                return Ok(false);
+            }
+            tx.execute_cached(
+                "DELETE FROM client_tokens WHERE token_id IN (
+                     SELECT token_id FROM client_tokens WHERE expires_at_ms <= ?1
+                     ORDER BY expires_at_ms LIMIT ?2)",
+                params![grant.created_at_ms as i64, EXPIRED_CLIENT_TOKENS_PER_INSERT],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute_cached(
+                "INSERT INTO client_tokens
+                 (token_id, secret_sha256, instance_id, principal, allow_json, show_json,
+                  host_truth_json, created_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    grant.token_id,
+                    token.secret_sha256,
+                    id_str,
+                    grant.principal,
+                    serde_json::to_string(&grant.allow)?,
+                    serde_json::to_string(&grant.show)?,
+                    host_truth,
+                    grant.created_at_ms as i64,
+                    grant.expires_at_ms as i64
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn client_token(&self, token_id: &str) -> Result<Option<StoredClientToken>, StoreError> {
+        let token_id = token_id.to_string();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {CLIENT_TOKEN_COLUMNS}, secret_sha256 FROM client_tokens
+                     WHERE token_id = ?1"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt.query(params![token_id]).map_err(map_sql_err)?;
+            decode_first(rows, |r| {
+                Ok(StoredClientToken {
+                    grant: client_grant_from_row(r)?,
+                    secret_sha256: r.text(8)?,
+                })
+            })
+        })
+        .await
+    }
+
+    async fn live_client_tokens(
+        &self,
+        token_ids: &[String],
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let token_ids = token_ids.to_vec();
+        self.run_blocking(move |conn| {
+            let mut live = Vec::with_capacity(token_ids.len());
+            for id in token_ids {
+                let is_live: bool = conn
+                    .query_row_cached(
+                        "SELECT EXISTS (SELECT 1 FROM client_tokens
+                                        WHERE token_id = ?1 AND expires_at_ms > ?2)",
+                        params![id, now_ms as i64],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                if is_live {
+                    live.push(id);
+                }
+            }
+            Ok(live)
+        })
+        .await
+    }
+
+    async fn list_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        now_ms: u64,
+    ) -> Result<Vec<ClientGrant>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {CLIENT_TOKEN_COLUMNS} FROM client_tokens
+                     WHERE instance_id = ?1 AND expires_at_ms > ?2
+                     ORDER BY created_at_ms ASC, token_id ASC"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query(params![id_str, now_ms as i64])
+                .map_err(map_sql_err)?;
+            decode_rows(rows, |r| client_grant_from_row(r))
+        })
+        .await
+    }
+
+    async fn revoke_client_tokens(
+        &self,
+        instance_id: &InstanceId,
+        token_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        let id_str = instance_id.canonical();
+        let token_id = token_id.map(String::from);
+        self.run_blocking(move |conn| {
+            Ok(conn
+                .execute_cached(
+                    "DELETE FROM client_tokens
+                     WHERE instance_id = ?1 AND expires_at_ms > ?2
+                       AND (?3 IS NULL OR token_id = ?3)",
+                    params![id_str, now_ms as i64, token_id],
+                )
+                .map_err(map_sql_err)? as u64)
         })
         .await
     }

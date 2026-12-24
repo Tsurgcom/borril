@@ -34,6 +34,7 @@ let deleted = runtime.delete_key("user-42").await?;
 | Traces: model, tokens and cost of every call | database | deletion, retention (never the last 24 hours) |
 | A user's spend over the last 24 hours: the key, the time and the cost of each call, nothing else | database | deletion of the user; older entries drop out as the user makes new calls |
 | A user's daily spend cap override | database | deletion of the user |
+| Client tokens: who holds one, what it allows and a hash of it, never the token | database | deletion; revoking one; expired ones go when new tokens are issued, or with `gc` |
 | Sandbox workspaces | sandbox directory | deletion |
 | File checkpoints of the coding plugin | next to the SQLite database, or `--coding-checkpoints DIR` | deletion |
 | OpenTelemetry spans | the `--otel-file` file, or your collector | your own rotation |
@@ -182,6 +183,7 @@ if let Some(export) = runtime.export_instance(&id).await? {
 ```
 
 - The export holds the session's state, full history, messages, events, memories, schedules, notebook documents, artifacts with their content and traces, and the same for each subagent, as JSON-serialisable data.
+- Client tokens are listed with what they allow. The tokens and their hashes are left out, so an export opens nothing.
 - Files a plugin keeps outside the store, such as a sandbox workspace, aren't included.
 - Export is per session. Repeat it for each agent that holds data for the user.
 
@@ -258,7 +260,7 @@ The daemon doesn't run retention on its own, and the wire protocol has no method
 | `prune_compacted_frames` | context entries already folded into a compaction summary |
 | `prune_finished_schedules` | completed and cancelled schedules |
 
-`gc` returns a `GcStats` with a count per kind: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted` and `schedules_deleted`. [Stores](/docs/reference/rust/stores) documents `RetentionPolicy` and `GcStats`.
+`gc` returns a `GcStats` with a count per kind: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted`, `schedules_deleted` and `client_tokens_deleted`. Every `gc` removes expired client tokens, whatever the policy says. [Stores](/docs/reference/rust/stores) documents `RetentionPolicy` and `GcStats`.
 
 ### Traces and spend
 

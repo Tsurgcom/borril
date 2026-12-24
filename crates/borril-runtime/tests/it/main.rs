@@ -1,5 +1,6 @@
 mod busy_messages;
 mod client_events;
+mod client_tokens;
 mod commands;
 mod crash_points;
 mod dialogs;

@@ -211,6 +211,13 @@ const TOKENS: &[Token] = &[
         upper_only: false,
     },
     Token {
+        prefix: "bct1_",
+        min: 40,
+        max: usize::MAX,
+        extra: "_",
+        upper_only: false,
+    },
+    Token {
         prefix: "npm_",
         min: 36,
         max: usize::MAX,
@@ -2496,6 +2503,10 @@ mod tests {
             ("rk_test_AbCdEfGhIjKlMnOpQrStUvWx", "***"),
             ("sk_live_51HqLyjWDarjtT1zdp7dcAbCdEf", "***"),
             ("key sk_live_4eC39HqLyjWDarjtT1zdp7dc", "key ***"),
+            (
+                "use bct1_0123456789abcdef0123456789abcdef_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.",
+                "use ***.",
+            ),
         ] {
             assert_eq!(mask_text(text), masked, "{text}");
         }
@@ -2506,6 +2517,7 @@ mod tests {
             "sk_live_0000000000000000",
             "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
             "sk-learn-is-a-python-library-name",
+            "bct1_0123456789abcdef0123456789abcdef",
             "AKIAABCDEFGHIJKLMNOP",
         ] {
             assert_eq!(mask_text(text), text, "{text}");

@@ -7,6 +7,7 @@ mod blocked;
 pub mod builder;
 pub mod builtins;
 mod checkpoints;
+mod client_token;
 pub mod commands;
 pub mod compaction;
 pub mod config_file;
@@ -71,6 +72,11 @@ pub use builder::RuntimeBuilder;
 pub use checkpoints::{
     CheckpointError, CheckpointInfo, CheckpointSide, CheckpointTarget, FileChange, FileChangeKind,
     FileCheckpoints, RestorePlan, RestoreRequest, SkipReason, SkippedPath,
+};
+pub use client_token::{
+    CLIENT_TOKEN_PREFIX, ClientDetail, ClientGrant, ClientPermission, ClientToken,
+    ClientTokenOptions, DEFAULT_CLIENT_TOKEN_TTL, MAX_CLIENT_HOST_TRUTH_BYTES,
+    MAX_CLIENT_TOKEN_TTL, MIN_CLIENT_TOKEN_TTL, StoredClientToken, client_token_id, same_digest,
 };
 pub use commands::{
     Command, CommandInfo, CommandKind, CommandOutcome, CommandSet, CommandSource, ParsedInput,

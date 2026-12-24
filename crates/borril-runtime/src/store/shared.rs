@@ -8,6 +8,7 @@ use borril_kernel::{
 use serde_json::Value;
 use std::borrow::Cow;
 
+use crate::client_token::ClientGrant;
 use crate::store::{
     ArtifactRecord, ArtifactSummary, DurableEventRecord, ExportedInstanceState, ExportedMessage,
     InstanceExport, MetricsGroup, MetricsSummary, NotebookDoc, NotebookEntry, NotebookWriter,
@@ -34,9 +35,10 @@ pub(crate) const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call'
 
 pub(crate) const LAST_MODEL_CALL_EVENTS: &str = "('model_call', 'proactive_check')";
 
-pub(crate) const INSTANCE_DATA_TABLES: [&str; 10] = [
+pub(crate) const INSTANCE_DATA_TABLES: [&str; 11] = [
     "pending_steers",
     "tool_receipts",
+    "client_tokens",
     "frame_entries",
     "mailbox",
     "durable_events",
@@ -128,6 +130,11 @@ pub(crate) const EXPORT_EVENT_COLUMNS: &str = "event_seq, turn_id, event_json, c
 pub(crate) const EXPORT_STEER_COLUMNS: &str = "seq, content, timestamp_ms";
 
 pub(crate) const RECEIPT_COLUMNS: &str = "turn_id, call_id, content_json, trusted, created_at_ms";
+
+pub(crate) const EXPIRED_CLIENT_TOKENS_PER_INSERT: i64 = 100;
+
+pub(crate) const CLIENT_TOKEN_COLUMNS: &str = "token_id, instance_id, principal, allow_json, \
+     show_json, host_truth_json, created_at_ms, expires_at_ms";
 
 pub(crate) const RECEIPT_TURN_ENDED: &str = "NOT EXISTS (
          SELECT 1 FROM mailbox m
@@ -373,6 +380,24 @@ pub(crate) fn receipt_from_row(row: &impl StoredRow) -> Result<ToolReceipt, Stor
     })
 }
 
+pub(crate) fn client_grant_from_row(row: &impl StoredRow) -> Result<ClientGrant, StoreError> {
+    let instance_id = row.text(1)?;
+    Ok(ClientGrant {
+        token_id: row.text(0)?,
+        instance_id: split_canonical(&instance_id)
+            .ok_or_else(|| StoreError::InvalidId(format!("invalid instance id '{instance_id}'")))?,
+        principal: row.text(2)?,
+        allow: row.json(3)?,
+        show: row.json(4)?,
+        host_truth: row
+            .opt_text(5)?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?,
+        created_at_ms: row.uint(6)?,
+        expires_at_ms: row.uint(7)?,
+    })
+}
+
 pub(crate) fn export_event_from_row(
     row: &impl StoredRow,
     instance_id: &str,
@@ -444,6 +469,7 @@ pub(crate) fn non_empty_export(export: InstanceExport) -> Option<InstanceExport>
         && export.messages.is_empty()
         && export.pending_steers.is_empty()
         && export.tool_receipts.is_empty()
+        && export.client_tokens.is_empty()
         && export.events.is_empty()
         && export.vault.is_empty()
         && export.notebook.is_empty()

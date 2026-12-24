@@ -18,6 +18,7 @@ use futures::FutureExt;
 use serde_json::json;
 
 use super::*;
+use crate::client_token::{ClientDetail, ClientPermission};
 
 /// Creates and reopens stores of one backend for [`run_conformance`].
 #[async_trait]
@@ -78,6 +79,8 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         schedules_rearm_and_count_uses_per_period,
         a_deleted_instance_leaves_nothing_behind,
         a_notebook_alone_is_enough_to_find_mark_and_delete_an_instance,
+        client_tokens_work_until_they_expire_or_are_revoked,
+        a_client_token_alone_is_enough_to_find_and_delete_an_instance,
         a_subagent_is_not_recorded_once_its_parent_is_deleted,
         instances_are_listed_per_template_with_subagents_of_other_templates,
         turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted,
@@ -353,9 +356,36 @@ fn receipt(turn_id: &str, call_id: &str, content: serde_json::Value) -> ToolRece
     }
 }
 
+const FAR_FUTURE_MS: u64 = 4_000_000_000_000;
+
+fn client_token(
+    token_id: &str,
+    instance_id: &InstanceId,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+) -> StoredClientToken {
+    StoredClientToken {
+        secret_sha256: format!("digest-of-{token_id}"),
+        grant: ClientGrant {
+            token_id: token_id.into(),
+            instance_id: instance_id.clone(),
+            principal: format!("user {}", instance_id.key),
+            allow: [ClientPermission::Read, ClientPermission::Approve].into(),
+            show: [ClientDetail::Tools].into(),
+            host_truth: Some(json!({ "plan": "pro" })),
+            created_at_ms,
+            expires_at_ms,
+        },
+    }
+}
+
 async fn assert_nothing_stored<S: BorrilStore + ?Sized>(store: &S, ids: &[InstanceId]) {
     for id in ids {
         let name = id.canonical();
+        assert!(
+            store.list_client_tokens(id, 0).await.unwrap().is_empty(),
+            "{name}"
+        );
         assert!(
             store.load_tool_receipts(id).await.unwrap().is_empty(),
             "{name}"
@@ -1283,6 +1313,168 @@ async fn a_notebook_alone_is_enough_to_find_mark_and_delete_an_instance<B: Confo
     assert_nothing_stored(&store, &[id]).await;
 }
 
+async fn client_tokens_work_until_they_expire_or_are_revoked<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let ada = InstanceId::new("assistant", "ada");
+    let bob = InstanceId::new("assistant", "bob");
+    let first = client_token("a1", &ada, 100, FAR_FUTURE_MS);
+    let mut second = client_token("a2", &ada, 200, 1_000);
+    second.grant.host_truth = None;
+    second.grant.show.clear();
+    let bobs = client_token("b1", &bob, 100, FAR_FUTURE_MS);
+    for token in [&second, &first, &bobs] {
+        assert!(store.insert_client_token(token).await.unwrap());
+    }
+    assert!(
+        store.insert_client_token(&first).await.is_err(),
+        "a token never replaces another"
+    );
+    assert!(!store.instance_exists(&ada).await.unwrap());
+
+    let store = restart(backend, store, location).await;
+    for token in [&first, &second, &bobs] {
+        assert_eq!(
+            store.client_token(&token.grant.token_id).await.unwrap(),
+            Some(token.clone())
+        );
+    }
+    assert_eq!(store.client_token("a%").await.unwrap(), None);
+    assert_eq!(
+        store.list_client_tokens(&ada, 999).await.unwrap(),
+        [first.grant.clone(), second.grant.clone()]
+    );
+    assert_eq!(
+        store.list_client_tokens(&ada, 1_000).await.unwrap(),
+        std::slice::from_ref(&first.grant),
+        "a token has expired at its expiry"
+    );
+    let ids: Vec<String> = ["a1", "a2", "b1", "none"].map(String::from).into();
+    let live = async |now_ms| -> BTreeSet<String> {
+        store
+            .live_client_tokens(&ids, now_ms)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(live(999).await, ["a1", "a2", "b1"].map(String::from).into());
+    assert_eq!(live(1_000).await, ["a1", "b1"].map(String::from).into());
+    assert!(store.live_client_tokens(&[], 1).await.unwrap().is_empty());
+
+    assert_eq!(
+        store
+            .revoke_client_tokens(&bob, Some("a1"), 300)
+            .await
+            .unwrap(),
+        0,
+        "a session can't revoke another's token"
+    );
+    assert_eq!(
+        store
+            .revoke_client_tokens(&ada, Some("a1"), 300)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.client_token("a1").await.unwrap(), None);
+    assert!(
+        store
+            .insert_client_token(&client_token("a3", &ada, 300, 2_000))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.revoke_client_tokens(&ada, None, 1_500).await.unwrap(),
+        1,
+        "an expired token doesn't count as revoked"
+    );
+    assert_eq!(live(300).await, ["a2", "b1"].map(String::from).into());
+
+    assert!(
+        store
+            .insert_client_token(&client_token("a4", &ada, 5_000, 6_000))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.client_token("a2").await.unwrap(),
+        None,
+        "a new token clears out expired ones"
+    );
+    assert!(
+        store
+            .insert_client_token(&client_token("b2", &bob, 5_000, 6_000))
+            .await
+            .unwrap()
+    );
+    let only_bob = RetentionPolicy {
+        instance_id: Some(bob.canonical()),
+        ..RetentionPolicy::default()
+    };
+    assert_eq!(store.gc(&only_bob).await.unwrap().client_tokens_deleted, 1);
+    assert!(store.client_token("a4").await.unwrap().is_some());
+    let everyone = RetentionPolicy::default();
+    assert_eq!(store.gc(&everyone).await.unwrap().client_tokens_deleted, 1);
+    assert_eq!(store.client_token("b1").await.unwrap(), Some(bobs));
+}
+
+async fn a_client_token_alone_is_enough_to_find_and_delete_an_instance<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "visitor");
+    let neighbour = InstanceId::new("assistant", "visitor:2");
+    let token = client_token("t1", &id, 1, FAR_FUTURE_MS);
+    let kept = client_token("t2", &neighbour, 1, FAR_FUTURE_MS);
+    for token in [&token, &kept] {
+        assert!(store.insert_client_token(token).await.unwrap());
+    }
+    let export = store.export_instance(&id, 7).await.unwrap().unwrap();
+    assert!(export.state.is_none());
+    assert_eq!(export.client_tokens, std::slice::from_ref(&token.grant));
+    let exported = serde_json::to_string(&export).unwrap();
+    assert!(exported.contains("t1") && !exported.contains(&token.secret_sha256));
+    assert_eq!(
+        store.instances_with_key("visitor").await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(
+        store.instances_with_template("assistant").await.unwrap(),
+        [id.clone(), neighbour.clone()]
+    );
+    store
+        .begin_deletion(&id, "boot", 60_000, 8, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.client_token("t1").await.unwrap(),
+        None,
+        "a token stops working when its session starts to be deleted"
+    );
+    let store = restart(backend, store, location).await;
+    assert_eq!(
+        store.pending_deletions("next-boot", 9, true).await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    let late = client_token("t3", &id, 9, FAR_FUTURE_MS);
+    assert!(
+        !store.insert_client_token(&late).await.unwrap(),
+        "no token is stored for a session being deleted"
+    );
+    let deletion = store.delete_instance(&id, "boot", 10).await.unwrap();
+    assert!(deletion.existed);
+    assert_nothing_stored(&store, std::slice::from_ref(&id)).await;
+    assert_eq!(store.client_token("t2").await.unwrap(), Some(kept));
+    assert!(store.insert_client_token(&late).await.unwrap());
+    let unmarked = store.delete_instance(&id, "boot", 11).await.unwrap();
+    assert!(unmarked.existed);
+    assert_nothing_stored(&store, &[id]).await;
+}
+
 async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
     backend: &B,
     store: B::Store,
@@ -1336,6 +1528,8 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
             )
             .await
             .unwrap();
+        let token = client_token(&instance.key, instance, 4, FAR_FUTURE_MS);
+        assert!(store.insert_client_token(&token).await.unwrap());
         store
             .release_lease_fenced(instance, lease.fence, "hibernated", 4)
             .await
@@ -1393,6 +1587,10 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
     assert_eq!(
         export.tool_receipts,
         [receipt("t2", "c1", json!({ "for": "erased" }))]
+    );
+    assert_eq!(
+        export.client_tokens,
+        [client_token("erased", &id, 4, FAR_FUTURE_MS).grant]
     );
     let state = export.state.as_ref().unwrap();
     assert_eq!(state.permission_mode, Some(PermissionMode::Plan));
@@ -1461,6 +1659,7 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
     assert_eq!(kept.history.len(), 1);
     assert_eq!(kept.vault.len(), 1);
     assert_eq!(kept.artifacts.len(), 1);
+    assert_eq!(kept.client_tokens.len(), 1);
     assert_eq!(
         store.events_since(&neighbour, 0, 10).await.unwrap().len(),
         1

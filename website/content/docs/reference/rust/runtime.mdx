@@ -219,6 +219,10 @@ These do at run time what the builder methods do at build: `register_provider`, 
 | `blocked(&id)`, `pending_messages(&id)`, `recovery_status()` | Why a session's stored messages can't run, how many wait, and all such sessions by agent and reason. |
 | `not_ready() -> Option<NotReady>` | Why the runtime can't serve its agents yet, or `None` when it can. With `maintenance = false` it stays `NotReady::Starting`. |
 | `delete_instance(&id)`, `delete_key(key)`, `delete_agent(name)`, `export_instance(&id)` | Erase or export a user's data. `delete_key` covers every agent; `delete_agent` covers every user of one agent and returns the deletions, one per session that had data. See [Data and privacy](/docs/guides/data-and-privacy). |
+| `issue_client_token(&id, ClientTokenOptions) -> ClientToken` | Issues a token that is limited to one session. The store keeps only its hash. By default it may read and send, and works for 15 minutes. |
+| `client_grant(token) -> Option<ClientGrant>` | What a token allows now, read from the store. `None` for an unknown, expired or revoked one. Check it for every request, and use only the grant's `instance_id`. |
+| `client_tokens(&id)`, `revoke_client_tokens(&id, token_id)` | List a session's working tokens, without the tokens themselves, or revoke one or all of them. |
+| `live_client_tokens(&ids)`, `client_token_revocations()` | For a server that holds connections open for tokens: which still work, and a signal when this runtime revokes some. |
 | `gc(&RetentionPolicy) -> GcStats` | Prunes old stored rows. See [Stores](/docs/reference/rust/stores#retentionpolicy). |
 | `daily_spend(key)`, `set_daily_spend_cap(key, cap)` | A user's spend over the last 24 hours, and a per-user cap. |
 | `instance_events(&id) -> InstanceEvents` | Every event of one instance, whatever started the work. `recv().await` or `into_stream()`. |

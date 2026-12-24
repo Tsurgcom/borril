@@ -32,7 +32,7 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
     ),
     (
         23,
-        "receipts of running tool calls, so recovery can tell that an interrupted call took effect",
+        "receipts of running tool calls, so recovery can tell that an interrupted call took effect, and client tokens, each of which lets one user's client reach one session",
     ),
 ];
 

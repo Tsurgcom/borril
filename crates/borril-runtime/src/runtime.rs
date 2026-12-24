@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{
     Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, Semaphore, broadcast, mpsc,
-    oneshot,
+    oneshot, watch,
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -382,6 +382,7 @@ pub(crate) struct RuntimeInner {
     recovery_cancel: CancellationToken,
     recovery_notify: Arc<Notify>,
     templates_changed: Notify,
+    pub(crate) client_tokens_revoked: watch::Sender<()>,
     recovery_pass: Mutex<()>,
     pub(crate) recovery_report: StdMutex<RecoveryReport>,
     pub(crate) providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
@@ -1574,6 +1575,7 @@ impl BorrilRuntime {
                     recovery_cancel: CancellationToken::new(),
                     recovery_notify: Arc::new(Notify::new()),
                     templates_changed: Notify::new(),
+                    client_tokens_revoked: watch::Sender::new(()),
                     recovery_pass: Mutex::new(()),
                     recovery_report: StdMutex::default(),
                     providers: RwLock::new(HashMap::new()),
