@@ -5,6 +5,7 @@ mod crash_points;
 mod dialogs;
 mod disk_writes;
 mod durable_subagents;
+mod edited_calls;
 mod file_skills;
 mod fixes_and_builder_api;
 mod fn_tools;

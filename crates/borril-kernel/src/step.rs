@@ -15,7 +15,7 @@ use crate::frame::{
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::permissions::{
     Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, PLAN_MODE_REFUSAL,
-    PermissionMode, Recovery, decide,
+    PermissionMode, Recovery, carried_secret, decide,
 };
 use crate::rewind;
 use crate::state::{
@@ -30,6 +30,7 @@ use crate::types::{
     TemplateSpec, TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const MAX_COMPACTIONS_OVER_THRESHOLD: u8 = 4;
 
@@ -2543,6 +2544,15 @@ fn handle_tool_calls_reviewed(
         }) if *active_batch == batch_id => slots.clone(),
         _ => return Vec::new(),
     };
+    let edited = reviews.iter().find(|review| {
+        slots.iter().any(|slot| {
+            matches!(slot, ToolCallSlot::AwaitingResume { call, .. } if call.call_id == review.call_id)
+        })
+    });
+    if let Some(review) = edited {
+        let verdict = Some(review.verdict.clone());
+        return decide_edited_call(state, batch_id, slots, &review.call_id, verdict);
+    }
     decide_tool_calls(state, batch_id, slots, reviews)
 }
 
@@ -3554,6 +3564,7 @@ fn resume_suspended(
     let mut turn = TurnState::from_snapshot(&snapshot);
     turn.start_clock(now_ms);
     let mut resume_call: Option<ExecutableToolCall> = None;
+    let mut edited: Option<ExecutableToolCall> = None;
     let mut answered: Option<HostEvent> = None;
     let plan_mode = state.permissions.effective_mode() == PermissionMode::Plan;
 
@@ -3590,12 +3601,15 @@ fn resume_suspended(
                         edited_call.approved = true;
                         edited_call.approved_by_person = by_person;
                         edited_call.args_error = None;
+                        edited_call.reviewed = false;
                         edited_call.reviewed_args = None;
                         match resolve_call_policy(&state.template, &edited_call) {
                             Ok(resolved) => {
-                                resume_call =
-                                    Some(resolved.into_executable(&edited_call, plan_mode));
-                                *slot = ToolCallSlot::Running(edited_call);
+                                edited = Some(resolved.into_executable(&edited_call, plan_mode));
+                                *slot = ToolCallSlot::AwaitingResume {
+                                    call: edited_call,
+                                    interaction: snapshot.interaction.clone(),
+                                };
                             }
                             Err(msg) => *slot = bridge_error_slot(edited_call, msg),
                         }
@@ -3666,10 +3680,188 @@ fn resume_suspended(
             batch_id,
             calls: vec![exec_call],
         });
+    } else if let Some(call) = edited {
+        effects.extend(review_edited_call(state, batch_id, call));
     } else {
         effects.extend(try_settle_tool_batch(state, batch_id));
     }
     effects
+}
+
+fn review_edited_call(
+    state: &mut InstanceState,
+    batch_id: u64,
+    call: ExecutableToolCall,
+) -> Vec<Effect> {
+    let Some(turn) = state.active_turn.as_mut() else {
+        return Vec::new();
+    };
+    let TurnPhase::ExecutingTools { slots, .. } = &turn.phase else {
+        return Vec::new();
+    };
+    let slots = slots.clone();
+    if !state.permissions.review_calls {
+        return decide_edited_call(state, batch_id, slots, &call.call_id, None);
+    }
+    turn.activity_generation += 1;
+    turn.phase = TurnPhase::ReviewingToolCalls { batch_id, slots };
+    vec![Effect::ReviewToolCalls {
+        batch_id,
+        calls: vec![call],
+    }]
+}
+
+fn decide_edited_call(
+    state: &mut InstanceState,
+    batch_id: u64,
+    mut slots: Vec<ToolCallSlot>,
+    call_id: &str,
+    verdict: Option<HookVerdict>,
+) -> Vec<Effect> {
+    let Some(slot) = slots.iter_mut().find(|slot| slot.call_id() == call_id) else {
+        return Vec::new();
+    };
+    let ToolCallSlot::AwaitingResume { call, interaction } = slot.clone() else {
+        return Vec::new();
+    };
+    let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
+    let mut effects = Vec::new();
+    let mut runs = None;
+    *slot = match settle_edited_call(state, call, &interaction, verdict) {
+        Ok((call, executable)) => {
+            effects.push(Effect::EmitHostEvent(HostEvent::ToolStarted {
+                turn_id,
+                call_id: executable.call_id.clone(),
+                tool_name: executable.tool_name.clone(),
+                args: executable.args.clone(),
+            }));
+            runs = Some(executable);
+            ToolCallSlot::Running(call)
+        }
+        Err(slot) => {
+            if let ToolCallSlot::Settled(result) = &*slot {
+                effects.push(Effect::EmitHostEvent(HostEvent::ToolSettled {
+                    turn_id,
+                    call_id: result.call_id.clone(),
+                    tool_name: result.tool_name.clone(),
+                    result: result.content.clone(),
+                    is_error: true,
+                }));
+            }
+            *slot
+        }
+    };
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::ExecutingTools { batch_id, slots };
+    }
+    match runs {
+        Some(call) => effects.push(Effect::ExecuteToolBatch {
+            batch_id,
+            calls: vec![call],
+        }),
+        None => effects.extend(try_settle_tool_batch(state, batch_id)),
+    }
+    effects
+}
+
+fn settle_edited_call(
+    state: &InstanceState,
+    mut call: PendingToolCall,
+    answered: &PendingInteraction,
+    verdict: Option<HookVerdict>,
+) -> Result<(PendingToolCall, ExecutableToolCall), Box<ToolCallSlot>> {
+    let refuse = |call: &PendingToolCall, message: String| {
+        Err(Box::new(ToolCallSlot::Settled(ToolCallResult::error(
+            call,
+            json!({ "error": message }),
+            Some(DenialSource::Policy),
+        ))))
+    };
+    let ask = |mut call: PendingToolCall, mut interaction: PendingInteraction| {
+        call.approved = false;
+        call.approved_by_person = false;
+        interaction.interaction_id =
+            follow_up_id(&interaction.interaction_id, &answered.interaction_id);
+        Err(Box::new(ToolCallSlot::AwaitingResume { call, interaction }))
+    };
+    if let Some(verdict) = verdict {
+        call.reviewed = true;
+        match verdict {
+            HookVerdict::Allow => {}
+            HookVerdict::EditArgs { args } => {
+                let approved_args = resolve_call_policy(&state.template, &call).map(|r| r.args);
+                if approved_args.as_ref() != Ok(&args) {
+                    call.approved = false;
+                    call.approved_by_person = false;
+                }
+                call.reviewed_args = Some(args);
+            }
+            HookVerdict::Deny { reason } => return refuse(&call, reason),
+            HookVerdict::Suspend { interaction } => return ask(call, interaction),
+        }
+    }
+    let resolved = match resolve_call_policy(&state.template, &call) {
+        Ok(resolved) => resolved,
+        Err(msg) => return Err(Box::new(bridge_error_slot(call, msg))),
+    };
+    let known = state.template.tool(&resolved.name).is_some()
+        || state.permissions.tools.contains_key(&resolved.name);
+    let decision = decide(
+        &state.permissions,
+        &resolved.name,
+        &resolved.args,
+        known && resolved.concurrency.is_mutating(),
+        call.approved,
+    );
+    match &decision {
+        Decision::Deny(rule) => return refuse(&call, Decision::denial_message(rule)),
+        Decision::PlanRefused => return refuse(&call, PLAN_MODE_REFUSAL.into()),
+        _ => {}
+    }
+    if state.permissions.egress.contains(&resolved.name) {
+        let sources = carried_sources(&state.permissions.secrets, &resolved.args).join(" and ");
+        let named = answered
+            .payload
+            .get("secret_source")
+            .and_then(Value::as_str);
+        if !sources.is_empty() && !(call.approved && named == Some(sources.as_str())) {
+            let interaction =
+                secret_interaction(&call.call_id, &resolved.name, &resolved.args, &sources);
+            return ask(call, interaction);
+        }
+    }
+    match decision {
+        Decision::Run => {}
+        Decision::RunApproved => call.approved = true,
+        _ => {
+            let interaction = ask_interaction(&call.call_id, &resolved.name, &resolved.args);
+            return ask(call, interaction);
+        }
+    }
+    let plan_mode = state.permissions.effective_mode() == PermissionMode::Plan;
+    let executable = resolved.into_executable(&call, plan_mode);
+    Ok((call, executable))
+}
+
+fn follow_up_id(id: &str, answered: &str) -> String {
+    let nth = answered
+        .rsplit('_')
+        .next()
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| *n < u32::MAX)
+        .unwrap_or(1);
+    format!("{id}_{}", nth + 1)
+}
+
+fn carried_sources(secrets: &BTreeMap<String, String>, args: &Value) -> Vec<String> {
+    let mut unseen = secrets.clone();
+    let mut sources = Vec::new();
+    while let Some(source) = carried_secret(&unseen, args).map(str::to_string) {
+        unseen.retain(|_, other| *other != source);
+        sources.push(source);
+    }
+    sources
 }
 
 fn handle_port_gate_result(

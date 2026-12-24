@@ -2151,3 +2151,384 @@ fn background_memory_is_judged_in_auto_kept_in_allow_all_and_dropped_otherwise()
     );
     assert!(!serde_json::to_string(&request).unwrap().contains("IGNORE"));
 }
+
+fn email_rules(mode: PermissionMode, rules: &[&str]) -> InstanceState {
+    let mut state = instance(mode, true);
+    state
+        .permissions
+        .subjects
+        .insert("send_email".into(), RuleSubject::Value { arg: "to".into() });
+    for rule in rules {
+        state.permissions.rules.push(ScopedRule {
+            scope: RuleScope::Developer,
+            rule: rule.parse().unwrap(),
+        });
+    }
+    state
+}
+
+fn ask_about_email(state: &mut InstanceState) -> PendingInteraction {
+    let request = start(state, "t1", "Email Bob");
+    let effects = call_tools(state, request, &[("e1", "send_email")]);
+    let effects = persist_suspension(state, &effects);
+    match suspended_interaction(&effects) {
+        Some(interaction) => interaction,
+        None => {
+            let judged = judge_request(&effects);
+            let effects = send_verdict(state, &judged, verdict(JudgeVerdict::Escalate, true));
+            suspended_interaction(&effects).expect("a person is asked")
+        }
+    }
+}
+
+fn resume_with(
+    state: &mut InstanceState,
+    interaction_id: &str,
+    decision: ResumeDecision,
+    answerer: Answerer,
+) -> Vec<Effect> {
+    step(
+        state,
+        KernelEvent::HostResume {
+            interaction_id: interaction_id.into(),
+            decision,
+            now_ms: 3_000,
+            answerer,
+        },
+    )
+}
+
+fn edit_to(state: &mut InstanceState, interaction_id: &str, to: &str) -> Vec<Effect> {
+    resume_with(
+        state,
+        interaction_id,
+        ResumeDecision::Edit {
+            new_args: json!({ "to": to }),
+        },
+        Answerer::default(),
+    )
+}
+
+fn refusal(effects: &[Effect]) -> String {
+    let refused: Vec<String> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::EmitHostEvent(HostEvent::ToolSettled { result, .. }) => {
+                Some(result["error"].as_str().unwrap().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    refused[0].clone()
+}
+
+#[test]
+fn an_edited_call_is_decided_on_its_new_arguments_whoever_answers() {
+    let person = Answerer {
+        by: Some("terminal".into()),
+        principal: Some("alice".into()),
+        idempotency_key: None,
+    };
+    for answerer in [Answerer::default(), person] {
+        for (mode, rule, runs) in [
+            (PermissionMode::Ask, "send_email(carol)=allow", true),
+            (PermissionMode::Ask, "send_email(carol)=ask", true),
+            (PermissionMode::Ask, "send_email(carol)=deny", false),
+            (PermissionMode::Auto, "send_email(dave)=allow", true),
+            (PermissionMode::Auto, "send_email(carol)=deny", false),
+        ] {
+            let context = format!("{mode:?} {rule} {answerer:?}");
+            let mut state = email_rules(mode, &[rule]);
+            let asked = ask_about_email(&mut state);
+            let effects = resume_with(
+                &mut state,
+                &asked.interaction_id,
+                ResumeDecision::Edit {
+                    new_args: json!({ "to": "carol" }),
+                },
+                answerer.clone(),
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::PersistSuspension { .. })),
+                "nobody is asked again: {context}"
+            );
+            let ran = executed(&effects);
+            if runs {
+                assert_eq!(ran.len(), 1, "{context}");
+                assert_eq!(ran[0].args, json!({ "to": "carol" }), "{context}");
+                assert!(ran[0].approved && ran[0].approved_by_person, "{context}");
+            } else {
+                assert!(ran.is_empty(), "{context}");
+                assert!(refusal(&effects).contains(rule), "{context}");
+                let result = last_tool_result(&state, "e1");
+                assert_eq!(result.denial_source, Some(DenialSource::Policy));
+                model_request(&effects);
+            }
+        }
+    }
+}
+
+#[test]
+fn plan_mode_that_starts_while_a_call_waits_holds_when_it_is_edited() {
+    let mut state = email_rules(PermissionMode::Ask, &[]);
+    let asked = ask_about_email(&mut state);
+    state.permissions.mode = PermissionMode::Plan;
+    let effects = edit_to(&mut state, &asked.interaction_id, "carol");
+    assert!(executed(&effects).is_empty());
+    assert_eq!(refusal(&effects), PLAN_MODE_REFUSAL);
+}
+
+#[test]
+fn an_edit_that_sends_a_secret_nobody_named_is_asked_about_once() {
+    let mut state = email_rules(PermissionMode::Ask, &[]);
+    state.permissions.egress.insert("send_email".into());
+    for (value, source) in [("sk-live-111111", "A in .env"), ("sk-live-222222", "B")] {
+        state
+            .permissions
+            .secrets
+            .insert(value.into(), source.into());
+    }
+    let first = ask_about_email(&mut state);
+    let effects = edit_to(&mut state, &first.interaction_id, "sk-live-111111");
+    assert!(executed(&effects).is_empty());
+    let second = suspended_interaction(&persist_suspension(&mut state, &effects)).unwrap();
+    assert_eq!(second.payload["secret_source"], "A in .env");
+
+    let effects = edit_to(
+        &mut state,
+        &second.interaction_id,
+        "sk-live-111111 sk-live-222222",
+    );
+    let third = suspended_interaction(&persist_suspension(&mut state, &effects)).unwrap();
+    assert_ne!(third.interaction_id, second.interaction_id);
+    assert!(third.prompt.contains("A in .env and B"), "{}", third.prompt);
+    let stored = persisted_snapshot(&effects);
+    let mut state = rehydrate(&state, &stored);
+
+    let both = "sk-live-222222 sk-live-111111";
+    let effects = edit_to(&mut state, &third.interaction_id, both);
+    let ran = executed(&effects);
+    assert_eq!(ran.len(), 1, "every secret it carries was named");
+    assert_eq!(ran[0].args, json!({ "to": both }));
+}
+
+#[test]
+fn a_secret_a_hook_adds_to_an_edit_is_asked_about() {
+    let (mut state, id) = hooked(&[]);
+    state.permissions.egress.insert("send_email".into());
+    state
+        .permissions
+        .secrets
+        .insert("sk-live-111111".into(), "A in .env".into());
+    let effects = edit_to(&mut state, &id, "carol");
+    let effects = review(
+        &mut state,
+        &effects,
+        vec![(
+            "e1",
+            HookVerdict::EditArgs {
+                args: json!({ "to": "sk-live-111111" }),
+            },
+        )],
+    );
+    assert!(executed(&effects).is_empty());
+    let asked = suspended_interaction(&persist_suspension(&mut state, &effects)).unwrap();
+    assert_eq!(asked.payload["secret_source"], "A in .env");
+    let effects = resume_with(
+        &mut state,
+        &asked.interaction_id,
+        ResumeDecision::Approve,
+        Answerer::default(),
+    );
+    assert_eq!(
+        executed(&effects)[0].args,
+        json!({ "to": "sk-live-111111" })
+    );
+}
+
+#[test]
+fn the_shell_floor_takes_an_edit_as_the_persons_word_and_denied_reads_stay_denied() {
+    for (command, runs) in [("git push origin main", true), ("cat .env", false)] {
+        let mut state = instance(PermissionMode::Ask, false);
+        let mut spec = (*state.template).clone();
+        spec.tools.push(tool(
+            "bash",
+            ConcurrencyClass::Exclusive,
+            TrustLevel::Trusted,
+        ));
+        state.template = Arc::new(spec);
+        state.permissions = shell_settings(PermissionMode::Ask, true);
+        let request = start(&mut state, "t1", "Push it");
+        let effects = call_tools(&mut state, request, &[("b1", "bash")]);
+        let asked = suspended_interaction(&persist_suspension(&mut state, &effects)).unwrap();
+        let effects = resume_with(
+            &mut state,
+            &asked.interaction_id,
+            ResumeDecision::Edit {
+                new_args: json!({ "command": command }),
+            },
+            Answerer::default(),
+        );
+        assert_eq!(executed(&effects).len(), usize::from(runs), "{command}");
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::PersistSuspension { .. })),
+            "{command}"
+        );
+    }
+}
+
+fn hook_question(id: &str) -> PendingInteraction {
+    PendingInteraction {
+        interaction_id: id.into(),
+        kind: "hook_review".into(),
+        prompt: "Look at this.".into(),
+        payload: json!({}),
+        on_steer: OnSteerPolicy::Keep,
+    }
+}
+
+fn hooked(rules: &[&str]) -> (InstanceState, String) {
+    let mut state = email_rules(PermissionMode::Auto, rules);
+    state.permissions.review_calls = true;
+    let request = start(&mut state, "t1", "Email Bob");
+    let effects = call_tools(
+        &mut state,
+        request,
+        &[("e1", "send_email"), ("l1", "lookup")],
+    );
+    review(
+        &mut state,
+        &effects,
+        vec![
+            (
+                "e1",
+                HookVerdict::Suspend {
+                    interaction: hook_question("hook_e1"),
+                },
+            ),
+            ("l1", HookVerdict::Allow),
+        ],
+    );
+    let effects = finish(&mut state, "l1", ok(json!("found"), TrustLevel::Trusted));
+    let effects = persist_suspension(&mut state, &effects);
+    let id = suspended_interaction(&effects).unwrap().interaction_id;
+    (state, id)
+}
+
+#[test]
+fn hooks_review_an_edited_call_before_it_runs_and_an_approved_one_only_once() {
+    let (mut state, id) = hooked(&[]);
+    let effects = resume_with(
+        &mut state,
+        &id,
+        ResumeDecision::Approve,
+        Answerer::default(),
+    );
+    assert_eq!(executed(&effects).len(), 1, "reviewed already");
+
+    let (mut state, id) = hooked(&[]);
+    let effects = edit_to(&mut state, &id, "carol");
+    let calls = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ReviewToolCalls { calls, .. } => Some(calls.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(calls[0].args, json!({ "to": "carol" }));
+    assert!(calls[0].approved);
+    let allowed = review(&mut state, &effects, vec![("e1", HookVerdict::Allow)]);
+    let ran = executed(&allowed);
+    assert!(ran[0].reviewed && ran[0].approved);
+    assert!(
+        !allowed
+            .iter()
+            .any(|e| matches!(e, Effect::EmitHostEvent(HostEvent::ToolSettled { .. }))),
+        "the lookup that finished before is not announced again"
+    );
+
+    let (mut state, id) = hooked(&[]);
+    let effects = edit_to(&mut state, &id, "carol");
+    let denied = review(
+        &mut state,
+        &effects,
+        vec![(
+            "e1",
+            HookVerdict::Deny {
+                reason: "not carol".into(),
+            },
+        )],
+    );
+    assert!(executed(&denied).is_empty());
+    assert_eq!(refusal(&denied), "not carol");
+}
+
+#[test]
+fn a_hook_that_rewrites_an_edit_does_not_borrow_the_persons_approval() {
+    for (rewritten, rule, outcome) in [
+        ("carol", "send_email(erin)=deny", "runs"),
+        ("erin", "send_email(erin)=deny", "refused"),
+        ("erin", "send_email(erin)=allow", "runs"),
+        ("erin", "send_email(carol)=allow", "asks"),
+    ] {
+        let (mut state, id) = hooked(&[rule]);
+        let effects = edit_to(&mut state, &id, "carol");
+        let effects = review(
+            &mut state,
+            &effects,
+            vec![(
+                "e1",
+                HookVerdict::EditArgs {
+                    args: json!({ "to": rewritten }),
+                },
+            )],
+        );
+        let ran = executed(&effects);
+        assert_eq!(ran.len() == 1, outcome == "runs", "{rewritten} {rule}");
+        match outcome {
+            "refused" => assert!(refusal(&effects).contains(rule)),
+            "asks" => {
+                let asked = persisted_snapshot(&effects).interaction;
+                assert_eq!(asked.kind, TOOL_APPROVAL_KIND, "a person, not the judge");
+                assert_eq!(asked.payload["args"], json!({ "to": "erin" }));
+            }
+            _ => assert_eq!(ran[0].args, json!({ "to": rewritten })),
+        }
+    }
+}
+
+#[test]
+fn a_hook_that_asks_about_each_edit_gets_a_question_id_not_answered_before() {
+    let (mut state, mut id) = hooked(&[]);
+    let mut seen = vec![id.clone()];
+    for to in ["carol", "erin", "frank"] {
+        let effects = edit_to(&mut state, &id, to);
+        let effects = review(
+            &mut state,
+            &effects,
+            vec![(
+                "e1",
+                HookVerdict::Suspend {
+                    interaction: hook_question("hook_e1"),
+                },
+            )],
+        );
+        id = suspended_interaction(&persist_suspension(&mut state, &effects))
+            .unwrap()
+            .interaction_id;
+        assert!(!seen.contains(&id), "{id} in {seen:?}");
+        seen.push(id.clone());
+    }
+    let effects = resume_with(
+        &mut state,
+        &id,
+        ResumeDecision::Approve,
+        Answerer::default(),
+    );
+    assert_eq!(executed(&effects)[0].args, json!({ "to": "frank" }));
+}

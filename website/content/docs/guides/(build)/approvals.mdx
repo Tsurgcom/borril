@@ -381,6 +381,12 @@ let decision = ResumeDecision::Edit {
 let stream = session.resume(interaction.interaction_id.clone(), decision).await?;
 ```
 
+The new arguments are checked like the first ones, whoever sent them:
+
+- A deny rule, plan mode or a `before_tool` hook can still refuse the call. The model gets the refusal as the call's result, and the turn goes on.
+- Nobody is asked again because of an `ask` rule, the permission mode or the shell safety floor: the edit is the answer.
+- The turn suspends once more, with a new interaction ID, when the new arguments would send a secret the question didn't name, or when a hook asks or changes them again.
+
 ## Resuming after a restart
 
 A suspended turn is stored, so it survives the process. While it waits, the session hibernates like any idle one and holds no memory. Any process that opens the same database and agent name can resume it.
