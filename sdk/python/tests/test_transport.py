@@ -540,5 +540,83 @@ class TestReconnecting(TransportCase):
         self.assertEqual(attempts, 2)
 
 
+class TestClosingWhileReconnecting(TransportCase):
+    async def assert_stays_closed(self, client: BorrilClient) -> None:
+        self.peer.requests.clear()
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.peer.methods(), [])
+        self.assertIsNone(client._writer)
+        self.assertIsNone(client._reconnect_task)
+
+    async def drop(self, client: BorrilClient) -> None:
+        assert self.peer.writer is not None and client._reader_task is not None
+        lost = client._reader_task
+        self.peer.writer.close()
+        while not client._lost and client._reconnect_task is None:
+            await asyncio.wait({lost}, timeout=0.001)
+
+    async def test_close_ends_a_reconnect_that_a_request_started(self) -> None:
+        client = await self.connect(role="client", auto_reconnect=True)
+        await self.drop(client)
+        request = asyncio.ensure_future(client.daemon_stats())
+        await asyncio.sleep(0.01)
+        self.assertIsNotNone(client._reconnect_task)
+        await client.close()
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(request, 1)
+        await self.assert_stays_closed(client)
+
+    async def test_close_ends_a_hosts_reconnect_between_attempts(self) -> None:
+        refused = asyncio.Event()
+
+        async def refuse(peer: Peer, msg: dict[str, Any]) -> Any:
+            if msg["method"] == "host.hello":
+                assert peer.writer is not None
+                peer.writer.close()
+                refused.set()
+            return None
+
+        client = await self.connect(role="host", auto_reconnect=True)
+        self.peer.handler = refuse
+        await self.drop(client)
+        await asyncio.wait_for(refused.wait(), 5)
+        self.peer.handler = None
+        while client._writer is not None:
+            await asyncio.sleep(0.001)
+        await client.close()
+        await self.assert_stays_closed(client)
+
+    async def test_close_ends_a_reconnect_during_its_handshake(self) -> None:
+        greeted = asyncio.Event()
+
+        async def stall(peer: Peer, msg: dict[str, Any]) -> Any:
+            greeted.set()
+            await asyncio.sleep(0.2)
+            return None
+
+        for role in ("client", "host"):
+            with self.subTest(role=role):
+                self.peer.handler = None
+                greeted.clear()
+                client = await self.connect(role=role, auto_reconnect=True)
+                self.peer.handler = stall
+                await self.drop(client)
+                request = asyncio.ensure_future(client.daemon_stats())
+                await asyncio.wait_for(greeted.wait(), 5)
+                await client.close()
+                with self.assertRaises(ConnectionError):
+                    await asyncio.wait_for(request, 1)
+                await self.assert_stays_closed(client)
+
+    async def test_connect_replaces_a_reconnect_that_is_waiting(self) -> None:
+        client = await self.connect(role="host", auto_reconnect=True)
+        await self.drop(client)
+        self.peer.requests.clear()
+        await client.connect()
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.peer.methods().count("host.hello"), 1)
+        self.assertTrue((await client.daemon_stats())["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
