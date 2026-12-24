@@ -14,7 +14,8 @@
         "turns.undone",
         "turns.redone",
         "proactive_check.failed",
-        "interaction.answered"
+        "interaction.answered",
+        "file.sent"
       ]
     },
     "event_seq": { "type": "integer", "minimum": 1 },
@@ -68,6 +69,15 @@
         "type": { "const": "interaction.answered" },
         "data": {
           "required": ["interaction_id", "approved", "decision", "by", "principal", "idempotency_key", "turn_id"]
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "file.sent" },
+        "data": {
+          "required": ["call_id", "artifact_id", "path", "filename", "media_type", "encoding", "byte_len", "sha256"],
+          "properties": { "caption": { "type": "string" } }
         }
       }
     }

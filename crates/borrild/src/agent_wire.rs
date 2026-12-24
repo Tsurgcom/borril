@@ -207,7 +207,6 @@ pub(crate) fn has_agent_notification(event: &AgentEvent) -> bool {
             | AgentEvent::CompactionStarted { .. }
             | AgentEvent::Compaction { .. }
             | AgentEvent::CompactionFailed { .. }
-            | AgentEvent::FileSent { .. }
     )
 }
 
@@ -337,34 +336,6 @@ pub(crate) fn format_agent_event(
             }),
             AgentDelivery::Reliable,
         ),
-        AgentEvent::FileSent {
-            turn_id,
-            call_id,
-            artifact_id,
-            path,
-            filename,
-            media_type,
-            encoding,
-            byte_len,
-            sha256,
-            caption,
-        } => {
-            let mut body = json!({
-                "turn_id": turn_id,
-                "call_id": call_id,
-                "artifact_id": artifact_id,
-                "path": path,
-                "filename": filename,
-                "media_type": media_type,
-                "encoding": encoding,
-                "byte_len": byte_len,
-                "sha256": sha256,
-            });
-            if let Some(caption) = caption {
-                body["caption"] = json!(caption);
-            }
-            (Notification::FileSent.name(), body, AgentDelivery::Reliable)
-        }
         AgentEvent::TurnStarted { .. }
         | AgentEvent::MessageStart { .. }
         | AgentEvent::MessageDelta { .. }
@@ -382,7 +353,8 @@ pub(crate) fn format_agent_event(
         | AgentEvent::TurnsRedone { .. }
         | AgentEvent::InteractionAnswered { .. }
         | AgentEvent::PermissionModeChanged { .. }
-        | AgentEvent::UserMessage { .. } => return None,
+        | AgentEvent::UserMessage { .. }
+        | AgentEvent::FileSent { .. } => return None,
     };
     payload["instance_id"] = json!(instance_id);
     payload["event_seq"] = json!(event_seq);

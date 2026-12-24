@@ -5549,7 +5549,7 @@ async fn handle_events_since(
     } else {
         events
             .into_iter()
-            .filter(|record| durable_kind(&record.event) != Some(DurableKind::Answer))
+            .filter(|record| !matches!(record.event, HostEvent::InteractionAnswered { .. }))
             .map(|record| {
                 let proactive = is_proactive_host_event(&record.event);
                 let mut out = json!(record);
@@ -6312,22 +6312,21 @@ fn spawn_instance_pump(
                     });
                 }
                 RawStreamItem::Host(h) => {
-                    let ev_turn_id = host_event_turn_id(&h.event).to_string();
-                    if let Some(kind) = durable_kind(&h.event)
-                        && let Some(ref id) = parsed_id
-                        && let Ok(recs) = state.runtime.events_since(id, durable_seq, 32).await
-                        && let Some(rec) = recs.into_iter().rev().find(|r| {
-                            r.turn_id == ev_turn_id && durable_kind(&r.event) == Some(kind)
-                        })
-                    {
-                        durable_seq = rec.event_seq;
-                    }
+                    let event_seq = match (stored_key(&h.event), &parsed_id) {
+                        (Some(key), Some(id)) => {
+                            let stored = stored_seq(&state, id, durable_seq, key).await;
+                            durable_seq = durable_seq.max(stored);
+                            stored
+                        }
+                        (Some(_), None) => 0,
+                        (None, _) => durable_seq,
+                    };
                     let _ = tx.send(FanoutEvent::Host {
                         instance_id: instance_id.clone(),
-                        turn_id: ev_turn_id,
+                        turn_id: host_event_turn_id(&h.event).to_string(),
                         event: h.event,
                         stream_seq: h.seq,
-                        event_seq: durable_seq,
+                        event_seq,
                     });
                 }
                 RawStreamItem::Agent(e) => {
@@ -6777,8 +6776,8 @@ async fn forward_fanout_to_peer(
                     continue;
                 }
                 let is_terminal = is_terminal_host_event(&event);
-                let is_durable = durable_kind(&event).is_some();
-                if is_durable && event_seq > 0 {
+                let is_durable = event_seq > 0 && stored_key(&event).is_some();
+                if is_durable {
                     if explicit_subscription {
                         if event_seq > outbox_cursor.saturating_add(1) {
                             let Some(page) = replay_page_cancellable(
@@ -6822,13 +6821,16 @@ async fn forward_fanout_to_peer(
                 let (method, payload) = format_host_event(
                     &ev_inst,
                     event,
-                    last_durable_seq,
+                    if is_durable {
+                        event_seq
+                    } else {
+                        last_durable_seq
+                    },
                     stream_seq,
                     model_info.as_ref(),
                     state.runtime.pricing(),
                 );
-                peer.reliable(&state, method, payload, is_durable && event_seq > 0)
-                    .await;
+                peer.reliable(&state, method, payload, is_durable).await;
                 if is_terminal {
                     saw_terminal = true;
                     if stop_on_terminal {
@@ -7244,27 +7246,61 @@ fn is_terminal_host_event(ev: &HostEvent) -> bool {
     )
 }
 
-fn is_head_move_event(ev: &HostEvent) -> bool {
-    matches!(ev, HostEvent::TurnsUndone(_) | HostEvent::TurnsRedone(_))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DurableKind {
-    Terminal,
-    HeadMove,
-    Answer,
-}
-
-fn durable_kind(ev: &HostEvent) -> Option<DurableKind> {
-    if is_terminal_host_event(ev) {
-        Some(DurableKind::Terminal)
-    } else if is_head_move_event(ev) {
-        Some(DurableKind::HeadMove)
-    } else if matches!(ev, HostEvent::InteractionAnswered { .. }) {
-        Some(DurableKind::Answer)
-    } else {
-        None
+fn stored_key(ev: &HostEvent) -> Option<(&'static str, &str)> {
+    match ev {
+        HostEvent::TurnFinished { turn_id, .. } => Some(("finished", turn_id)),
+        HostEvent::TurnSuspended { interaction, .. } => {
+            Some(("suspended", &interaction.interaction_id))
+        }
+        HostEvent::InteractionAnswered { interaction_id, .. } => Some(("answered", interaction_id)),
+        HostEvent::TurnsUndone(report) => Some(("undone", &report.op_id)),
+        HostEvent::TurnsRedone(report) => Some(("redone", &report.op_id)),
+        HostEvent::FileSent { artifact_id, .. } => Some(("file", artifact_id)),
+        HostEvent::ProactiveCheckFailed { check_id, .. } => Some(("check", check_id)),
+        HostEvent::TurnStarted { .. }
+        | HostEvent::StreamFlushBarrier { .. }
+        | HostEvent::StreamReset { .. }
+        | HostEvent::ToolStarted { .. }
+        | HostEvent::ToolFinished { .. }
+        | HostEvent::ToolSettled { .. }
+        | HostEvent::ToolJudged { .. }
+        | HostEvent::SubagentProgress { .. }
+        | HostEvent::GateRetrying { .. } => None,
     }
+}
+
+async fn stored_seq(
+    state: &DaemonState,
+    id: &InstanceId,
+    after_seq: u64,
+    key: (&'static str, &str),
+) -> u64 {
+    let mut cursor = after_seq;
+    while let Ok(page) = state
+        .runtime
+        .events_since(id, cursor, OUTBOX_PAGE_SIZE)
+        .await
+    {
+        if let Some(found) = page.iter().find(|rec| stored_key(&rec.event) == Some(key)) {
+            return found.event_seq;
+        }
+        match page.last() {
+            Some(last) if page.len() == OUTBOX_PAGE_SIZE => cursor = last.event_seq,
+            _ => break,
+        }
+    }
+    let recent = after_seq.saturating_sub(OUTBOX_PAGE_SIZE as u64);
+    state
+        .runtime
+        .events_since(id, recent, OUTBOX_PAGE_SIZE)
+        .await
+        .ok()
+        .and_then(|page| {
+            page.iter()
+                .rfind(|rec| stored_key(&rec.event) == Some(key))
+                .map(|rec| rec.event_seq)
+        })
+        .unwrap_or(0)
 }
 
 fn is_proactive_host_event(ev: &HostEvent) -> bool {
@@ -8126,6 +8162,113 @@ mod tests {
         }));
         assert_eq!(error.code, crate::wire::OVERLOADED_CODE);
         assert!(error.data.unwrap()["retry_after_ms"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn every_stored_event_has_its_place_in_the_schema() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../schema/durable-event.schema.json")).unwrap();
+        let usage = borril_kernel::TokenUsage::default();
+        let finished = |outcome| HostEvent::TurnFinished {
+            turn_id: "t1".into(),
+            outcome,
+        };
+        let moved = borril_kernel::HeadMoveReport {
+            op_id: "op".into(),
+            marker_seq: 1,
+            from_seq: 1,
+            to_seq: 2,
+            turn_ids: Vec::new(),
+            side_effects: Vec::new(),
+        };
+        let events = [
+            finished(TurnOutcome::Completed {
+                output: json!("done"),
+                usage,
+            }),
+            finished(TurnOutcome::Failed {
+                code: borril_kernel::FailureCode::Cancelled,
+                detail: "stopped".into(),
+                usage,
+            }),
+            finished(TurnOutcome::GateFailed {
+                last_draft: json!("draft"),
+                diagnostics: "wrong".into(),
+                usage,
+            }),
+            HostEvent::TurnSuspended {
+                turn_id: "t1".into(),
+                interaction: borril_kernel::PendingInteraction {
+                    interaction_id: "i1".into(),
+                    kind: "ask".into(),
+                    prompt: "?".into(),
+                    payload: Value::Null,
+                    on_steer: borril_kernel::OnSteerPolicy::Keep,
+                },
+            },
+            HostEvent::InteractionAnswered {
+                turn_id: "t1".into(),
+                interaction_id: "i1".into(),
+                approved: true,
+                decision: ResumeDecision::Approve,
+                by: None,
+                principal: None,
+                idempotency_key: None,
+            },
+            HostEvent::TurnsUndone(moved.clone()),
+            HostEvent::TurnsRedone(moved),
+            HostEvent::ProactiveCheckFailed {
+                check_id: "c1".into(),
+                error: "offline".into(),
+            },
+            HostEvent::FileSent {
+                turn_id: "t1".into(),
+                call_id: "c1".into(),
+                artifact_id: "a1".into(),
+                path: "%/r.md".into(),
+                filename: "r.md".into(),
+                media_type: "text/markdown".into(),
+                encoding: "utf-8".into(),
+                byte_len: 2,
+                sha256: "00".into(),
+                caption: Some("report".into()),
+            },
+        ];
+        let mut kinds = HashSet::new();
+        for event in events {
+            assert!(stored_key(&event).is_some(), "{event:?}");
+            let record = durable_record(
+                borril_runtime::DurableEventRecord {
+                    instance_id: "a:b".into(),
+                    event_seq: 1,
+                    turn_id: "t1".into(),
+                    event,
+                    created_at_ms: 1,
+                },
+                None,
+                &borril_providers::PricingRegistry::default(),
+            );
+            let branch = schema["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|branch| {
+                    let kind = &branch["properties"]["type"];
+                    kind["const"] == record["type"]
+                        || kind["enum"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.contains(&record["type"]))
+                })
+                .unwrap_or_else(|| panic!("the schema has no {}", record["type"]));
+            for field in branch["properties"]["data"]["required"].as_array().unwrap() {
+                let field = field.as_str().unwrap();
+                assert!(record["data"].get(field).is_some(), "{field} in {record}");
+            }
+            kinds.insert(record["type"].as_str().unwrap().to_string());
+        }
+        let named: HashSet<String> =
+            serde_json::from_value(schema["properties"]["type"]["enum"].clone()).unwrap();
+        assert_eq!(kinds, named);
     }
 
     #[tokio::test]

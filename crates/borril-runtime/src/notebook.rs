@@ -1,6 +1,5 @@
 //! Store-backed per-instance UTF-8 text notebook for Borril agents.
 
-use crate::events::AgentEvent;
 use crate::fn_tool::tool_fn;
 use crate::runtime::{BorrilRuntime, RuntimeInner};
 use crate::store::{ArtifactRecord, BorrilStore, NotebookDoc, NotebookEntry, NotebookWriter};
@@ -921,8 +920,8 @@ async fn send_file_tool(
         media_type: media_type.clone(),
         encoding: encoding.clone(),
         byte_len,
-        sha256: sha256.clone(),
-        caption: caption.clone(),
+        sha256,
+        caption,
     };
     if cx.fence > 0 {
         let _ = store
@@ -932,21 +931,7 @@ async fn send_file_tool(
 
     if let Some(inner) = runtime.upgrade() {
         inner
-            .emit_live_agent_event(
-                &cx.instance_id,
-                AgentEvent::FileSent {
-                    turn_id: cx.turn_id.clone(),
-                    call_id: cx.call_id.clone(),
-                    artifact_id: artifact_id.clone(),
-                    path: display_path.clone(),
-                    filename: filename.clone(),
-                    media_type: media_type.clone(),
-                    encoding: encoding.clone(),
-                    byte_len,
-                    sha256,
-                    caption,
-                },
-            )
+            .emit_live_host_event(&cx.instance_id, host_event)
             .await;
     }
 

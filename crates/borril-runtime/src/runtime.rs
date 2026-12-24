@@ -615,12 +615,12 @@ impl RuntimeInner {
             .clone()
     }
 
-    pub(crate) async fn emit_live_agent_event(&self, instance_id: &InstanceId, event: AgentEvent) {
+    pub(crate) async fn emit_live_host_event(&self, instance_id: &InstanceId, event: HostEvent) {
         let residents = self.residents.read().await;
         if let Some(entry) = residents.get(&instance_id.canonical()) {
-            entry.events.emit_agent_event(event);
+            entry.events.emit_host(event);
         } else {
-            self.buses.emit_agent_event(instance_id, event);
+            self.buses.emit_host(instance_id, event);
         }
     }
 

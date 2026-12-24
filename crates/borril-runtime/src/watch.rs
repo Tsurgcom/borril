@@ -1,7 +1,7 @@
 use crate::actor::{AgentEventSubscription, EventBus, EventSubscription, turn_observer};
 use crate::events::AgentEvent;
 use crate::runtime::{BorrilRuntime, RuntimeInner};
-use borril_kernel::InstanceId;
+use borril_kernel::{HostEvent, InstanceId};
 use futures::stream::{self, BoxStream, StreamExt};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -65,6 +65,13 @@ impl InstanceBuses {
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = slots.get(&instance_id.canonical()) {
             slot.bus.emit_agent_event(event);
+        }
+    }
+
+    pub(crate) fn emit_host(&self, instance_id: &InstanceId, event: HostEvent) {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get(&instance_id.canonical()) {
+            slot.bus.emit_host(event);
         }
     }
 
