@@ -94,7 +94,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - An agent with typed output is no longer compacted while idle, and its other summaries use a transcript. Its output schema is part of the cached prompt, so these summaries paid full price for the whole history.
 - A user over the daily spend cap no longer pays for summaries written between turns or for background reviews. They ran after the cap was reached.
 - A summary attempt or background review that failed after the model had started to answer now counts in the traces and toward spend caps.
-- Background review saves memories for agents with typed output. It used to be held to the agent's output schema, so nothing was ever saved.
+- Background review saves memories for agents with typed output. It used to be held to the agent's output schema, so nothing was ever saved. The review of such an agent can't reuse the conversation's prompt cache, so it pays the full input price for the history.
 - `prompt_cache_expires_at_ms` is empty after a switch to another model, which has nothing cached yet.
 - The context estimate no longer counts the last reply twice, so a conversation with long replies is not compacted too early and its reported context size is right.
 - Requests with a long prompt are priced at the higher rate the provider charges for them: over 100,000 tokens on Claude Haiku 5.5, over 272,000 on most GPT models and over 200,000 on Gemini 3.1 Pro. They were counted at the normal rate, up to five times too low, in spend limits and traces. This includes the same models on OpenRouter, and through provider-soup when it says that long prompts cost more.
