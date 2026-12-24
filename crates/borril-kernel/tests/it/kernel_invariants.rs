@@ -7673,6 +7673,90 @@ fn a_turn_redelivered_after_its_message_was_compacted_continues_from_its_history
 }
 
 #[test]
+fn a_model_with_a_small_window_is_compacted_below_its_threshold() {
+    let mut template = (*sample_template()).clone();
+    template.budget_policy = BudgetPolicy {
+        max_steps_per_turn: Limit::At(200),
+        ..BudgetPolicy::default()
+    };
+    let window = 32_768;
+    let threshold = template
+        .budget_policy
+        .effective_compaction_threshold(Some(window));
+    let mut state = InstanceState::new(
+        InstanceId::new("subject_tutor", "local-model"),
+        Arc::new(template),
+        1,
+        Arc::new(ExecutionTreeBudget::new(400)),
+        false,
+    );
+    state.set_model_context_window(Some(window));
+    allow_every_tool(&mut state);
+    let mut effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let mut passes = 0;
+    for step_no in 0..60 {
+        let (request_id, tokens, compacted) =
+            compact_until_model_call(&mut state, effects, &"s".repeat(4_000));
+        assert!(
+            tokens <= threshold,
+            "step {step_no} sent {tokens} tokens over {threshold} after {passes} passes"
+        );
+        passes += compacted;
+        effects = run_tool_step(&mut state, request_id, step_no, 9_000);
+    }
+    assert!(passes > 2, "{passes}");
+}
+
+#[test]
+fn the_kept_tail_shrinks_only_for_a_model_smaller_than_the_policy_expects() {
+    let default = BudgetPolicy::default();
+    assert_eq!(default.keep_recent_tokens(None), 20_000);
+    assert_eq!(default.keep_recent_tokens(Some(1_000_000)), 20_000);
+    assert_eq!(default.keep_recent_tokens(Some(100_000)), 20_000);
+    assert_eq!(default.keep_recent_tokens(Some(32_768)), 8_192);
+    let wide = BudgetPolicy {
+        compact_keep_recent_tokens: 100_000,
+        ..BudgetPolicy::default()
+    };
+    assert_eq!(wide.keep_recent_tokens(Some(200_000)), 100_000);
+    assert_eq!(wide.keep_recent_tokens(Some(100_000)), 41_808);
+}
+
+#[test]
+fn an_overflow_is_compacted_once_even_after_a_threshold_pass_did_not_help() {
+    let mut state = small_window_instance();
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let mut request_id = first_call_model_id(&effects);
+    for step_no in 0..3 {
+        let effects = run_tool_step(&mut state, request_id, step_no, 3_000);
+        request_id = first_call_model_id(&effects);
+    }
+    state.active_turn.as_mut().unwrap().compaction_stalled = true;
+    let overflow = |request_id| KernelEvent::ModelFailed {
+        request_id,
+        error: ModelError::ContextOverflow {
+            detail: "too long".into(),
+        },
+        now_ms: 1_000,
+    };
+    let effects = step(&mut state, overflow(request_id));
+    let (request_id, _, passes) = compact_until_model_call(&mut state, effects, "Summary.");
+    assert!(passes >= 1);
+    let mut effects = step(&mut state, overflow(request_id));
+    for _ in 0..3 {
+        if effects
+            .iter()
+            .any(|e| matches!(e, Effect::CommitTurn { .. }))
+        {
+            return;
+        }
+        let (request_id, _, _) = compact_until_model_call(&mut state, effects, "Summary.");
+        effects = step(&mut state, overflow(request_id));
+    }
+    panic!("the turn kept retrying an overflow");
+}
+
+#[test]
 fn the_context_estimate_counts_the_last_reply_once() {
     let mut state = new_instance(10, false);
     let effects = step(&mut state, pop(sample_envelope("t1", "ask")));

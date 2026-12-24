@@ -166,6 +166,8 @@ A conversation usually crosses the threshold at the start of a turn, after the u
 
 `select_compaction_cut` walks back from the newest entry until the kept tail holds at least `compact_keep_recent_tokens`. Everything before the tail is a candidate.
 
+When the window of the model in use brings the threshold below the one the policy asks for, as on a small local model or a smaller fallback, the tail is at most half of that threshold. A kept tail as large as the threshold would leave nothing to cut.
+
 The cut never separates a tool call from its result: it moves to a point where every call before it has its result before it too. A history too short to cut is left alone.
 
 ### How the summary is written

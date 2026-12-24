@@ -838,7 +838,7 @@ fn start_background_compaction(
     let Some((cut_seq, slice)) = select_compaction_cut(
         &state.frame,
         state.checkpoint_seq,
-        budget.compact_keep_recent_tokens,
+        budget.keep_recent_tokens(state.context_window_for(using_fallback)),
     ) else {
         return Vec::new();
     };
@@ -872,6 +872,7 @@ fn start_background_compaction(
 fn idle_compaction_cut(
     state: &InstanceState,
     port_id: &str,
+    use_fallback: bool,
 ) -> Option<(u64, Vec<FrameEntry>, u32)> {
     let budget = &state.template.budget_policy;
     if state.is_child_subagent
@@ -891,7 +892,7 @@ fn idle_compaction_cut(
     let (cut_seq, slice) = select_compaction_cut(
         &state.frame,
         state.checkpoint_seq,
-        budget.compact_keep_recent_tokens,
+        budget.keep_recent_tokens(state.context_window_for(use_fallback)),
     )?;
     let slice_tokens: u32 = slice.iter().map(estimate_entry_tokens).sum();
     if u64::from(slice_tokens) * 2 < u64::from(estimated) {
@@ -908,7 +909,9 @@ fn handle_idle_compaction_due(
     if state.template.port(port_id).is_none() {
         return Vec::new();
     }
-    let Some((cut_seq, slice, estimated_before)) = idle_compaction_cut(state, port_id) else {
+    let Some((cut_seq, slice, estimated_before)) =
+        idle_compaction_cut(state, port_id, use_fallback)
+    else {
         return Vec::new();
     };
     let effect = compaction_effect(
@@ -951,7 +954,10 @@ fn handle_compact_requested(
     let Some((cut_seq, slice)) = select_compaction_cut(
         &state.frame,
         state.checkpoint_seq,
-        state.template.budget_policy.compact_keep_recent_tokens,
+        state
+            .template
+            .budget_policy
+            .keep_recent_tokens(state.context_window_for(use_fallback)),
     ) else {
         return Vec::new();
     };
@@ -1813,7 +1819,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
                 if let Some(candidates) = select_mechanical_pruning(
                     &state.frame,
                     state.checkpoint_seq,
-                    budget.compact_keep_recent_tokens,
+                    budget.keep_recent_tokens(state.context_window_for(using_fallback)),
                     estimated_tokens,
                     threshold,
                     false,
@@ -1829,7 +1835,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
                 if let Some((cut_seq, slice)) = select_compaction_cut(
                     &state.frame,
                     state.checkpoint_seq,
-                    budget.compact_keep_recent_tokens,
+                    budget.keep_recent_tokens(state.context_window_for(using_fallback)),
                 ) {
                     effects.extend(begin_compaction(
                         state,
@@ -4532,26 +4538,20 @@ fn handle_model_failed(
                 return effects;
             }
             let budget = &state.template.budget_policy;
-            let (
-                port_id,
-                already_overflow_pruned,
-                already_overflow_compacted,
-                compaction_stalled,
-                using_fallback,
-            ) = state
-                .active_turn
-                .as_ref()
-                .map(|t| {
-                    (
-                        t.port_id.clone(),
-                        t.overflow_pruned_this_turn,
-                        t.overflow_compacted_this_turn,
-                        t.compaction_stalled,
-                        t.using_fallback,
-                    )
-                })
-                .unwrap_or_else(|| (String::new(), true, true, true, false));
-            if budget.compaction_enabled && !already_overflow_compacted && !compaction_stalled {
+            let (port_id, already_overflow_pruned, already_overflow_compacted, using_fallback) =
+                state
+                    .active_turn
+                    .as_ref()
+                    .map(|t| {
+                        (
+                            t.port_id.clone(),
+                            t.overflow_pruned_this_turn,
+                            t.overflow_compacted_this_turn,
+                            t.using_fallback,
+                        )
+                    })
+                    .unwrap_or_else(|| (String::new(), true, true, false));
+            if budget.compaction_enabled && !already_overflow_compacted {
                 let estimated_before = estimate_current_tokens(state, &port_id);
                 let threshold =
                     budget.effective_compaction_threshold(state.context_window_for(using_fallback));
@@ -4559,7 +4559,7 @@ fn handle_model_failed(
                     && let Some(candidates) = select_mechanical_pruning(
                         &state.frame,
                         state.checkpoint_seq,
-                        budget.compact_keep_recent_tokens,
+                        budget.keep_recent_tokens(state.context_window_for(using_fallback)),
                         estimated_before,
                         threshold,
                         true,
@@ -4580,7 +4580,7 @@ fn handle_model_failed(
                 if let Some((cut_seq, slice)) = select_compaction_cut(
                     &state.frame,
                     state.checkpoint_seq,
-                    budget.compact_keep_recent_tokens,
+                    budget.keep_recent_tokens(state.context_window_for(using_fallback)),
                 ) {
                     let mut effects = Vec::new();
                     if state.background_compaction.take().is_some() {
@@ -4636,22 +4636,24 @@ fn handle_context_pruned(
     edits: Vec<ContextEditReplacement>,
     thinking_floor_seq: u64,
 ) -> Vec<Effect> {
-    let (turn_id, port_id, reason, estimated_before) = match state.active_turn.as_ref() {
-        Some(t) => match t.phase {
-            TurnPhase::Pruning {
-                reason,
-                estimated_before,
-                ..
-            } => (
-                t.turn_id.clone(),
-                t.port_id.clone(),
-                reason,
-                estimated_before,
-            ),
-            _ => return Vec::new(),
-        },
-        None => return Vec::new(),
-    };
+    let (turn_id, port_id, reason, estimated_before, using_fallback) =
+        match state.active_turn.as_ref() {
+            Some(t) => match t.phase {
+                TurnPhase::Pruning {
+                    reason,
+                    estimated_before,
+                    ..
+                } => (
+                    t.turn_id.clone(),
+                    t.port_id.clone(),
+                    reason,
+                    estimated_before,
+                    t.using_fallback,
+                ),
+                _ => return Vec::new(),
+            },
+            None => return Vec::new(),
+        };
 
     let mut new_entries = Vec::with_capacity(edits.len());
     for edit in edits {
@@ -4687,7 +4689,10 @@ fn handle_context_pruned(
         && let Some((cut_seq, slice)) = select_compaction_cut(
             &state.frame,
             state.checkpoint_seq,
-            state.template.budget_policy.compact_keep_recent_tokens,
+            state
+                .template
+                .budget_policy
+                .keep_recent_tokens(state.context_window_for(using_fallback)),
         )
     {
         effects.extend(begin_compaction(
@@ -4729,13 +4734,18 @@ fn count_compaction_pass(state: &mut InstanceState, estimated_after: u32) {
 }
 
 fn handle_context_pruning_failed(state: &mut InstanceState, detail: String) -> Vec<Effect> {
-    let (port_id, reason, estimated_before) = match state.active_turn.as_ref() {
+    let (port_id, reason, estimated_before, using_fallback) = match state.active_turn.as_ref() {
         Some(t) => match t.phase {
             TurnPhase::Pruning {
                 reason,
                 estimated_before,
                 ..
-            } => (t.port_id.clone(), reason, estimated_before),
+            } => (
+                t.port_id.clone(),
+                reason,
+                estimated_before,
+                t.using_fallback,
+            ),
             _ => return Vec::new(),
         },
         None => return Vec::new(),
@@ -4744,7 +4754,10 @@ fn handle_context_pruning_failed(state: &mut InstanceState, detail: String) -> V
     if let Some((cut_seq, slice)) = select_compaction_cut(
         &state.frame,
         state.checkpoint_seq,
-        state.template.budget_policy.compact_keep_recent_tokens,
+        state
+            .template
+            .budget_policy
+            .keep_recent_tokens(state.context_window_for(using_fallback)),
     ) {
         return begin_compaction(state, reason, &port_id, cut_seq, slice, estimated_before);
     }
@@ -5136,7 +5149,7 @@ fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64
         effects.extend(background);
         return effects;
     }
-    if idle_compaction_cut(state, &port_id).is_some() {
+    if idle_compaction_cut(state, &port_id, using_fallback).is_some() {
         effects.push(Effect::ArmIdleCompaction {
             fence: state.fence,
             port_id,

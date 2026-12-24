@@ -82,6 +82,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `glob` returns the newest 1000 files instead of the first 1000 it found, stops after 20 seconds in a very large tree and says that the list is truncated, and `grep` says when it skipped text files over 16 MiB.
 - In `auto` mode, the judge still knows what the user asked for after a long turn was compacted. It used to be told that the user had asked for nothing, so it refused or escalated calls the user wanted, and a call that needed a person was refused as if nobody were there.
 - A long turn that was compacted and then interrupted by a restart continues where it was. The user's message used to be added a second time, and the agent started the task again.
+- On a model with a small window, such as a local model or a smaller fallback, compaction keeps less recent history, so it frees enough room for the turn to go on. With the default settings, a 32,000-token model used to stop with a context overflow.
+- A context overflow is compacted once even when an earlier compaction in the same turn didn't help.
 - The context estimate no longer counts the last reply twice, so a conversation with long replies is not compacted too early and its reported context size is right.
 
 ## [0.4.1] - 2026-12-24

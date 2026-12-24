@@ -411,6 +411,18 @@ impl BudgetPolicy {
         }
     }
 
+    /// The recent history a compaction keeps word for word on a model with this window:
+    /// `compact_keep_recent_tokens`, or half of the compaction threshold when that is less and
+    /// the model's window makes the agent compact earlier than the policy asks for.
+    pub fn keep_recent_tokens(&self, model_context_window: Option<u32>) -> u32 {
+        let threshold = self.effective_compaction_threshold(model_context_window);
+        if threshold < self.effective_compaction_threshold(None) {
+            self.compact_keep_recent_tokens.min(threshold / 2)
+        } else {
+            self.compact_keep_recent_tokens
+        }
+    }
+
     pub fn background_compaction_threshold(
         &self,
         model_context_window: Option<u32>,
