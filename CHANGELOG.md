@@ -94,6 +94,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - An agent with typed output is no longer compacted while idle, and its other summaries use a transcript. Its output schema is part of the cached prompt, so these summaries paid full price for the whole history.
 - A user over the daily spend cap no longer pays for summaries written between turns or for background reviews. They ran after the cap was reached.
 - A summary attempt or background review that failed after the model had started to answer now counts in the traces and toward spend caps.
+- A summary inside a turn reserves spend at the price of the dearer model when the agent's utility model costs more than the model it runs on. It could go over the turn's cap.
 - A proactive check that fails, is cut off or is cancelled counts what it used in the traces and toward the daily spend cap.
 - Background review saves memories for agents with typed output. It used to be held to the agent's output schema, so nothing was ever saved. The review of such an agent can't reuse the conversation's prompt cache, so it pays the full input price for the history.
 - `prompt_cache_expires_at_ms` is empty after a switch to another model, which has nothing cached yet.

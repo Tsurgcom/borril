@@ -286,6 +286,7 @@ pub(crate) async fn judge_within_budget(
             CallEstimate {
                 provider: &model.provider,
                 model: &model.model,
+                other_model: None,
                 input_tokens: judge_projection(request, guidance).estimated_input_tokens,
                 calls: 1,
                 max_output_tokens: JUDGE_MAX_OUTPUT_TOKENS,

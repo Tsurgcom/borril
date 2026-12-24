@@ -3198,6 +3198,7 @@ impl ChildLoop {
         let (mut held, per_call_output) = match reserve_compaction_spend(
             &gate,
             &conversation_model,
+            &transcript_model,
             request.estimated_input_tokens,
             plan.window_bound,
             plan.attempts,

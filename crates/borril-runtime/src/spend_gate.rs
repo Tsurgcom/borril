@@ -1,4 +1,6 @@
-use borril_kernel::{CallPrice, ExecutionTreeBudget, SpendLimit, SpendReservation, TurnCost};
+use borril_kernel::{
+    CallPrice, ExecutionTreeBudget, ModelRef, SpendLimit, SpendReservation, TurnCost,
+};
 use borril_providers::{CacheRetention, PricingRegistry, ProviderRequestOverrides};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +14,8 @@ const CONTENDED_RETRY: Duration = Duration::from_millis(25);
 pub(crate) struct CallEstimate<'a> {
     pub provider: &'a str,
     pub model: &'a str,
+    /// Another model that may take some of the calls. The dearer price counts for all of them.
+    pub other_model: Option<&'a ModelRef>,
     pub input_tokens: u32,
     pub calls: u32,
     pub max_output_tokens: u32,
@@ -19,8 +23,31 @@ pub(crate) struct CallEstimate<'a> {
 }
 
 fn call_price(pricing: &PricingRegistry, call: &CallEstimate<'_>) -> Option<CallPrice> {
+    let price = model_price(pricing, call, call.provider, call.model);
+    let other = call
+        .other_model
+        .and_then(|m| model_price(pricing, call, &m.provider, &m.model));
+    match (price, other) {
+        (Some(a), Some(b)) => Some(CallPrice {
+            input_per_mtok_microdollars: a
+                .input_per_mtok_microdollars
+                .max(b.input_per_mtok_microdollars),
+            output_per_mtok_microdollars: a
+                .output_per_mtok_microdollars
+                .max(b.output_per_mtok_microdollars),
+        }),
+        (price, other) => price.or(other),
+    }
+}
+
+fn model_price(
+    pricing: &PricingRegistry,
+    call: &CallEstimate<'_>,
+    provider: &str,
+    model: &str,
+) -> Option<CallPrice> {
     let p = pricing
-        .lookup(call.provider, call.model)?
+        .lookup(provider, model)?
         .for_prompt(padded_input_tokens(call.input_tokens));
     let cache_write = match call.cache_retention {
         CacheRetention::Extended => p.cache_write_1h_per_mtok_usd,
@@ -187,6 +214,7 @@ mod tests {
             let call = CallEstimate {
                 provider: "anthropic",
                 model: "claude-haiku-5-5",
+                other_model: None,
                 input_tokens,
                 calls,
                 max_output_tokens: 1,

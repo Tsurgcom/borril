@@ -795,6 +795,7 @@ pub(crate) enum CompactionReserveOutcome {
 pub(crate) async fn reserve_compaction_spend(
     gate: &SpendGate,
     model: &ModelRef,
+    transcript_model: &ModelRef,
     estimated_input_tokens: u32,
     window_bound: u32,
     attempts: u32,
@@ -805,6 +806,7 @@ pub(crate) async fn reserve_compaction_spend(
             CallEstimate {
                 provider: &model.provider,
                 model: &model.model,
+                other_model: Some(transcript_model),
                 input_tokens: estimated_input_tokens.max(window_bound),
                 calls: attempts,
                 max_output_tokens: OUTPUT_RESERVATION_CAP.saturating_mul(attempts),
@@ -1603,6 +1605,48 @@ mod tests {
                 metadata: EntryMetadata::default(),
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn a_reservation_covers_a_utility_model_that_costs_more() {
+        let model = |name: &str| ModelRef {
+            provider: "mock".into(),
+            model: name.into(),
+            reasoning_effort: None,
+        };
+        let price = |usd| borril_providers::ModelPricing {
+            input_per_mtok_usd: usd,
+            output_per_mtok_usd: usd,
+            ..borril_providers::ModelPricing::FREE
+        };
+        let pricing = Arc::new(PricingRegistry::default());
+        pricing.register("cheap", price(1.0));
+        pricing.register("dear", price(10.0));
+        let reserved = async |conversation: &str, utility: &str| {
+            let gate = SpendGate {
+                budget: Arc::new(borril_kernel::ExecutionTreeBudget::with_spend_cap(
+                    10,
+                    Some(100_000),
+                    0,
+                )),
+                pricing: pricing.clone(),
+                limit: borril_kernel::SpendLimit::Cap,
+            };
+            let outcome = reserve_compaction_spend(
+                &gate,
+                &model(conversation),
+                &model(utility),
+                20_000,
+                1_000,
+                2,
+                &CancellationToken::new(),
+            )
+            .await;
+            matches!(outcome, CompactionReserveOutcome::Reserved(_))
+        };
+        assert!(reserved("cheap", "cheap").await);
+        assert!(!reserved("cheap", "dear").await);
+        assert!(!reserved("dear", "cheap").await);
     }
 
     #[tokio::test]

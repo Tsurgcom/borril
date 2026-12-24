@@ -3431,6 +3431,7 @@ impl<'a> ActorDriver<'a> {
                             limit: SpendLimit::Cap,
                         },
                         conversation_model.clone(),
+                        transcript_model.clone(),
                         plan.attempts,
                     )
                 });
@@ -3438,10 +3439,11 @@ impl<'a> ActorDriver<'a> {
                 let fut = async move {
                     let mut held = None;
                     let mut per_call_output = None;
-                    if let Some((gate, model, attempts)) = gate {
+                    if let Some((gate, model, transcript_model, attempts)) = gate {
                         match reserve_compaction_spend(
                             &gate,
                             &model,
+                            &transcript_model,
                             estimated_input_tokens,
                             plan.window_bound,
                             attempts,
@@ -5586,6 +5588,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 crate::spend_gate::CallEstimate {
                     provider: &provider_id,
                     model: &model_name,
+                    other_model: None,
                     input_tokens: request.estimated_input_tokens,
                     calls: 1,
                     max_output_tokens: max_output,

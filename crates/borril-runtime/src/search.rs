@@ -277,6 +277,7 @@ impl ToolHandler for WebSearchHandler {
                 CallEstimate {
                     provider: &model.provider,
                     model: &model.model,
+                    other_model: None,
                     input_tokens: NATIVE_INPUT_ESTIMATE,
                     calls: 1,
                     max_output_tokens: NATIVE_MAX_OUTPUT_TOKENS,
