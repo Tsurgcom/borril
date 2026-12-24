@@ -751,6 +751,11 @@ impl ToolReceipt {
 /// What the model reads beside the receipt of a call that ended without its result.
 pub const RECEIPT_NOTE: &str = "The call was interrupted before it returned, but it had recorded this receipt: what the receipt says did happen, so don't do it again.";
 
+/// What the model reads after the reason a call ended without its result, when the tool had
+/// been called: a host that went away, a timeout, a stop or a cancellation.
+pub const MAY_HAVE_RUN: &str =
+    "The call may already have run, so check what it did before calling it again.";
+
 /// A notice the host adds to an instance's history for the model to read as a system notice.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostNotice {

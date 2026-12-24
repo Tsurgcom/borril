@@ -26,7 +26,10 @@ use crate::proactive::{
     FailureReply, ProactivePrep, ProactiveReply, ProactiveRequest, check_instruction,
     proactive_event_for_host_event,
 };
-use crate::receipt::{ReceiptSink, load_receipts, note_receipts_before_a_stop, receipts_recovered};
+use crate::receipt::{
+    ActiveBatch, ReceiptSink, StartedCalls, load_receipts, note_calls_before_a_stop,
+    receipts_recovered, stop_calls,
+};
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{
     BorrilStore, LiveTurnStatus, StoreError, TRACE_CHAT_CLEARED, TRACE_MODEL_CALL,
@@ -39,7 +42,7 @@ use crate::tools::{
     OutputHygiene, ScopedToolRegistry, ToolBatchOptions, VerifierGateHandler,
     execute_tool_batch_with_options, review_tool_calls, run_cancellable_tool_with_timeout,
 };
-use crate::typed_tool::{Permission, extract_fatal_tool_error};
+use crate::typed_tool::{Permission, extract_fatal_tool_error, without_fatal_mark};
 use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContextFragment, Effect,
     EntryMetadata, Envelope, EpochFacts, ExecutionTreeBudget, FailureCode, FragmentKind,
@@ -1251,7 +1254,7 @@ struct PendingRecall {
 struct ActorExecutionState {
     turn_spent_before_microdollars: u64,
     active_stream: Option<ActiveStreamTask>,
-    active_tool_cancel: Option<CancellationToken>,
+    active_batch: Option<ActiveBatch>,
     active_tool_handle: Option<JoinHandle<()>>,
     active_gate_cancel: Option<CancellationToken>,
     active_backoff_cancel: Option<CancellationToken>,
@@ -1286,7 +1289,7 @@ impl ActorExecutionState {
     fn new() -> Self {
         Self {
             active_stream: None,
-            active_tool_cancel: None,
+            active_batch: None,
             active_tool_handle: None,
             active_gate_cancel: None,
             active_backoff_cancel: None,
@@ -1378,8 +1381,8 @@ impl ActorExecutionState {
         if let Some(c) = self.active_backoff_cancel.take() {
             c.cancel();
         }
-        if let Some(c) = self.active_tool_cancel.take() {
-            c.cancel();
+        if let Some(batch) = self.active_batch.take() {
+            batch.stop();
         }
         if let Some(mut h) = self.active_tool_handle.take()
             && tokio::time::timeout(Duration::from_millis(450), &mut h)
@@ -1444,6 +1447,30 @@ impl<'a> ActorDriver<'a> {
             }
         }
         false
+    }
+
+    async fn step(
+        &mut self,
+        state: &mut InstanceState,
+        event: KernelEvent,
+    ) -> Result<Vec<Effect>, StoreError> {
+        refresh_tool_policies(state, self.handles, self.exec).await;
+        note_calls_before_a_stop(
+            self.handles.store.as_ref(),
+            state,
+            &event,
+            self.exec.active_batch.as_ref(),
+        )
+        .await?;
+        Ok(borril_kernel::step(state, event))
+    }
+
+    async fn fail_turn_on_store_error(
+        &mut self,
+        state: &mut InstanceState,
+        error: &StoreError,
+    ) -> bool {
+        fail_turn_on_store_error(state, self.handles, self.exec, self.cleanup, error).await
     }
 
     async fn start_mailbox_turn(
@@ -1601,15 +1628,10 @@ impl<'a> ActorDriver<'a> {
             }
         }
         let event = prepare_cancel_event(state, reason, self.handles, self.exec);
-        refresh_tool_policies(state, self.handles, self.exec).await;
-        note_receipts_before_a_stop(
-            self.handles.store.as_ref(),
-            state,
-            &event,
-            self.exec.active_tool_cancel.as_ref(),
-        )
-        .await;
-        let effects = borril_kernel::step(state, event);
+        let effects = match self.step(state, event).await {
+            Ok(effects) => effects,
+            Err(error) => return self.fail_turn_on_store_error(state, &error).await,
+        };
         sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
         self.drive_effects(state, effects, handoff).await
     }
@@ -2757,7 +2779,8 @@ impl<'a> ActorDriver<'a> {
             }
             Effect::ExecuteToolBatch { batch_id, calls } => {
                 let tool_cancel = CancellationToken::new();
-                self.exec.active_tool_cancel = Some(tool_cancel.clone());
+                let batch = ActiveBatch::new(tool_cancel.clone());
+                self.exec.active_batch = Some(batch.clone());
                 let spec_cancel = self.exec.speculative_cancel.clone();
                 let turn_id = state
                     .active_turn
@@ -2797,6 +2820,8 @@ impl<'a> ActorDriver<'a> {
                     &policies,
                     Some(self.handles.events.clone()),
                     step_index,
+                    batch.started,
+                    true,
                 );
                 batch_opts.live_permissions = Some(LivePermissions {
                     runtime: self.handles.runtime.clone(),
@@ -2846,8 +2871,8 @@ impl<'a> ActorDriver<'a> {
             }
             Effect::CancelToolBatch { .. } => {
                 self.exec.speculative_cancel.cancel();
-                if let Some(c) = self.exec.active_tool_cancel.take() {
-                    c.cancel();
+                if let Some(batch) = self.exec.active_batch.take() {
+                    batch.stop();
                 }
             }
             _ => unreachable!(),
@@ -3923,6 +3948,25 @@ impl<'a> ActorDriver<'a> {
                 | Effect::JudgeToolCall { .. }
                 | Effect::ExecuteToolBatch { .. }
                 | Effect::CancelToolBatch { .. } => self.drive_tool_effects(state, effect).await,
+                Effect::StopToolBatch { batch_id } => {
+                    self.exec.speculative_cancel.cancel();
+                    let batch = self.exec.active_batch.take();
+                    let stopped =
+                        stop_calls(self.handles.store.as_ref(), state, batch.as_ref()).await;
+                    match stopped {
+                        Ok(stopped) => {
+                            let batch_id = *batch_id;
+                            effects.extend(borril_kernel::step(
+                                state,
+                                KernelEvent::CallsStopped { batch_id, stopped },
+                            ));
+                            EffectStep::Done
+                        }
+                        Err(error) => {
+                            EffectStep::Return(self.fail_turn_on_store_error(state, &error).await)
+                        }
+                    }
+                }
                 Effect::PersistSuspension { .. }
                 | Effect::ClearSuspension { .. }
                 | Effect::CommitTurn { .. }
@@ -4481,15 +4525,13 @@ async fn run_instance_actor_inner(
             continue;
         };
 
-        refresh_tool_policies(&mut state, &handles, &mut *driver.exec).await;
-        note_receipts_before_a_stop(
-            handles.store.as_ref(),
-            &mut state,
-            &event,
-            driver.exec.active_tool_cancel.as_ref(),
-        )
-        .await;
-        let effects = borril_kernel::step(&mut state, event);
+        let effects = match driver.step(&mut state, event).await {
+            Ok(effects) => effects,
+            Err(error) => {
+                driver.fail_turn_on_store_error(&mut state, &error).await;
+                return;
+            }
+        };
 
         sync_live_turn(&state, &handles.live_turn, Some(driver.exec));
         if driver.drive_effects(&mut state, effects, false).await {
@@ -4935,6 +4977,8 @@ pub(crate) fn tool_batch_options(
     policies: &ToolPolicies,
     event_bus: Option<EventBus>,
     step_index: u32,
+    started: StartedCalls,
+    fatal_ends_turn: bool,
 ) -> ToolBatchOptions {
     ToolBatchOptions {
         tool_timeout: cfg.tool_timeout,
@@ -4951,6 +4995,8 @@ pub(crate) fn tool_batch_options(
         event_bus,
         step_index,
         live_permissions: None,
+        started,
+        fatal_ends_turn,
     }
 }
 
@@ -5091,6 +5137,13 @@ async fn run_tool_batch_with_speculative_opts(
             && call.concurrency.is_speculatively_pipelineable()
             && let Some(mut handle) = taken_handles.remove(&call.call_id)
         {
+            if !options.started.begin(&call.call_id) {
+                handle.abort();
+                for (_, h) in taken_handles {
+                    h.abort();
+                }
+                return;
+            }
             let awaited = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => {
@@ -5102,6 +5155,11 @@ async fn run_tool_batch_with_speculative_opts(
             };
             match awaited {
                 Ok(outcome) => {
+                    let outcome = if options.fatal_ends_turn {
+                        outcome
+                    } else {
+                        without_fatal_mark(outcome)
+                    };
                     pre_done.insert(call.call_id.clone(), outcome);
                     continue;
                 }

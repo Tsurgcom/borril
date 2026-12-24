@@ -64,8 +64,8 @@ pub use shell::shell_reads;
 pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
     BackgroundCompaction, HistorySnapshot, Hydration, InstanceState, LEGACY_TRUNCATED_ARGS_KEY,
-    LifecycleState, PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult,
-    ToolCallSlot, TurnPhase, TurnState, apply_host_truth_diff,
+    LifecycleState, PendingToolCall, ResumePoint, StoppedCalls, StreamState, SuspendedSnapshot,
+    ToolCallResult, ToolCallSlot, TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::{
     BUDGET_EXHAUSTED_CLOSING, BackgroundMemoryReview, INTERRUPTED_CALL_RESULT,
@@ -86,8 +86,8 @@ pub use types::{
     ContextFragment, CoreProfile, CoreProfileSchema, CoreProfileSlotSpec, DenialSource, Envelope,
     FailureCode, FragmentKind, FragmentRole, HostNotice, InputPreamble, InstanceId,
     InstructionBlock, InstructionSource, MAX_HOST_NOTICE_BYTES, MAX_NOTEBOOK_DIFF_BYTES,
-    ModelPolicy, ModelRef, NotebookDiff, OnSteerPolicy, PendingInteraction, PortSpec, ProfilePatch,
-    PromptLayers, RECEIPT_NOTE, ReasoningBlock, ReasoningEffort, ResumeDecision, SenderRef,
-    SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
-    ToolReceipt, ToolSpec, TrustLevel, TurnOutcome, validate_agent_name,
+    MAY_HAVE_RUN, ModelPolicy, ModelRef, NotebookDiff, OnSteerPolicy, PendingInteraction, PortSpec,
+    ProfilePatch, PromptLayers, RECEIPT_NOTE, ReasoningBlock, ReasoningEffort, ResumeDecision,
+    SenderRef, SkillSummary, SpawnMode, SteerMessage, StopReason, StreamMode, TemplateSpec,
+    TokenUsage, ToolReceipt, ToolSpec, TrustLevel, TurnOutcome, validate_agent_name,
 };

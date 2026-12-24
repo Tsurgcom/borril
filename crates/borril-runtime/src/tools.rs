@@ -6,13 +6,13 @@ use crate::context::ActorContext;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterToolInput, BeforeToolDecision, BeforeToolInput, HookHandler};
 use crate::live_permissions::LivePermissions;
-use crate::receipt::ReceiptSink;
+use crate::receipt::{ReceiptSink, StartedCalls};
 use crate::runtime::RuntimeInner;
 use crate::schema::{format_validation_error, validate_json_schema};
 use crate::store::{ArtifactRecord, BorrilStore};
 use crate::subagent::SubagentRequest;
 use crate::telemetry::{GenAiSpan, TelemetryExporter, now_unix_nano};
-use crate::typed_tool::FATAL_TOOL_ERROR_PREFIX;
+use crate::typed_tool::{FATAL_TOOL_ERROR_PREFIX, without_fatal_mark};
 use async_trait::async_trait;
 use borril_kernel::{
     CALL_TOOL_NAME, ConcurrencyClass, ExecutableToolCall, GateVerdict, HookVerdict,
@@ -1424,10 +1424,9 @@ fn safe_utf8_suffix(s: &str, max_bytes: usize) -> &str {
 
 const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(350);
 
-/// What the model reads after the reason a call ended without its result: a host that went
-/// away, a timeout or a cancellation.
-pub const MAY_HAVE_RUN: &str =
-    "The call may already have run, so check what it did before calling it again.";
+pub use borril_kernel::MAY_HAVE_RUN;
+
+const NOT_STARTED: &str = "Not run: the turn was stopped before this call started.";
 
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -1449,6 +1448,11 @@ pub struct ToolBatchOptions {
     /// The permissions each call is checked against right before it runs. `None` runs every
     /// call of the batch.
     pub live_permissions: Option<LivePermissions>,
+    /// Records which calls reached their tool. Once it is stopped, no further one does.
+    pub started: StartedCalls,
+    /// Whether a fatal tool error ends the turn. With `false` it is an ordinary error for the
+    /// model, as in a subagent.
+    pub fatal_ends_turn: bool,
 }
 
 impl Default for ToolBatchOptions {
@@ -1463,6 +1467,8 @@ impl Default for ToolBatchOptions {
             event_bus: None,
             step_index: 0,
             live_permissions: None,
+            started: StartedCalls::default(),
+            fatal_ends_turn: true,
         }
     }
 }
@@ -1873,6 +1879,11 @@ async fn run_tool_call(
 
     let outcome = match pre_outcome {
         Some(intercepted) => intercepted,
+        None if call_ctx.cancel.is_cancelled() || !opts.started.begin(&call.call_id) => {
+            ToolExecutionOutcome::Error {
+                message: NOT_STARTED.into(),
+            }
+        }
         None => {
             let limit = call_timeout(handler.as_ref(), opts.tool_timeout, opts.max_tool_timeout);
             let raw = run_cancellable_tool_with_timeout(
@@ -1884,6 +1895,11 @@ async fn run_tool_call(
                 limit,
             )
             .await;
+            let raw = if opts.fatal_ends_turn {
+                raw
+            } else {
+                without_fatal_mark(raw)
+            };
             let raw = call_ctx.receipts.settle(raw).await;
 
             if let Some(ref hook) = hooks {

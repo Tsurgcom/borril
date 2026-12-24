@@ -123,7 +123,7 @@ pub use profile::{
     format_usd, fraction_to_permille, usd_to_micro,
 };
 pub use prompts::{BasePrompt, EnvironmentPrompt, ProjectInstructions, PromptSettings};
-pub use receipt::{ReceiptError, ReceiptSink};
+pub use receipt::{ReceiptError, ReceiptSink, StartedCalls};
 pub use runtime::{
     BorrilRuntime, DispatchHandle, EditHandle, ProviderSummary, ResumeHandle, RuntimeConfig,
     RuntimeError,

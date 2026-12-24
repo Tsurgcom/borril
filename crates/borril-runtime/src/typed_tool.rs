@@ -915,6 +915,15 @@ pub(crate) fn extract_fatal_tool_error(outcome: &ToolExecutionOutcome) -> Option
     }
 }
 
+pub(crate) fn without_fatal_mark(outcome: ToolExecutionOutcome) -> ToolExecutionOutcome {
+    match extract_fatal_tool_error(&outcome) {
+        Some(detail) => ToolExecutionOutcome::Error {
+            message: detail.to_string(),
+        },
+        None => outcome,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ToolRegistrationMeta {
     pub spec: Option<ToolSpec>,

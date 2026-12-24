@@ -19,15 +19,16 @@ use crate::permissions::{
 };
 use crate::rewind;
 use crate::state::{
-    BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState,
-    SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
+    BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint,
+    StoppedCalls, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase,
+    TurnState,
 };
 use crate::time::{EpochFacts, ZoneOffset, message_stamp, render_budget_note, render_epoch_date};
 use crate::tool_call::ResolvedToolCall;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
-    OnSteerPolicy, PendingInteraction, ResumeDecision, SenderRef, StopReason, StreamMode,
-    TemplateSpec, TokenUsage, ToolReceipt, TrustLevel, TurnOutcome,
+    MAY_HAVE_RUN, OnSteerPolicy, PendingInteraction, ResumeDecision, SenderRef, StopReason,
+    StreamMode, TemplateSpec, TokenUsage, ToolReceipt, TrustLevel, TurnOutcome,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -78,6 +79,9 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             receipts,
             turn_ended,
         } => handle_receipts_recovered(state, &turn_id, receipts, turn_ended),
+        KernelEvent::CallsStopped { batch_id, stopped } => {
+            handle_calls_stopped(state, batch_id, stopped)
+        }
         KernelEvent::HostResume {
             interaction_id,
             decision,
@@ -1458,13 +1462,13 @@ fn handle_receipts_recovered(
     receipts: Vec<ToolReceipt>,
     turn_ended: bool,
 ) -> Vec<Effect> {
-    if let Some(turn) = state.active_turn.as_mut() {
-        if turn.turn_id == turn_id {
-            turn.receipts = receipts;
-        }
+    if state.active_turn.is_some() {
         return Vec::new();
     }
-    if state.suspended.is_some() {
+    if let Some(snapshot) = state.suspended.as_ref() {
+        if snapshot.turn_id == turn_id {
+            state.suspended_receipts = receipts;
+        }
         return Vec::new();
     }
     let mut effects = Vec::new();
@@ -1491,6 +1495,52 @@ fn handle_receipts_recovered(
         });
     }
     effects
+}
+
+fn handle_calls_stopped(
+    state: &mut InstanceState,
+    batch_id: u64,
+    stopped: StoppedCalls,
+) -> Vec<Effect> {
+    let Some(turn) = state.active_turn.as_mut() else {
+        return Vec::new();
+    };
+    if !matches!(turn.phase, TurnPhase::ExecutingTools { batch_id: active, .. } if active == batch_id)
+    {
+        return Vec::new();
+    }
+    let halting = turn.halting.take();
+    turn.stopped = Some(stopped);
+    match halting {
+        Some(reason) => settle_remaining_for_halt(state, reason),
+        None => Vec::new(),
+    }
+}
+
+/// Whether a call without a result may have had its effect. Without a report from the
+/// runtime every call may have.
+fn may_have_run(call: &PendingToolCall, stopped: Option<&StoppedCalls>) -> bool {
+    stopped.is_none_or(|stopped| stopped.started.contains(&call.call_id))
+}
+
+/// The result of an unfinished call of a stopped batch: its receipt when it left one, and
+/// otherwise that `reason` ended it.
+fn stopped_call_result(
+    call: &PendingToolCall,
+    running: bool,
+    stopped: Option<&StoppedCalls>,
+    reason: &str,
+    source: DenialSource,
+) -> ToolCallResult {
+    if let Some(result) =
+        stopped.and_then(|stopped| ToolCallResult::from_receipts(call, &stopped.receipts))
+    {
+        return result;
+    }
+    if running && may_have_run(call, stopped) {
+        return ToolCallResult::aborted(call, &format!("{reason}. {MAY_HAVE_RUN}"), source);
+    }
+    ToolCallResult::aborted(call, reason, source)
 }
 
 pub(crate) fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u32 {
@@ -2931,10 +2981,11 @@ fn handle_tool_call_finished(
             }));
         }
         ToolExecutionOutcome::Error { message } => {
-            let result =
-                ToolCallResult::error_with_trust(&call, json!({ "error": message }), trust, None);
-            let raw_len = result.raw_byte_len;
             let turn = state.active_turn.as_mut().unwrap();
+            let result =
+                ToolCallResult::error_with_trust(&call, json!({ "error": message }), trust, None)
+                    .beside_receipt(&turn.earlier_receipts);
+            let raw_len = result.raw_byte_len;
             let report = turn.guardrails.record_outcome(OutcomeObservation {
                 call_id: &call.call_id,
                 tool_name: &effective_name,
@@ -2969,7 +3020,18 @@ fn handle_tool_call_finished(
     }
 
     if let Some(reason) = guardrail_halt {
-        effects.extend(settle_remaining_for_halt(state, batch_id, reason));
+        let unfinished = match state.active_turn.as_ref().map(|turn| &turn.phase) {
+            Some(TurnPhase::ExecutingTools { slots, .. }) => {
+                slots.iter().any(|slot| !slot.is_settled())
+            }
+            _ => false,
+        };
+        if unfinished && let Some(turn) = state.active_turn.as_mut() {
+            turn.halting = Some(reason);
+            effects.push(Effect::StopToolBatch { batch_id });
+        } else {
+            effects.extend(settle_remaining_for_halt(state, reason));
+        }
         return effects;
     }
 
@@ -3000,7 +3062,10 @@ fn handle_time_budget_elapsed(
 
     let template = state.template.clone();
     let turn = state.active_turn.as_mut().unwrap();
-    let receipts = std::mem::take(&mut turn.receipts);
+    let stopped = turn.stopped.take();
+    let receipts = stopped
+        .as_ref()
+        .map_or(&[][..], |stopped| stopped.receipts.as_slice());
     let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase else {
         return Vec::new();
     };
@@ -3017,8 +3082,13 @@ fn handle_time_budget_elapsed(
             ToolCallSlot::Running(call) => {
                 let tool_name = resolve_call_policy(&template, call)
                     .map_or_else(|_| call.tool_name.clone(), |resolved| resolved.name);
-                let result = ToolCallResult::from_receipts(call, &receipts)
-                    .unwrap_or_else(|| refused(call, TIME_BUDGET_TOOL_STOPPED));
+                let text = if may_have_run(call, stopped.as_ref()) {
+                    TIME_BUDGET_TOOL_STOPPED
+                } else {
+                    TIME_BUDGET_TOOL_REFUSAL
+                };
+                let result = ToolCallResult::from_receipts(call, receipts)
+                    .unwrap_or_else(|| refused(call, text));
                 effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {
                     turn_id: turn_id.to_string(),
                     call_id: call.call_id.clone(),
@@ -3029,7 +3099,10 @@ fn handle_time_budget_elapsed(
                 }));
                 result
             }
-            ToolCallSlot::AwaitingResume { call, .. } => refused(call, TIME_BUDGET_TOOL_REFUSAL),
+            ToolCallSlot::AwaitingResume { call, .. } => {
+                ToolCallResult::from_receipts(call, receipts)
+                    .unwrap_or_else(|| refused(call, TIME_BUDGET_TOOL_REFUSAL))
+            }
         };
         *slot = ToolCallSlot::Settled(stopped);
     }
@@ -3186,36 +3259,33 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
     effects
 }
 
-fn settle_remaining_for_halt(
-    state: &mut InstanceState,
-    batch_id: u64,
-    reason: String,
-) -> Vec<Effect> {
+fn settle_remaining_for_halt(state: &mut InstanceState, reason: String) -> Vec<Effect> {
     let mut effects = Vec::new();
     let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
     let mut to_persist = Vec::new();
 
     if let Some(turn) = state.active_turn.as_mut() {
         turn.pending_advisories.clear();
+        let stopped = turn.stopped.take();
         if let TurnPhase::ExecutingTools { slots, .. } = &mut turn.phase {
-            if slots.iter().any(|s| s.is_running()) {
-                effects.push(Effect::CancelToolBatch { batch_id });
-            }
             for slot in slots.iter_mut() {
-                match slot {
+                let (call, running) = match slot {
                     ToolCallSlot::Settled(r) => {
                         to_persist.push(r.clone());
+                        continue;
                     }
-                    ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => {
-                        let aborted = ToolCallResult::aborted(
-                            c,
-                            GUARDRAIL_ABORTED_REASON,
-                            DenialSource::Policy,
-                        );
-                        to_persist.push(aborted.clone());
-                        *slot = ToolCallSlot::Settled(aborted);
-                    }
-                }
+                    ToolCallSlot::Running(call) => (call, true),
+                    ToolCallSlot::AwaitingResume { call, .. } => (call, false),
+                };
+                let result = stopped_call_result(
+                    call,
+                    running,
+                    stopped.as_ref(),
+                    GUARDRAIL_ABORTED_REASON,
+                    DenialSource::Policy,
+                );
+                to_persist.push(result.clone());
+                *slot = ToolCallSlot::Settled(result);
             }
         }
     }
@@ -3253,7 +3323,11 @@ fn handle_suspension_persisted(state: &mut InstanceState, interaction_id: String
     state.suspended = Some(snapshot);
     state.pending_steers.clear();
     state.lifecycle = LifecycleState::Suspended;
-    state.active_turn = None;
+    state.suspended_receipts = state
+        .active_turn
+        .take()
+        .map(|turn| turn.earlier_receipts)
+        .unwrap_or_default();
 
     if let Some(request) = judge {
         return vec![Effect::JudgeToolCall { request }];
@@ -3649,6 +3723,8 @@ fn resume_suspended(
         .seed_spent(snapshot.tree_spent_microdollars);
     let mut turn = TurnState::from_snapshot(&snapshot);
     turn.start_clock(now_ms);
+    turn.earlier_receipts = std::mem::take(&mut state.suspended_receipts);
+    let receipts = &turn.earlier_receipts;
     let mut resume_call: Option<ExecutableToolCall> = None;
     let mut edited: Option<ExecutableToolCall> = None;
     let mut answered: Option<HostEvent> = None;
@@ -3711,7 +3787,8 @@ fn resume_suspended(
                             false,
                             TrustLevel::Trusted,
                             None,
-                        );
+                        )
+                        .beside_receipt(receipts);
                         answered = Some(HostEvent::ToolSettled {
                             turn_id: snapshot.turn_id.clone(),
                             call_id: call.call_id.clone(),
@@ -3722,11 +3799,9 @@ fn resume_suspended(
                         *slot = ToolCallSlot::Settled(result);
                     }
                     ResumeDecision::Reject { source, reason } => {
-                        *slot = ToolCallSlot::Settled(ToolCallResult::error(
-                            &call,
-                            json!({ "denied": reason }),
-                            Some(source),
-                        ));
+                        let denied =
+                            ToolCallResult::error(&call, json!({ "denied": reason }), Some(source));
+                        *slot = ToolCallSlot::Settled(denied.beside_receipt(receipts));
                     }
                 }
             }
@@ -4704,7 +4779,8 @@ fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -
     state.pending_steers = snapshot.pending_steers.into_iter().collect();
 
     let mut effects = Vec::new();
-    let entries = persist_cancelled_slots(state, &turn_id, snapshot.batch_slots);
+    let waited = take_waiting_calls(state);
+    let entries = persist_cancelled_slots(state, &turn_id, snapshot.batch_slots, Some(&waited));
     if !entries.is_empty() {
         effects.push(Effect::PersistFrameAppend {
             fence: state.fence,
@@ -4719,23 +4795,36 @@ fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -
     effects
 }
 
+fn take_waiting_calls(state: &mut InstanceState) -> StoppedCalls {
+    StoppedCalls {
+        receipts: std::mem::take(&mut state.suspended_receipts),
+        started: Vec::new(),
+    }
+}
+
 fn persist_cancelled_slots(
     state: &mut InstanceState,
     turn_id: &str,
     slots: Vec<ToolCallSlot>,
+    stopped: Option<&StoppedCalls>,
 ) -> Vec<FrameEntry> {
     let mut entries = Vec::with_capacity(slots.len());
     for slot in slots {
-        let result = match slot {
-            ToolCallSlot::Settled(r) => r,
-            ToolCallSlot::Running(c) | ToolCallSlot::AwaitingResume { call: c, .. } => state
-                .active_turn
-                .as_ref()
-                .and_then(|turn| ToolCallResult::from_receipts(&c, &turn.receipts))
-                .unwrap_or_else(|| {
-                    ToolCallResult::aborted(&c, CANCELLED_BY_USER_REASON, DenialSource::User)
-                }),
+        let (call, running) = match slot {
+            ToolCallSlot::Settled(result) => {
+                entries.push(push_tool_result(state, turn_id, result, true));
+                continue;
+            }
+            ToolCallSlot::Running(call) => (call, true),
+            ToolCallSlot::AwaitingResume { call, .. } => (call, false),
         };
+        let result = stopped_call_result(
+            &call,
+            running,
+            stopped,
+            CANCELLED_BY_USER_REASON,
+            DenialSource::User,
+        );
         entries.push(push_tool_result(state, turn_id, result, true));
     }
     entries
@@ -4818,7 +4907,8 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
             }
         }
         TurnPhase::ReviewingToolCalls { slots, .. } => {
-            let entries = persist_cancelled_slots(state, &turn_id, slots);
+            let none_started = StoppedCalls::default();
+            let entries = persist_cancelled_slots(state, &turn_id, slots, Some(&none_started));
             if !entries.is_empty() {
                 effects.push(Effect::PersistFrameAppend {
                     fence: state.fence,
@@ -4828,7 +4918,11 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
         }
         TurnPhase::ExecutingTools { batch_id, slots } => {
             effects.push(Effect::CancelToolBatch { batch_id });
-            let entries = persist_cancelled_slots(state, &turn_id, slots);
+            let stopped = state
+                .active_turn
+                .as_mut()
+                .and_then(|turn| turn.stopped.take());
+            let entries = persist_cancelled_slots(state, &turn_id, slots, stopped.as_ref());
             if !entries.is_empty() {
                 effects.push(Effect::PersistFrameAppend {
                     fence: state.fence,
@@ -4838,7 +4932,9 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
         }
         TurnPhase::PersistingSuspension { snapshot } => {
             state.suspended = None;
-            let entries = persist_cancelled_slots(state, &turn_id, snapshot.batch_slots);
+            let waited = take_waiting_calls(state);
+            let entries =
+                persist_cancelled_slots(state, &turn_id, snapshot.batch_slots, Some(&waited));
             if !entries.is_empty() {
                 effects.push(Effect::PersistFrameAppend {
                     fence: state.fence,

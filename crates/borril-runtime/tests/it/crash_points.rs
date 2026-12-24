@@ -600,6 +600,12 @@ async fn a_neighbours_fatal_error_keeps_the_receipt(h: Harness) {
     a_failed_turn_keeps_its_receipt(h, vec![vec![refund_that("returns"), call("broken")]]).await;
 }
 
+async fn a_guardrail_halt_keeps_the_receipt(h: Harness) {
+    let ping = || vec![call("ping")];
+    let last = vec![call("ping"), refund_that("returns")];
+    a_failed_turn_keeps_its_receipt(h, vec![ping(), ping(), ping(), last]).await;
+}
+
 async fn a_refused_result_write_keeps_the_receipt(h: Harness) {
     let model = script(vec![
         ScriptedProvider::tool_calls([refund_that("returns")]).into(),
@@ -671,6 +677,60 @@ async fn a_session_with_an_unreadable_receipt_is_reported_and_keeps_it(h: Harnes
     the_next_turn_reads_the_receipt(&h, runtime, &model).await;
 }
 
+async fn a_suspended_call_keeps_its_receipt(h: Harness, cancel: bool) {
+    let mut replies = vec![ScriptedProvider::tool_calls([call("refund_and_ask")]).into()];
+    if !cancel {
+        replies.push(ScriptedProvider::text("Not told.").into());
+    }
+    replies.push(ScriptedProvider::text("Noted.").into());
+    let model = script(replies);
+    let runtime = h.boot(model.clone()).await;
+    let session = runtime.session("assistant", "ada");
+    let outcome = session.send("refund it").await.unwrap().collect_result();
+    let outcome = outcome.await.unwrap().outcome;
+    let TurnOutcome::Suspended { interaction, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let id = session.instance_id();
+    assert_eq!(h.store.load_tool_receipts(id).await.unwrap().len(), 1);
+    if cancel {
+        runtime.prewarm(id).await.unwrap();
+        assert!(runtime.is_resident(id).await);
+        session.cancel().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while h.tool_results(id).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cancelled turn ends");
+    } else {
+        let resumed = session
+            .reject(&interaction.interaction_id, "leave it")
+            .await
+            .unwrap();
+        let resumed = resumed.collect_result().await.unwrap().outcome;
+        assert!(completed(&resumed, "Not told."), "{resumed:?}");
+    }
+    let results = h.tool_results(id).await;
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["receipt"], receipt_result()["receipt"]);
+    assert_eq!(results[0].get("denied").is_some(), !cancel, "{results:?}");
+    let reply = session.run("what happened?").await.unwrap();
+    assert!(completed(&reply.outcome, "Noted."), "{:?}", reply.outcome);
+    let seen = format!("{:?}", model.seen_requests().last().unwrap());
+    assert!(seen.contains("re_1"), "{seen}");
+    runtime.shutdown().await;
+}
+
+async fn cancelling_a_suspended_turn_keeps_the_receipt(h: Harness) {
+    a_suspended_call_keeps_its_receipt(h, true).await;
+}
+
+async fn rejecting_a_suspended_call_keeps_the_receipt(h: Harness) {
+    a_suspended_call_keeps_its_receipt(h, false).await;
+}
+
 macro_rules! sqlite_live {
     ($name:ident, $case:ident) => {
         #[tokio::test]
@@ -693,10 +753,55 @@ sqlite_live!(
     sqlite_stop_between_the_failure_and_its_history,
     a_stop_between_the_failure_and_its_history_keeps_the_receipt
 );
+sqlite_live!(sqlite_guardrail_halt, a_guardrail_halt_keeps_the_receipt);
 sqlite_live!(
     sqlite_unreadable_receipt,
     a_session_with_an_unreadable_receipt_is_reported_and_keeps_it
 );
+sqlite_live!(
+    sqlite_cancelled_suspended_turn,
+    cancelling_a_suspended_turn_keeps_the_receipt
+);
+sqlite_live!(
+    sqlite_rejected_suspended_call,
+    rejecting_a_suspended_call_keeps_the_receipt
+);
+
+#[tokio::test]
+async fn a_user_stop_says_that_a_running_call_may_have_run() {
+    let h = Harness::sqlite();
+    let runtime = h
+        .boot(script(vec![
+            ScriptedProvider::tool_calls([call("send_email"), call("ping")]).into(),
+        ]))
+        .await;
+    let session = runtime.session("assistant", "ada");
+    let turn = session.send("send it").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while h.calls.of("send_email").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tool starts");
+    session.cancel().await;
+    turn.collect_result().await.unwrap();
+    assert_eq!(
+        h.tool_results(session.instance_id()).await,
+        vec![
+            json!({ "aborted": format!(
+                "Cancelled by user. {}",
+                borril_runtime::tools::MAY_HAVE_RUN
+            ) }),
+            json!({ "aborted": "Cancelled by user" }),
+        ]
+    );
+    runtime.shutdown().await;
+    assert!(
+        h.calls.of("ping").is_empty(),
+        "a call that waited never starts after the stop"
+    );
+}
 
 #[tokio::test]
 async fn sqlite_crash_after_a_receipt_answers_with_it() {
@@ -925,9 +1030,18 @@ mod postgres {
         postgres_stop_between_the_failure_and_its_history,
         a_stop_between_the_failure_and_its_history_keeps_the_receipt
     );
+    pg_live!(postgres_guardrail_halt, a_guardrail_halt_keeps_the_receipt);
     pg_live!(
         postgres_unreadable_receipt,
         a_session_with_an_unreadable_receipt_is_reported_and_keeps_it
+    );
+    pg_live!(
+        postgres_cancelled_suspended_turn,
+        cancelling_a_suspended_turn_keeps_the_receipt
+    );
+    pg_live!(
+        postgres_rejected_suspended_call,
+        rejecting_a_suspended_call_keeps_the_receipt
     );
 
     pg_case!(

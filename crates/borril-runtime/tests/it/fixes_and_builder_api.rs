@@ -3120,6 +3120,67 @@ async fn a_sweep_leaves_the_lease_of_a_session_that_is_loading() {
     rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_stop_that_cannot_read_the_receipts_keeps_them() {
+    let store = faulty_store(None);
+    let (paid_tx, mut paid) = tokio::sync::mpsc::unbounded_channel();
+    let model = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            ScriptedProvider::tool_calls([("refund", serde_json::json!({}))]),
+            ScriptedProvider::text("Noted."),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(model.clone())
+        .maintenance(false)
+        .agent(
+            AgentDef::new("cashier").model("mock/demo-1").with_tool(
+                tool_fn("refund", move |_: EmptyArgs, cx: ToolCx| {
+                    let paid = paid_tx.clone();
+                    async move {
+                        cx.receipt(serde_json::json!({ "refund_id": "re_1" }))
+                            .await?;
+                        let _ = paid.send(());
+                        cx.cancel.cancelled().await;
+                        Ok::<_, ToolError>("cancelled".to_string())
+                    }
+                })
+                .mutating()
+                .permission(Permission::Allow),
+            ),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("cashier", "ada");
+    let turn = session.send("refund it").await.unwrap();
+    within("the refund", paid.recv()).await.unwrap();
+    store.refuse_reads.store(true, Ordering::SeqCst);
+    session.cancel().await;
+    let id = session.instance_id();
+    within("the session unloads", async {
+        while rt.is_resident(id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    store.refuse_reads.store(false, Ordering::SeqCst);
+    let ended = within("the turn ends", turn.collect_result())
+        .await
+        .unwrap()
+        .outcome;
+    assert!(matches!(ended, TurnOutcome::Failed { .. }), "{ended:?}");
+    assert_eq!(store.load_tool_receipts(id).await.unwrap().len(), 1);
+
+    let reply = session.run("what happened?").await.unwrap();
+    assert_eq!(reply.text, "Noted.");
+    let seen = format!("{:?}", model.seen_requests().last().unwrap());
+    assert!(seen.contains("re_1"), "{seen}");
+    rt.shutdown().await;
+}
+
 async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await

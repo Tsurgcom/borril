@@ -2,7 +2,7 @@ use crate::budget::SpendLimit;
 use crate::frame::{ContextEditReplacement, FrameEntry, ProjectedRequest, PruneCandidate};
 use crate::permissions::{JudgeDecision, JudgeRequest};
 use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
-use crate::state::{PendingToolCall, SuspendedSnapshot};
+use crate::state::{PendingToolCall, StoppedCalls, SuspendedSnapshot};
 use crate::time::{EpochFacts, ZoneOffset};
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, ContentPart, CoreProfile, Envelope,
@@ -267,15 +267,24 @@ pub enum KernelEvent {
     },
     /// Receipts that calls of `turn_id` left and that have no result yet.
     ///
-    /// After a restart it is sent before the turn starts again and before
-    /// [`SteersRecovered`](Self::SteersRecovered), and each receipt settles its call in
-    /// history. `turn_ended` is set when the turn won't start again, and then nothing is
-    /// announced for it. While the turn runs, it is sent right before a cancel or the end of
-    /// the time budget, which then answers the calls it stops with their receipts.
+    /// It is sent when the instance is loaded, before the turn starts again and before
+    /// [`SteersRecovered`](Self::SteersRecovered), and right after the end of a turn that
+    /// failed without results for its calls. Each receipt settles its call in history.
+    /// `turn_ended` is set when the turn won't start again, and then nothing is announced for
+    /// it. A suspended turn keeps the receipts for the calls it ends without running them.
     ReceiptsRecovered {
         turn_id: String,
         receipts: Vec<ToolReceipt>,
         turn_ended: bool,
+    },
+    /// The runtime stopped the calls of a batch, so none of them starts or records a receipt
+    /// any more.
+    ///
+    /// It is sent right before a cancel or the end of the time budget, which then answers each
+    /// call by what it had done, and in answer to [`Effect::StopToolBatch`].
+    CallsStopped {
+        batch_id: u64,
+        stopped: StoppedCalls,
     },
     HostResume {
         interaction_id: String,
@@ -519,6 +528,11 @@ pub enum Effect {
         calls: Vec<ExecutableToolCall>,
     },
     CancelToolBatch {
+        batch_id: u64,
+    },
+    /// Cancels the batch's calls as [`CancelToolBatch`](Self::CancelToolBatch) does and answers
+    /// with [`KernelEvent::CallsStopped`], before any other event.
+    StopToolBatch {
         batch_id: u64,
     },
     RunPortGate {

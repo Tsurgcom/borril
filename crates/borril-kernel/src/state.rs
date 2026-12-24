@@ -168,6 +168,32 @@ impl ToolCallResult {
         ))
     }
 
+    /// Adds the receipt that the call left before it ended this way, if there is one.
+    pub fn beside_receipt(self, receipts: &[ToolReceipt]) -> Self {
+        let Some(receipt) = receipts.iter().find(|r| r.call_id == self.call_id) else {
+            return self;
+        };
+        let mut content = match self.content {
+            Value::Object(fields) => fields,
+            other => serde_json::Map::from_iter([("result".to_string(), other)]),
+        };
+        if let Value::Object(fields) = ToolReceipt::result_content(receipt.content.clone()) {
+            content.extend(fields);
+        }
+        let trust = match receipt.trust {
+            TrustLevel::UntrustedExternal => TrustLevel::UntrustedExternal,
+            TrustLevel::Trusted => self.trust,
+        };
+        Self::new(
+            self.call_id,
+            self.tool_name,
+            Value::Object(content),
+            self.is_error,
+            trust,
+            self.denial_source,
+        )
+    }
+
     /// Replaces the recorded raw length, for a result measured by its tool.
     pub fn with_raw_byte_len(mut self, raw_byte_len: usize) -> Self {
         self.raw_byte_len = raw_byte_len;
@@ -219,6 +245,15 @@ impl ToolCallSlot {
     pub fn is_settled(&self) -> bool {
         matches!(self, Self::Settled(_))
     }
+}
+
+/// What the calls of a batch had done when the runtime stopped them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoppedCalls {
+    /// The receipts they left.
+    pub receipts: Vec<ToolReceipt>,
+    /// The IDs of the calls whose tool had been called.
+    pub started: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,8 +436,12 @@ pub struct TurnState {
     pub time_used_before_ms: u64,
     /// The call a person's answer resumed, with the principal that answered it.
     pub answered_by: Option<(String, String)>,
-    /// What the running calls recorded, for a stop that gives them no result.
-    pub receipts: Vec<ToolReceipt>,
+    /// Receipts that the turn's calls left before the turn had to wait.
+    pub earlier_receipts: Vec<ToolReceipt>,
+    /// What the batch's calls had done, once the runtime has stopped them.
+    pub stopped: Option<StoppedCalls>,
+    /// Why a guardrail ends the turn, once the runtime has stopped the batch's calls.
+    pub halting: Option<String>,
 }
 
 impl TurnState {
@@ -431,7 +470,9 @@ impl TurnState {
             clock_ms: 0,
             time_used_before_ms: 0,
             answered_by: None,
-            receipts: Vec::new(),
+            earlier_receipts: Vec::new(),
+            stopped: None,
+            halting: None,
         }
     }
 
@@ -478,7 +519,9 @@ impl TurnState {
             clock_ms: 0,
             time_used_before_ms: snapshot.time_used_ms,
             answered_by: None,
-            receipts: Vec::new(),
+            earlier_receipts: Vec::new(),
+            stopped: None,
+            halting: None,
         }
     }
 }
@@ -544,6 +587,8 @@ pub struct InstanceState {
     pub background_compaction_stalled: bool,
     pub active_turn: Option<TurnState>,
     pub suspended: Option<SuspendedSnapshot>,
+    /// Receipts that calls of the suspended turn left before they had to wait.
+    pub suspended_receipts: Vec<ToolReceipt>,
     pub pending_steers: VecDeque<SteerMessage>,
     pub pending_notices: VecDeque<HostNotice>,
     pub pending_notebook_diffs: VecDeque<crate::types::NotebookDiff>,
@@ -602,6 +647,7 @@ impl InstanceState {
             background_compaction_stalled: false,
             active_turn: None,
             suspended: None,
+            suspended_receipts: Vec::new(),
             pending_steers: VecDeque::new(),
             pending_notices: VecDeque::new(),
             pending_notebook_diffs: VecDeque::new(),

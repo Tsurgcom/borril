@@ -121,7 +121,7 @@ A step is one pass from `CallingModel` back to `Preparing`. The turn ends when t
 | Input | `MailboxPop`, `SteeringArrived`, `NoticeArrived`, `SteersRecovered`, `ReceiptsRecovered`, `HostResume`, `CancelRequested` |
 | Store acknowledgements | `ToolCallsPersisted`, `SuspensionPersisted`, `TurnCommitted`, `FenceLost` |
 | Model | `ModelOutputStarted`, `ModelPartialText`, `ModelCompleted`, `ModelFailed`, `ModelCallUnaffordable`, `BackoffElapsed` |
-| Tools | `ToolCallsReviewed`, `ToolCallFinished`, `TimeBudgetElapsed`, `PortGateResult` |
+| Tools | `ToolCallsReviewed`, `ToolCallFinished`, `CallsStopped`, `TimeBudgetElapsed`, `PortGateResult` |
 | Judge | `JudgeVerdictReady`, `JudgeRecovery` |
 | Compaction | `ContextPruned`, `ContextPruningFailed`, `CompactionCompleted`, `CompactionFailed`, `BackgroundCompactionFinished`, `IdleCompactionDue`, `CompactRequested` |
 | Lifecycle | `IdleTimerFired` |
@@ -135,7 +135,7 @@ A step is one pass from `CallingModel` back to `Preparing`. The turn ends when t
 | --- | --- |
 | Fenced writes | `PersistFrameAppend`, `PersistToolCalls`, `PersistSuspension`, `ClearSuspension`, `CommitTurn`, `PersistCheckpoint`, `PersistHeadMove`, `ArmIdleCompaction` |
 | Model | `CallModel`, `CancelModelStream`, `ScheduleBackoff`, `PruneContext`, `CompactContext`, `CancelBackgroundCompaction`, `JudgeToolCall` |
-| Tools | `ReviewToolCalls`, `ExecuteToolBatch`, `CancelToolBatch`, `RunPortGate` |
+| Tools | `ReviewToolCalls`, `ExecuteToolBatch`, `StopToolBatch`, `CancelToolBatch`, `RunPortGate` |
 | Output | `EmitHostEvent`, `SendBusMessage`, `HeadMoveRefused` |
 | Lifecycle | `SuspendAndEvict`, `EvictToHibernation`, `AbortOnFenceLost` |
 

@@ -340,6 +340,53 @@ async fn wait_for(rx: &mut mpsc::UnboundedReceiver<()>) {
 }
 
 #[tokio::test]
+async fn a_subagent_reads_the_receipt_beside_a_fatal_error() {
+    let router = Router::new(|request| match last_result(request) {
+        None => call("c_refund", "refund", json!({})),
+        Some(_) => text("helper done"),
+    });
+    let rt = BorrilRuntime::builder()
+        .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+        .provider(router.clone())
+        .tool(
+            tool_fn("refund", |_: EmptyArgs, cx: ToolCx| async move {
+                cx.receipt(json!({ "refund_id": "re_1" })).await?;
+                Err::<String, _>(ToolError::fatal("the printer is on fire"))
+            })
+            .mutating()
+            .permission(Permission::Allow),
+        )
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["refund"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    let parent = InstanceId::new("boss", "alice");
+    rt.prewarm(&parent).await.unwrap();
+    let spawned = rt
+        .spawn_subagent(&parent_ctx(&parent, "c_spawn"), dig())
+        .await
+        .unwrap();
+    assert_eq!(spawned.status, SubagentStatus::Completed);
+    let requests = router.requests_for("HELPER");
+    let result = result_for(requests.last().unwrap(), "c_refund").unwrap();
+    let error = result["error"].as_str().unwrap();
+    assert!(error.starts_with("the printer is on fire"), "{error:?}");
+    assert!(error.contains(r#"{"refund_id":"re_1"}"#), "{error:?}");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_stopped_subagent_resumes_with_its_history() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let router = Router::new(helper_script);

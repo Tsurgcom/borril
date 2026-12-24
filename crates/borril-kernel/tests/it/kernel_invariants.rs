@@ -1,5 +1,5 @@
 use borril_kernel::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn pop(envelope: Envelope) -> KernelEvent {
@@ -8736,20 +8736,201 @@ fn invariant_15h_a_receipt_of_an_ended_turn_is_kept_in_history_without_an_event(
     );
 }
 
+fn tool_results(state: &InstanceState) -> Vec<(String, bool, Value)> {
+    state
+        .frame
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            FrameEntryKind::ToolResult(result) => Some((
+                result.call_id.clone(),
+                result.is_error,
+                result.content.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn running_batch(calls: Vec<PendingToolCall>) -> (InstanceState, u64) {
+    let mut state = new_instance(10, false);
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: first_call_model_id(&effects),
+            response: tool_response(calls),
+        },
+    );
+    let batch_id = first_batch_id(&effects);
+    step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+    (state, batch_id)
+}
+
+fn stopped(batch_id: u64, receipts: Vec<ToolReceipt>, started: &[&str]) -> KernelEvent {
+    KernelEvent::CallsStopped {
+        batch_id,
+        stopped: StoppedCalls {
+            receipts,
+            started: started.iter().map(ToString::to_string).collect(),
+        },
+    }
+}
+
 #[test]
-fn invariant_15i_a_stop_answers_a_running_call_with_its_receipt() {
-    let start = 2_000_000;
-    for stop in [
+fn invariant_15j_a_guardrail_halt_stops_the_calls_before_it_answers_them() {
+    let same = |id: &str| PendingToolCall::new(id, "propose_plan", json!({}));
+    let (mut state, batch_id) = running_batch(vec![
+        same("p1"),
+        same("p2"),
+        same("p3"),
+        same("p4"),
+        PendingToolCall::new("refund", "check_sympy", json!({"b": 1})),
+        PendingToolCall::new("mail", "check_sympy", json!({"b": 2})),
+        PendingToolCall::new("queued", "check_sympy", json!({"b": 3})),
+    ]);
+    let mut effects = Vec::new();
+    for call_id in ["p1", "p2", "p3", "p4"] {
+        effects = step(
+            &mut state,
+            KernelEvent::ToolCallFinished {
+                now_ms: 1_000,
+                batch_id,
+                call_id: call_id.into(),
+                outcome: ok_outcome(),
+            },
+        );
+    }
+    assert!(
+        effects.contains(&Effect::StopToolBatch { batch_id }),
+        "{effects:?}"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistFrameAppend { .. })),
+        "nothing is answered before the calls have stopped: {effects:?}"
+    );
+    assert!(
+        step(
+            &mut state,
+            stopped(batch_id + 1, vec![receipt("refund")], &["mail"])
+        )
+        .is_empty(),
+        "another batch's report changes nothing"
+    );
+
+    let effects = step(
+        &mut state,
+        stopped(batch_id, vec![receipt("refund")], &["refund", "mail"]),
+    );
+    let results = tool_results(&state);
+    let of = |id: &str| {
+        let (_, is_error, content) = results.iter().find(|(call, ..)| call == id).unwrap();
+        (*is_error, content.to_string())
+    };
+    let (is_error, refund) = of("refund");
+    assert!(!is_error && refund.contains("re_1"), "{refund}");
+    assert!(of("mail").1.contains(MAY_HAVE_RUN), "{:?}", of("mail"));
+    assert!(of("queued").0);
+    assert!(!of("queued").1.contains(MAY_HAVE_RUN), "{:?}", of("queued"));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistFrameAppend { .. })),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn invariant_15k_a_suspended_call_keeps_its_receipt_however_it_ends() {
+    let endings = [
         KernelEvent::CancelRequested {
             reason: CancelReason::UserStop {
                 scope: CancelScope::Turn,
             },
         },
-        KernelEvent::TimeBudgetElapsed {
-            turn_id: "t1".into(),
-            batch_id: 1,
-            now_ms: start + 600_000,
+        KernelEvent::HostResume {
+            interaction_id: "ask".into(),
+            decision: ResumeDecision::Reject {
+                source: DenialSource::User,
+                reason: "no".into(),
+            },
+            now_ms: 3_000,
+            answerer: Default::default(),
         },
+    ];
+    for ending in endings {
+        let (mut state, batch_id) =
+            running_batch(vec![PendingToolCall::new("c1", "check_sympy", json!({}))]);
+        step(
+            &mut state,
+            KernelEvent::ToolCallFinished {
+                now_ms: 1_000,
+                batch_id,
+                call_id: "c1".into(),
+                outcome: ToolExecutionOutcome::Suspend {
+                    interaction: PendingInteraction {
+                        interaction_id: "ask".into(),
+                        kind: "approval".into(),
+                        prompt: "ok?".into(),
+                        payload: json!({}),
+                        on_steer: OnSteerPolicy::Keep,
+                    },
+                },
+            },
+        );
+        step(
+            &mut state,
+            KernelEvent::SuspensionPersisted {
+                interaction_id: "ask".into(),
+            },
+        );
+        assert!(state.suspended.is_some());
+        let noted = step(
+            &mut state,
+            KernelEvent::ReceiptsRecovered {
+                turn_id: "t1".into(),
+                receipts: vec![receipt("c1")],
+                turn_ended: false,
+            },
+        );
+        assert!(noted.is_empty(), "{noted:?}");
+
+        step(&mut state, ending);
+        let results = tool_results(&state);
+        assert_eq!(results.len(), 1, "{results:?}");
+        let content = results[0].2.to_string();
+        assert!(content.contains("re_1"), "{content}");
+        assert!(state.suspended_receipts.is_empty());
+    }
+}
+
+#[test]
+fn invariant_15i_a_stop_answers_a_running_call_by_what_it_had_done() {
+    let start = 2_000_000;
+    for (stop, may_have_run, not_run) in [
+        (
+            KernelEvent::CancelRequested {
+                reason: CancelReason::UserStop {
+                    scope: CancelScope::Turn,
+                },
+            },
+            json!({ "aborted": format!("Cancelled by user. {MAY_HAVE_RUN}") }),
+            json!({ "aborted": "Cancelled by user" }),
+        ),
+        (
+            KernelEvent::TimeBudgetElapsed {
+                turn_id: "t1".into(),
+                batch_id: 1,
+                now_ms: start + 600_000,
+            },
+            json!(
+                "Stopped: this turn used up its time budget while the tool was running. It may have partly run."
+            ),
+            json!("Not run: this turn had used up its time budget."),
+        ),
     ] {
         let mut state = budget_state(std::time::Duration::from_secs(600));
         let effects = step(
@@ -8763,6 +8944,7 @@ fn invariant_15i_a_stop_answers_a_running_call_with_its_receipt() {
                 response: tool_response(vec![
                     PendingToolCall::new("c1", "check_sympy", json!({})),
                     PendingToolCall::new("c2", "check_sympy", json!({"b": 2})),
+                    PendingToolCall::new("c3", "check_sympy", json!({"b": 3})),
                 ]),
                 now_ms: start + 10_000,
             },
@@ -8771,13 +8953,9 @@ fn invariant_15i_a_stop_answers_a_running_call_with_its_receipt() {
         step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
         let noted = step(
             &mut state,
-            KernelEvent::ReceiptsRecovered {
-                turn_id: "t1".into(),
-                receipts: vec![receipt("c1")],
-                turn_ended: false,
-            },
+            stopped(batch_id, vec![receipt("c1")], &["c1", "c2"]),
         );
-        assert!(noted.is_empty(), "the calls still run: {noted:?}");
+        assert!(noted.is_empty(), "the stop itself comes next: {noted:?}");
         let stop = match stop {
             KernelEvent::TimeBudgetElapsed {
                 turn_id, now_ms, ..
@@ -8790,22 +8968,13 @@ fn invariant_15i_a_stop_answers_a_running_call_with_its_receipt() {
         };
         let effects = step(&mut state, stop);
         assert!(effects.contains(&Effect::CancelToolBatch { batch_id }));
-        let results: Vec<_> = state
-            .frame
-            .entries()
-            .iter()
-            .filter_map(|entry| match &entry.kind {
-                FrameEntryKind::ToolResult(result) => {
-                    Some((result.call_id.as_str(), result.is_error, &result.content))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(results.len(), 2, "{results:?}");
-        let (call_id, is_error, content) = results[0];
-        assert_eq!((call_id, is_error), ("c1", false));
+        let results = tool_results(&state);
+        assert_eq!(results.len(), 3, "{results:?}");
+        let (call_id, is_error, content) = &results[0];
+        assert_eq!((call_id.as_str(), *is_error), ("c1", false));
         assert!(content.to_string().contains("re_1"), "{content}");
-        assert_eq!((results[1].0, results[1].1), ("c2", true));
+        assert_eq!(results[1], ("c2".into(), true, may_have_run));
+        assert_eq!(results[2], ("c3".into(), true, not_run));
     }
 }
 

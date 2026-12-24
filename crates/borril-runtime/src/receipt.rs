@@ -2,14 +2,14 @@ use crate::context::ActorContext;
 use crate::store::shared::retry_store_op;
 use crate::store::{BorrilStore, StoreError};
 use crate::time::now_epoch_ms;
-use crate::tools::{MAY_HAVE_RUN, OutputHygiene};
+use crate::tools::OutputHygiene;
 use crate::typed_tool::FATAL_TOOL_ERROR_PREFIX;
 use borril_kernel::{
-    CancelReason, InstanceId, InstanceState, KernelEvent, ToolExecutionOutcome, ToolReceipt,
-    TrustLevel, TurnPhase,
+    CancelReason, InstanceId, InstanceState, KernelEvent, MAY_HAVE_RUN, StoppedCalls,
+    ToolExecutionOutcome, ToolReceipt, TrustLevel, TurnPhase,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -52,6 +52,59 @@ struct Slot {
     content: Option<Value>,
 }
 
+/// The calls of a batch whose tool has been called.
+///
+/// Stopping the batch and calling a tool exclude each other: a call either is among the ones
+/// that [`stop`](Self::stop) returns or never reaches its tool.
+#[derive(Clone, Default)]
+pub struct StartedCalls(Arc<StdMutex<StartedState>>);
+
+#[derive(Default)]
+struct StartedState {
+    stopped: bool,
+    calls: Vec<String>,
+}
+
+impl StartedCalls {
+    /// Records that the call's tool is about to be called. Returns `false` when the batch has
+    /// been stopped, and then the tool must not be called.
+    pub fn begin(&self, call_id: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped {
+            state.calls.push(call_id.to_string());
+        }
+        !state.stopped
+    }
+
+    /// Keeps every further call from starting, and returns the ones that had started.
+    pub fn stop(&self) -> Vec<String> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        state.calls.clone()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveBatch {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) started: StartedCalls,
+}
+
+impl ActiveBatch {
+    pub(crate) fn new(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            started: StartedCalls::default(),
+        }
+    }
+
+    pub(crate) fn stop(&self) -> Vec<String> {
+        let started = self.started.stop();
+        self.cancel.cancel();
+        started
+    }
+}
+
 pub(crate) async fn load_receipts(
     store: &dyn BorrilStore,
     instance_id: &InstanceId,
@@ -79,42 +132,57 @@ pub(crate) fn receipts_recovered(stored: Vec<(ToolReceipt, bool)>) -> Vec<Kernel
         .collect()
 }
 
-pub(crate) async fn note_receipts_before_a_stop(
+/// Stops the calls of the running batch, and returns what they had done.
+///
+/// A receipt that is still being stored then is refused as cancelled, so a tool that was told
+/// its receipt counts never has it left out here.
+pub(crate) async fn stop_calls(
+    store: &dyn BorrilStore,
+    state: &InstanceState,
+    batch: Option<&ActiveBatch>,
+) -> Result<StoppedCalls, StoreError> {
+    let started = batch.map(ActiveBatch::stop).unwrap_or_default();
+    let turn_id = state.active_turn.as_ref().map(|turn| turn.turn_id.as_str());
+    let receipts = load_receipts(store, &state.id)
+        .await?
+        .into_iter()
+        .map(|(receipt, _)| receipt)
+        .filter(|receipt| Some(receipt.turn_id.as_str()) == turn_id)
+        .collect();
+    Ok(StoppedCalls { receipts, started })
+}
+
+/// Tells the kernel what the calls that `event` is about to end had done.
+pub(crate) async fn note_calls_before_a_stop(
     store: &dyn BorrilStore,
     state: &mut InstanceState,
     event: &KernelEvent,
-    cancel: Option<&CancellationToken>,
-) {
+    batch: Option<&ActiveBatch>,
+) -> Result<(), StoreError> {
+    let elapsed = match event {
+        KernelEvent::CancelRequested {
+            reason: CancelReason::DaemonHandoff,
+        } => return Ok(()),
+        KernelEvent::CancelRequested { .. } => None,
+        KernelEvent::TimeBudgetElapsed { batch_id, .. } => Some(*batch_id),
+        _ => return Ok(()),
+    };
     let Some(turn) = state.active_turn.as_ref() else {
-        return;
-    };
-    let TurnPhase::ExecutingTools { batch_id, .. } = &turn.phase else {
-        return;
-    };
-    let stops_the_calls = match event {
-        KernelEvent::CancelRequested { reason } => !matches!(reason, CancelReason::DaemonHandoff),
-        KernelEvent::TimeBudgetElapsed {
-            batch_id: stopped, ..
-        } => stopped == batch_id,
-        _ => false,
-    };
-    if !stops_the_calls {
-        return;
-    }
-    let turn_id = turn.turn_id.clone();
-    if let Some(cancel) = cancel {
-        cancel.cancel();
-    }
-    let stored = load_receipts(store, &state.id).await.unwrap_or_else(|e| {
-        tracing::error!(instance_id = %state.id.canonical(), error = %e, "loading tool receipts failed");
-        Vec::new()
-    });
-    for recovered in receipts_recovered(stored) {
-        if matches!(&recovered, KernelEvent::ReceiptsRecovered { turn_id: id, .. } if *id == turn_id)
-        {
-            borril_kernel::step(state, recovered);
+        if elapsed.is_none() && state.suspended.is_some() {
+            for recovered in receipts_recovered(load_receipts(store, &state.id).await?) {
+                borril_kernel::step(state, recovered);
+            }
         }
+        return Ok(());
+    };
+    let TurnPhase::ExecutingTools { batch_id, .. } = turn.phase else {
+        return Ok(());
+    };
+    if elapsed.is_none_or(|elapsed| elapsed == batch_id) {
+        let stopped = stop_calls(store, state, batch).await?;
+        borril_kernel::step(state, KernelEvent::CallsStopped { batch_id, stopped });
     }
+    Ok(())
 }
 
 impl std::fmt::Debug for ReceiptSink {

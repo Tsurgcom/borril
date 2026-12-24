@@ -21,7 +21,7 @@ use crate::hooks::{
 use crate::judge::launch_judge;
 use crate::live_permissions::{LiveMode, LivePermissions};
 use crate::policy::{PinnedTools, ToolPolicies};
-use crate::receipt::{note_receipts_before_a_stop, receipts_recovered};
+use crate::receipt::{ActiveBatch, note_calls_before_a_stop, receipts_recovered, stop_calls};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::shared::retry_store_op;
 use crate::store::{StoreError, SubagentRecord, SubagentSeed, SubagentStatus};
@@ -1617,7 +1617,7 @@ struct ChildLoop {
     internal_tx: mpsc::Sender<KernelEvent>,
     internal_rx: mpsc::Receiver<KernelEvent>,
     active_stream: Option<ActiveStreamTask>,
-    active_tool_cancel: Option<CancellationToken>,
+    active_batch: Option<ActiveBatch>,
     active_gate_cancel: Option<CancellationToken>,
     active_backoff_cancel: Option<CancellationToken>,
     active_judge_cancel: Option<CancellationToken>,
@@ -1731,7 +1731,7 @@ impl ChildLoop {
             internal_tx,
             internal_rx,
             active_stream: None,
-            active_tool_cancel: None,
+            active_batch: None,
             active_gate_cancel: None,
             active_backoff_cancel: None,
             active_judge_cancel: None,
@@ -1936,6 +1936,10 @@ impl ChildLoop {
                                 },
                             )
                             .await;
+                        let effects = match effects {
+                            Ok(effects) => effects,
+                            Err(result) => return *result,
+                        };
                         self.run_loop(state, effects).await
                     }
                     Some(snapshot) => self.waiting(snapshot.interaction.clone()),
@@ -1961,6 +1965,10 @@ impl ChildLoop {
                     },
                 )
                 .await;
+            let effects = match effects {
+                Ok(effects) => effects,
+                Err(result) => return *result,
+            };
             if let Flow::Done(result) = self.process(state, effects).await {
                 return result;
             }
@@ -2015,7 +2023,10 @@ impl ChildLoop {
                 },
             )
             .await;
-        self.run_loop(state, effects).await
+        match effects {
+            Ok(effects) => self.run_loop(state, effects).await,
+            Err(result) => *result,
+        }
     }
 
     async fn run_loop(
@@ -2094,8 +2105,10 @@ impl ChildLoop {
                     }
                 }
             };
-            let effects = self.step(state, event).await;
-            flow = self.process(state, effects).await;
+            flow = match self.step(state, event).await {
+                Ok(effects) => self.process(state, effects).await,
+                Err(result) => Flow::Done(*result),
+            };
         }
     }
 
@@ -2168,8 +2181,9 @@ impl ChildLoop {
             )
             .await;
         }
-        Ok(self
-            .step(
+        let mut effects = self.recover_receipts(state);
+        effects.extend(
+            self.step(
                 state,
                 KernelEvent::HostResume {
                     interaction_id: interaction.interaction_id,
@@ -2178,15 +2192,19 @@ impl ChildLoop {
                     answerer: Default::default(),
                 },
             )
-            .await)
+            .await?,
+        );
+        Ok(effects)
     }
 
     async fn shutdown_inflight(&mut self) {
         if let Some(prev) = self.active_stream.take() {
             prev.cancel_gracefully().await;
         }
+        if let Some(batch) = self.active_batch.take() {
+            batch.stop();
+        }
         for slot in [
-            &mut self.active_tool_cancel,
             &mut self.active_gate_cancel,
             &mut self.active_backoff_cancel,
             &mut self.active_judge_cancel,
@@ -2301,16 +2319,21 @@ impl ChildLoop {
         state.set_permissions(permissions);
     }
 
-    async fn step(&mut self, state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
+    async fn step(
+        &mut self,
+        state: &mut InstanceState,
+        event: KernelEvent,
+    ) -> Result<Vec<Effect>, Box<SubagentResult>> {
         self.refresh_policies(state).await;
-        note_receipts_before_a_stop(
+        note_calls_before_a_stop(
             self.rt.store.as_ref(),
             state,
             &event,
-            self.active_tool_cancel.as_ref(),
+            self.active_batch.as_ref(),
         )
-        .await;
-        borril_kernel::step(state, event)
+        .await
+        .map_err(|error| Box::new(self.store_failure(error)))?;
+        Ok(borril_kernel::step(state, event))
     }
 
     async fn process(&mut self, state: &mut InstanceState, mut effects: Vec<Effect>) -> Flow {
@@ -2857,7 +2880,8 @@ impl ChildLoop {
                 }
                 Effect::ExecuteToolBatch { batch_id, calls } => {
                     let tool_cancel = self.driver.cancel.child_token();
-                    self.active_tool_cancel = Some(tool_cancel.clone());
+                    let batch = ActiveBatch::new(tool_cancel.clone());
+                    self.active_batch = Some(batch.clone());
                     let turn_id = state
                         .active_turn
                         .as_ref()
@@ -2881,6 +2905,8 @@ impl ChildLoop {
                         &policies,
                         None,
                         state.active_turn.as_ref().map_or(0, |t| t.step_index),
+                        batch.started,
+                        false,
                     );
                     options.live_permissions = Some(LivePermissions {
                         runtime: Arc::downgrade(&self.rt),
@@ -2924,8 +2950,19 @@ impl ChildLoop {
                 }
                 Effect::CancelToolBatch { .. } => {
                     self.speculative_cancel.cancel();
-                    if let Some(c) = self.active_tool_cancel.take() {
-                        c.cancel();
+                    if let Some(batch) = self.active_batch.take() {
+                        batch.stop();
+                    }
+                }
+                Effect::StopToolBatch { batch_id } => {
+                    self.speculative_cancel.cancel();
+                    let batch = self.active_batch.take();
+                    match stop_calls(self.rt.store.as_ref(), state, batch.as_ref()).await {
+                        Ok(stopped) => effects.extend(borril_kernel::step(
+                            state,
+                            KernelEvent::CallsStopped { batch_id, stopped },
+                        )),
+                        Err(error) => return Flow::Done(self.store_failure(error)),
                     }
                 }
                 Effect::RunPortGate {
