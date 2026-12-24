@@ -1858,6 +1858,69 @@ async fn a_rule_added_while_the_subagent_runs_is_checked_before_the_reply_is_sav
 }
 
 #[tokio::test]
+async fn plan_mode_set_while_the_subagent_runs_keeps_the_reply_out_of_the_notebook() {
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(|request: &ProjectedRequest| {
+        let result = last_result(request).map(|(id, _)| id);
+        match (request.layer1_persona.as_str(), result.as_deref()) {
+            ("HELPER", None) => call("c_hold", "hold", json!({})),
+            ("HELPER", _) => text(REPORT),
+            (_, None) => spawn_to("helper", "%/research/auth.md"),
+            _ => text("boss done"),
+        }
+    });
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .tool(Hold {
+            entered: entered_tx,
+            release: release.clone(),
+        })
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .with_notebook()
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["hold"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    allow_spawns(&rt, &["boss", "helper"]);
+    let session = rt.session("boss", "alice");
+    let runner = session.clone();
+    let run = tokio::spawn(async move { runner.run("delegate").await });
+    wait_for(&mut entered_rx).await;
+    session
+        .set_permission_mode(Some(PermissionMode::Plan))
+        .await
+        .unwrap();
+    release.notify_one();
+    run.await.unwrap().unwrap();
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    let reply = result_for(&boss, "c_spawn").unwrap();
+    assert!(
+        reply["outcome"].to_string().contains("last finding"),
+        "{reply}"
+    );
+    assert!(
+        reply["note"].as_str().unwrap().contains("plan mode"),
+        "{reply}"
+    );
+    assert_eq!(
+        session.notebook_get("research/auth.md").await.unwrap(),
+        None
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn output_path_is_offered_only_with_a_notebook() {
     let (with, rt) = filing_runtime(filing_script, NotebookConfig::default()).await;
     rt.session("boss", "alice").run("delegate").await.unwrap();

@@ -3378,6 +3378,19 @@ impl RuntimeInner {
     }
 
     async fn save_refusal(&self, ctx: &ActorContext, place: &ReservedPath) -> Option<String> {
+        let mode = match self.live_caller_mode(&ctx.instance_id).await {
+            Some(mode) => Ok(mode),
+            None => self.ancestry_mode(&ctx.instance_id).await,
+        };
+        match mode {
+            Ok(PermissionMode::Plan) => {
+                return Some(
+                    "plan mode is on now, and it doesn't allow writing to the notebook".into(),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => return Some(format!("the permission mode could not be read: {error}")),
+        }
         let (path, verdict) = self
             .save_verdict(
                 &ctx.root_instance_id,
