@@ -11,7 +11,8 @@ use borril_kernel::{
     CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, FrameLog,
     HeadMoveReport, HostEvent, InstanceId, JUDGE_INTERACTION_KIND, OnSteerPolicy,
     PendingInteraction, PendingToolCall, PermissionMode, ResumePoint, SenderRef, SteerMessage,
-    SuspendedSnapshot, TokenUsage, ToolCallSlot, ToolReceipt, TrustLevel, TurnOutcome,
+    SuspendedSnapshot, TokenUsage, ToolCallResult, ToolCallSlot, ToolReceipt, TrustLevel,
+    TurnOutcome,
 };
 use futures::FutureExt;
 use serde_json::json;
@@ -69,6 +70,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         a_clean_stop_never_counts_toward_poison_but_a_crash_does,
         an_interrupted_turn_resumes_unless_an_undeclared_call_is_open,
         a_receipt_settles_its_call_until_a_turn_end_commits,
+        a_receipt_never_settles_a_later_call_with_the_same_id,
         approval_snapshot_survives_interruption_until_cleared,
         recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled,
         a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch,
@@ -152,6 +154,19 @@ fn tool_call_entry(seq: u64, turn_id: &str, call_id: &str) -> FrameEntry {
             calls: vec![PendingToolCall::new(call_id, "fixture_write", json!({}))],
             reasoning_blocks: Vec::new(),
         },
+        metadata: EntryMetadata::default(),
+    }
+}
+
+fn tool_result_entry(seq: u64, turn_id: &str, call_id: &str) -> FrameEntry {
+    FrameEntry {
+        seq,
+        turn_id: turn_id.into(),
+        kind: FrameEntryKind::ToolResult(ToolCallResult::error(
+            &PendingToolCall::new(call_id, "fixture_write", json!({})),
+            json!("written"),
+            None,
+        )),
         metadata: EntryMetadata::default(),
     }
 }
@@ -3083,28 +3098,74 @@ async fn a_receipt_settles_its_call_until_a_turn_end_commits<B: ConformanceBacke
     assert!(store.load_tool_receipts(&id).await.unwrap().is_empty());
 }
 
+async fn a_receipt_never_settles_a_later_call_with_the_same_id<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "same-id");
+    store
+        .enqueue_mailbox(&id, &sample_envelope("t", 1_000), None)
+        .await
+        .unwrap();
+    let lease = store
+        .claim_and_hydrate(&id, "boot-1", 30_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(&id, lease.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    let append = async |entries: &[FrameEntry]| {
+        store
+            .append_frame_fenced(&id, lease.fence, entries, &[], None, 30_000, 1_001)
+            .await
+            .unwrap();
+    };
+    append(&[tool_call_entry(1, "t", "c1")]).await;
+    store
+        .put_tool_receipt_fenced(&id, lease.fence, &receipt("t", "c1", json!("sent")))
+        .await
+        .unwrap();
+    append(&[
+        tool_result_entry(2, "t", "c1"),
+        tool_call_entry(3, "t", "c1"),
+    ])
+    .await;
+    assert!(store.load_tool_receipts(&id).await.unwrap().is_empty());
+    store
+        .release_lease_on_crash_fenced(&id, lease.fence, 1_002, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        finished_outcomes(&store, &id).await,
+        [FailureCode::RecoveryRequired]
+    );
+}
+
 async fn an_interrupted_turn_resumes_unless_an_undeclared_call_is_open<B: ConformanceBackend>(
     _backend: &B,
     store: B::Store,
     _location: &B::Location,
 ) {
     let max = DEFAULT_MAILBOX_MAX_ATTEMPTS;
-    let stored = |seq, turn: &str, call_id: &str| FrameEntry {
-        seq,
-        turn_id: turn.into(),
-        kind: FrameEntryKind::ToolResult(borril_kernel::ToolCallResult::error(
-            &PendingToolCall::new(call_id, "fixture_write", json!({})),
-            json!("written"),
-            None,
-        )),
-        metadata: EntryMetadata::default(),
-    };
+    let stored = tool_result_entry;
     let declared = |seq, turn: &str, call_id: &str, recovery| {
         let mut entry = tool_call_entry(seq, turn, call_id);
         entry.metadata.recovery.insert(call_id.into(), recovery);
         entry
     };
-    let cases: [(&str, Vec<FrameEntry>, Option<FailureCode>); 4] = [
+    let cases: [(&str, Vec<FrameEntry>, Option<FailureCode>); 5] = [
+        (
+            "same-id-used-again-open",
+            vec![
+                tool_call_entry(1, "t", "c1"),
+                stored(2, "t", "c1"),
+                tool_call_entry(3, "t", "c1"),
+            ],
+            None,
+        ),
         (
             "every-result-stored",
             vec![tool_call_entry(1, "t", "c1"), stored(2, "t", "c1")],

@@ -318,6 +318,12 @@ fn start_turn(
         state.frame.entries().iter().any(|e| {
             e.turn_id == env.turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. })
         });
+    if !already_has_user_input
+        && last_calls_are_open(state)
+        && let Some(ended) = state.frame.entries().last().map(|e| e.turn_id.clone())
+    {
+        new_entries.extend(drain_steers_into_frame(state, &ended));
+    }
 
     if let Some(truth) = env.host_truth {
         if state.frame.last_seq() == 0 && state.host_truth_baseline == json!({}) {
@@ -516,7 +522,6 @@ fn resume_interrupted_turn(state: &mut InstanceState) -> Vec<Effect> {
         return Vec::new();
     };
     let mut steps = 0u32;
-    let mut settled = std::collections::HashSet::new();
     let mut open: Vec<(PendingToolCall, Recovery)> = Vec::new();
     for entry in state
         .frame
@@ -538,12 +543,11 @@ fn resume_interrupted_turn(state: &mut InstanceState) -> Vec<Effect> {
                 }
             }
             FrameEntryKind::ToolResult(res) => {
-                settled.insert(res.call_id.clone());
+                open.retain(|(call, _)| call.call_id != res.call_id);
             }
             _ => {}
         }
     }
-    open.retain(|(call, _)| !settled.contains(&call.call_id));
     if let Some(turn) = state.active_turn.as_mut() {
         turn.step_index = turn.step_index.max(steps);
     }
@@ -1343,7 +1347,7 @@ fn plan_mode_notice(state: &mut InstanceState, turn_id: &str) -> Option<FrameEnt
 
 fn handle_notice(state: &mut InstanceState, notice: crate::types::HostNotice) -> Vec<Effect> {
     state.pending_notices.push_back(notice);
-    if state.active_turn.is_some() || state.suspended.is_some() {
+    if state.active_turn.is_some() || state.suspended.is_some() || last_calls_are_open(state) {
         return Vec::new();
     }
     let Some(turn_id) = state.frame.entries().last().map(|e| e.turn_id.clone()) else {
@@ -1364,7 +1368,7 @@ fn handle_notebook_diff(
         return Vec::new();
     }
     state.pending_notebook_diffs.push_back(diff);
-    if state.active_turn.is_some() || state.suspended.is_some() {
+    if state.active_turn.is_some() || state.suspended.is_some() || last_calls_are_open(state) {
         return Vec::new();
     }
     let Some(turn_id) = state.frame.entries().last().map(|e| e.turn_id.clone()) else {
@@ -1404,7 +1408,7 @@ fn handle_steers_recovered(
             state.pending_steers.push_back(steer);
         }
     }
-    if state.active_turn.is_some() {
+    if state.active_turn.is_some() || last_calls_are_open(state) {
         return Vec::new();
     }
     let entries = drain_steers_into_frame(state, &turn_id);
@@ -1415,6 +1419,16 @@ fn handle_steers_recovered(
         fence: state.fence,
         entries,
     }]
+}
+
+/// Whether the history ends in calls without a result, as after a restart. Nothing else may
+/// follow them until they are settled, because models refuse a call whose result comes later.
+fn last_calls_are_open(state: &InstanceState) -> bool {
+    state
+        .frame
+        .entries()
+        .last()
+        .is_some_and(|entry| !open_calls_at_the_end(state, &entry.turn_id).is_empty())
 }
 
 fn open_calls_at_the_end(state: &InstanceState, turn_id: &str) -> Vec<PendingToolCall> {

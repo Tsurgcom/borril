@@ -8481,6 +8481,111 @@ fn invariant_15b_an_open_undeclared_call_ends_the_restarted_turn_needing_recover
 }
 
 #[test]
+fn invariant_15k_what_arrives_after_a_restart_never_comes_before_the_results_of_open_calls() {
+    let (state, _) = interrupted_after_intent(Some(Recovery::Report));
+    let kinds = |state: &InstanceState| -> Vec<&'static str> {
+        state
+            .frame
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                FrameEntryKind::UserInput { .. } => Some("user"),
+                FrameEntryKind::AssistantToolCalls { .. } => Some("calls"),
+                FrameEntryKind::ToolResult(_) => Some("result"),
+                FrameEntryKind::SystemNotice { text } if text == "to euros" => Some("steer"),
+                FrameEntryKind::SystemNotice { text } if text == "job done" => Some("notice"),
+                _ => None,
+            })
+            .collect()
+    };
+    for (turn_id, expected) in [
+        ("t1", ["user", "calls", "result", "steer", "notice"]),
+        ("t2", ["user", "calls", "steer", "notice", "user"]),
+    ] {
+        let mut next = restarted(&state);
+        for event in [
+            KernelEvent::SteersRecovered {
+                turn_id: "t1".into(),
+                steers: vec![SteerMessage {
+                    content: "to euros".into(),
+                    timestamp_ms: 900,
+                    seq: 7,
+                    sender: None,
+                }],
+            },
+            KernelEvent::NoticeArrived(HostNotice {
+                text: "job done".into(),
+                timestamp_ms: 901,
+            }),
+        ] {
+            assert!(step(&mut next, event).is_empty());
+        }
+        let effects = step(&mut next, pop(sample_envelope(turn_id, "ask")));
+        assert_eq!(kinds(&next), expected);
+        let stored: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::PersistFrameAppend { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|entry| entry.metadata.steer_seq)
+            .collect();
+        assert_eq!(stored, [7], "{effects:?}");
+    }
+}
+
+#[test]
+fn invariant_15j_an_open_call_is_not_settled_by_an_earlier_call_with_the_same_id() {
+    let (mut state, effects) = interrupted_after_intent(None);
+    let batch_id = first_batch_id(&effects);
+    step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+    let effects = step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
+            batch_id,
+            call_id: "c1".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                details: None,
+                content: json!({"ok": true}),
+                raw_byte_len: 12,
+                profile_patch: None,
+                trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
+            },
+        },
+    );
+    step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: first_call_model_id(&effects),
+            response: tool_response(vec![PendingToolCall::new(
+                "c1",
+                "check_sympy",
+                json!({"b": 2}),
+            )]),
+        },
+    );
+    let mut next = restarted(&state);
+    let effects = step(&mut next, pop(sample_envelope("t1", "ask")));
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::CommitTurn {
+                outcome: TurnOutcome::Failed {
+                    code: FailureCode::RecoveryRequired,
+                    ..
+                },
+                ..
+            }
+        )),
+        "{effects:?}"
+    );
+}
+
+#[test]
 fn invariant_15c_a_rerun_call_runs_again_with_its_call_id_and_no_new_intent() {
     let (state, _) = interrupted_after_intent(Some(Recovery::Rerun));
     let mut next = restarted(&state);
@@ -8615,7 +8720,7 @@ fn invariant_15h_a_receipt_of_an_ended_turn_is_kept_in_history_without_an_event(
     let mut later = restarted(&state);
     step(&mut later, pop(sample_envelope("t1", "ask")));
     later.active_turn = None;
-    step(&mut later, pop(sample_envelope("t2", "next")));
+    step(&mut later, pop(sample_envelope("t2", "ask")));
     later.active_turn = None;
     let effects = step(
         &mut later,

@@ -19,7 +19,7 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 use self::conn::{Pool, map_pg_err};
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
-    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
+    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, RECEIPT_COLUMNS, RECEIPT_TURN_ENDED, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, TURN_TOOL_ENTRIES_FILTER, answered_calls, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome, interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, receipt_from_row, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 use crate::store::{
@@ -1487,7 +1487,9 @@ impl BorrilStore for PostgresStore {
         insert_outbox_events(&tx, &id_str, &mut next_event_seq, events, now_ms).await?;
         tx.execute(
             &format!(
-                "UPDATE instances
+                "WITH receipts AS (
+                     DELETE FROM tool_receipts WHERE instance_id = $1 AND call_id = ANY($11))
+                 UPDATE instances
                  SET next_frame_seq = GREATEST(next_frame_seq, $2),
                      next_event_seq = $3,
                      history_version = $4,
@@ -1513,6 +1515,7 @@ impl BorrilStore for PostgresStore {
                 &last_message_at_ms,
                 &lease,
                 &renew_below,
+                &answered_calls(entries),
             ],
         )
         .await

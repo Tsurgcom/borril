@@ -545,40 +545,40 @@ pub(crate) fn interrupted_turn_of(
 }
 
 fn interrupted_turn(entries: &[FrameEntry], receipts: &[String]) -> InterruptedTurn {
-    let settled: std::collections::HashSet<&str> = entries
-        .iter()
-        .filter_map(|entry| match &entry.kind {
-            FrameEntryKind::ToolResult(res) => Some(res.call_id.as_str()),
-            _ => None,
-        })
-        .chain(receipts.iter().map(String::as_str))
-        .collect();
-    let mut open_calls = false;
+    let mut open: Vec<(&str, bool)> = Vec::new();
     let mut intents = 0usize;
     for entry in entries {
-        let FrameEntryKind::AssistantToolCalls { calls, .. } = &entry.kind else {
-            continue;
-        };
-        intents += 1;
-        for call in calls
-            .iter()
-            .filter(|c| !settled.contains(c.call_id.as_str()))
-        {
-            open_calls = true;
-            if entry
-                .metadata
-                .recovery
-                .get(&call.call_id)
-                .is_none_or(|recovery| recovery.is_manual())
-            {
-                return InterruptedTurn::RecoveryRequired;
+        match &entry.kind {
+            FrameEntryKind::AssistantToolCalls { calls, .. } => {
+                intents += 1;
+                open.extend(calls.iter().map(|call| {
+                    let declared = entry.metadata.recovery.get(&call.call_id);
+                    let manual = declared.is_none_or(|recovery| recovery.is_manual());
+                    (call.call_id.as_str(), manual)
+                }));
             }
+            FrameEntryKind::ToolResult(res) => open.retain(|(id, _)| *id != res.call_id),
+            _ => {}
         }
     }
-    if intents == 0 {
+    open.retain(|(id, _)| !receipts.iter().any(|receipt| receipt == id));
+    if intents == 0 || open.iter().any(|(_, manual)| *manual) {
         return InterruptedTurn::RecoveryRequired;
     }
-    InterruptedTurn::Resumable { open_calls }
+    InterruptedTurn::Resumable {
+        open_calls: !open.is_empty(),
+    }
+}
+
+/// The calls that `entries` give a result. Their receipts have done their work.
+pub(crate) fn answered_calls(entries: &[FrameEntry]) -> Vec<&str> {
+    entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            FrameEntryKind::ToolResult(result) => Some(result.call_id.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(crate) fn crash_limit_outcome(attempts: u32, open_calls: bool) -> TurnOutcome {

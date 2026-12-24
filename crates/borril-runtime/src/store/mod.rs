@@ -1308,8 +1308,8 @@ pub trait BorrilStore: Send + Sync {
     ) -> Result<Vec<(String, SteerMessage)>, StoreError>;
 
     /// Stores what a running tool call recorded about its effect, replacing an earlier
-    /// receipt of the same call. Committing the instance's next turn end removes its receipts
-    /// in the same transaction.
+    /// receipt of the same call. The write that stores the call's result removes it, and so
+    /// does the commit of the instance's next turn end.
     ///
     /// Recovery counts a call with a receipt as settled, so it doesn't end the turn.
     async fn put_tool_receipt_fenced(
