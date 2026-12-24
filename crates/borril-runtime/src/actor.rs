@@ -52,7 +52,7 @@ use borril_kernel::{
     InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent, LifecycleState, ModelError,
     ModelRef, ModelResponse, PendingToolCall, PermissionMode, PermissionSettings, ProjectedBlock,
     ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision, SpendLimit, SteerMessage,
-    StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt,
+    StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt, TurnCost,
     TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
 use borril_providers::{
@@ -5014,13 +5014,11 @@ async fn fail_turn_on_fatal_error(
     };
     if let Some((turn_id, (outcome, cost))) = turn_id.zip(stored) {
         run_after_turn_hook(handles, &state.id, &turn_id, &outcome).await;
-        handles
-            .events
-            .emit_host(HostEvent::TurnFinished {
-                turn_id,
-                outcome,
-                cost: Some(cost),
-            });
+        handles.events.emit_host(HostEvent::TurnFinished {
+            turn_id,
+            outcome,
+            cost: Some(cost),
+        });
         exec.active_mailbox_row = None;
         exec.turn_started_ms = None;
         state.mark_idle(now_epoch_ms());

@@ -3378,6 +3378,7 @@ async fn a_store_without_suspended_turn_id_still_finds_the_waiting_turn() {
         inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
         busy_appends_left: AtomicUsize::new(0),
         fail_next_commit: AtomicBool::new(false),
+        fail_artifacts: AtomicBool::new(false),
         idle_before_claim_ms: 0,
         hold: None,
         refuse_reads: AtomicBool::new(false),
@@ -3506,6 +3507,8 @@ async fn tool_results_that_cannot_be_stored_stop_a_background_summary_but_not_a_
             fail_artifacts: AtomicBool::new(true),
             idle_before_claim_ms: 0,
             hold: None,
+            refuse_reads: AtomicBool::new(false),
+            refused_reads: AtomicUsize::new(0),
         });
         let provider = Arc::new(ScriptedProvider::new(
             "mock",

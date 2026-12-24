@@ -37,7 +37,8 @@ use crate::typed_tool::{Permission, Tool, ToolRegistrationMeta, TypedToolAdapter
 use borril_kernel::{
     CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FailureCode, FrameEntry,
     HostEvent, InstanceId, ModelRef, PermissionMode, PermissionRule, Recovery, ResumeDecision,
-    SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, TokenUsage, ToolSpec, TurnOutcome,
+    SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, TokenUsage, ToolSpec, TurnCost,
+    TurnOutcome,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -4207,6 +4208,7 @@ impl BorrilRuntime {
                             detail: "cancelled before it started".into(),
                             usage: TokenUsage::default(),
                         },
+                        cost: Some(TurnCost::default()),
                     },
                 )
                 .await;

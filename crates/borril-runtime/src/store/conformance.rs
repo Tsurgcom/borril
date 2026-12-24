@@ -3526,6 +3526,7 @@ async fn a_turn_end_keeps_the_receipts_nobody_has_read<B: ConformanceBackend>(
             lease.fence,
             "t",
             &failed,
+            &borril_kernel::TurnCost::default(),
             &CoreProfile::default(),
             None,
             60_000,

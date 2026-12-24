@@ -355,9 +355,7 @@ impl Link {
                 Ok(match records.into_iter().next().map(|r| r.event) {
                     Some(HostEvent::TurnFinished {
                         turn_id, outcome, ..
-                    }) => {
-                        Latest::Finished(turn_id, outcome)
-                    }
+                    }) => Latest::Finished(turn_id, outcome),
                     Some(HostEvent::ProactiveCheckFailed { .. }) => Latest::CheckFailed,
                     _ => Latest::Other,
                 })
@@ -1449,6 +1447,7 @@ mod tests {
             HostEvent::TurnFinished {
                 turn_id: "t1".into(),
                 outcome: outcome.clone(),
+                cost: None,
             },
             failed_check.clone(),
             failed_check,

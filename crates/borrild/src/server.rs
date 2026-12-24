@@ -7228,12 +7228,8 @@ impl OutboxReplay<'_> {
                 HostEvent::TurnFinished { .. } => stop_at_ending,
                 _ => false,
             };
-            let (method, payload) = format_host_event(
-                self.instance_id,
-                record.event,
-                record.event_seq,
-                0,
-            );
+            let (method, payload) =
+                format_host_event(self.instance_id, record.event, record.event_seq, 0);
             self.peer.reliable(self.state, method, payload, true).await;
             if ends {
                 return OutboxPage::Finished;
@@ -8204,6 +8200,7 @@ mod tests {
         let finished = |outcome| HostEvent::TurnFinished {
             turn_id: "t1".into(),
             outcome,
+            cost: None,
         };
         let moved = borril_kernel::HeadMoveReport {
             op_id: "op".into(),
@@ -8269,17 +8266,13 @@ mod tests {
         let mut kinds = HashSet::new();
         for event in events {
             assert!(stored_key(&event).is_some(), "{event:?}");
-            let record = durable_record(
-                borril_runtime::DurableEventRecord {
-                    instance_id: "a:b".into(),
-                    event_seq: 1,
-                    turn_id: "t1".into(),
-                    event,
-                    created_at_ms: 1,
-                },
-                None,
-                &borril_providers::PricingRegistry::default(),
-            );
+            let record = durable_record(borril_runtime::DurableEventRecord {
+                instance_id: "a:b".into(),
+                event_seq: 1,
+                turn_id: "t1".into(),
+                event,
+                created_at_ms: 1,
+            });
             let branch = schema["oneOf"]
                 .as_array()
                 .unwrap()

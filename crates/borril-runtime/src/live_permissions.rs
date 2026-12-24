@@ -48,21 +48,18 @@ impl LivePermissions {
             Arc::new(rt.tool_policies_for(&self.base, &self.pinned).await)
         };
         let template_mode = rt.template_permissions(&self.template_id).mode;
-        let inputs = rt.permission_scope(&self.scope, &policies);
-        let (mode, session_grants) = match &self.mode {
+        let mut inputs = rt.permission_scope(&self.scope, &policies);
+        let mode = match &self.mode {
             LiveMode::Session(own) => {
                 let own = *own.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    rt.permitted_mode(own.unwrap_or(template_mode)),
-                    inputs.session_grants,
-                )
+                rt.permitted_mode(own.unwrap_or(template_mode))
             }
             LiveMode::Subagent { caller, ceiling } => {
-                let mode = match rt.live_caller_mode(caller).await {
+                inputs.session_grants.clear();
+                match rt.live_caller_mode(caller).await {
                     Some(caller) => ceiling.stricter(template_mode).stricter(caller),
                     None => *ceiling,
-                };
-                (mode, Default::default())
+                }
             }
         };
         let settings = permission_settings(
@@ -70,9 +67,7 @@ impl LivePermissions {
             &policies,
             self.judge_available,
             self.review_calls,
-            inputs.rules,
-            session_grants,
-            inputs.secrets,
+            inputs,
         );
         let (mut run, refused) =
             recheck_permissions(&settings, tighten_calls(vec![call], &policies));

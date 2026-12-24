@@ -64,7 +64,8 @@ pub use shell::shell_reads;
 pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
     BackgroundCompaction, HistorySnapshot, Hydration, InstanceState, LEGACY_TRUNCATED_ARGS_KEY,
-    LifecycleState, PendingToolCall, PruningBetweenTurns, ResumePoint, StoppedCalls, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState, apply_host_truth_diff,
+    LifecycleState, PendingToolCall, PruningBetweenTurns, ResumePoint, StoppedCalls, StreamState,
+    SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::{
     BUDGET_EXHAUSTED_CLOSING, BackgroundMemoryReview, INTERRUPTED_CALL_RESULT,

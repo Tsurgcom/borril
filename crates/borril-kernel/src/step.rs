@@ -19,8 +19,9 @@ use crate::permissions::{
 };
 use crate::rewind;
 use crate::state::{
-    BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, PruningBetweenTurns, ResumePoint, StoppedCalls, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase,
-    TurnState,
+    BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, PruningBetweenTurns,
+    ResumePoint, StoppedCalls, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,
+    TurnPhase, TurnState,
 };
 use crate::time::{EpochFacts, ZoneOffset, message_stamp, render_budget_note, render_epoch_date};
 use crate::tool_call::ResolvedToolCall;

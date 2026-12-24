@@ -35,7 +35,9 @@ use borril_kernel::{
     CancelReason, CancelScope, CompactionReason, ConcurrencyClass, CoreProfile, Effect, Envelope,
     ExecutionTreeBudget, FailureCode, FrameEntryKind, FrameLog, HostEvent, InputOrigin, InstanceId,
     InstanceState, JUDGE_INTERACTION_KIND, KernelEvent, LifecycleState, Limit, ModelError,
-    ModelRef, PendingInteraction, PermissionMode, ResumeDecision, RuleVerdict, SavedDocument, SenderRef, SpawnMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt, ToolSpec, TrustLevel, TurnOutcome,
+    ModelRef, PendingInteraction, PermissionMode, ResumeDecision, RuleVerdict, SavedDocument,
+    SenderRef, SpawnMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, ToolReceipt, ToolSpec,
+    TrustLevel, TurnOutcome,
 };
 use borril_providers::ModelProvider;
 use futures::stream::{FuturesOrdered, StreamExt};
