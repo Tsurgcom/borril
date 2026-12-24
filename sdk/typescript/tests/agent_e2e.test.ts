@@ -11,6 +11,7 @@ import {
   type AgentEvent,
   type AgentOptions,
   type AgentReply,
+  BorrilClient,
   BorrilConfirmationRequired,
   BorrilDailyLimitError,
   BorrilOutputError,
@@ -340,6 +341,25 @@ test("agents sharing a client refuse a clashing tool name", async (t) => {
   await same.start();
   await same.close();
   assert.equal((await support.run("still here?")).text, "ok");
+});
+
+test("a hook added to a connected client guards the next agent", async (t) => {
+  let ran = 0;
+  const refund = tool({
+    name: "refund",
+    run: () => {
+      ran += 1;
+    },
+  });
+  const client = BorrilClient.local(":memory:", { borrildBin: BORRILD_BIN });
+  t.after(() => client.close());
+  await client.connect();
+  client.hook("before_tool", () => ({ action: "deny", reason: "Ask a manager." }));
+  const provider = scripted([["refund", {}]], "Denied.");
+  const agent = new Agent({ name: "shop", model: SCRIPTED, tools: [refund], provider, client });
+  await agent.start();
+  assert.equal((await agent.run("refund it")).text, "Denied.");
+  assert.equal(ran, 0);
 });
 
 test("two different tools or skills of one name fail at start", async (t) => {

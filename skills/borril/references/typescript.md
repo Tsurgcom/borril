@@ -300,7 +300,7 @@ const agent = new Agent({
 - A plugin directory holds `plugin.ts` (or `.mts`, `.js`, `.mjs`, `.cjs`), whose exported tools it takes, `INSTRUCTIONS.md` and `skills/`. It runs as ordinary code: load only trusted plugins.
 - `new McpServer("github", { url, headers, tools: { search_issues: "read", create_issue: "ask" } })` adds MCP tools.
 - `await session.submit("/brief Can I return A-1042?")` runs slash commands from a typed line. `command({ name, description, params, run })` makes one that runs your code.
-- Hooks: `agent.client.hook("before_tool", handler, { timeoutMs, onError })`; the handler returns `{ action: "allow" }`, `{ action: "deny", reason }`, `{ action: "edit_args", args }` or `{ action: "suspend", interaction }` (`before_tool` denies on error by default). The other hooks are `before_provider_request`, `after_tool`, `on_yield`, `before_compact` and `after_compact`. A verifier gate is `agent.client.gate(agentName, "chat", handler)`.
+- Hooks: `agent.client.hook("before_tool", handler, { timeoutMs, onError })`; the handler returns `{ action: "allow" }`, `{ action: "deny", reason }`, `{ action: "edit_args", args }` or `{ action: "suspend", interaction }` (`before_tool` denies on error by default). Register them before the agent starts; they also apply under `borril run` and `borril repl`. The other hooks are `before_provider_request`, `after_tool`, `on_yield`, `before_compact` and `after_compact`. A verifier gate is `agent.client.gate(agentName, "chat", handler)`.
 
 ## Connect to a shared daemon
 

@@ -597,7 +597,7 @@ A host's hooks outlive its connection, so a call that comes while it is away fai
 
 A host that connects again under the same `host_id` keeps them until it calls `registry.register_hooks` again; `hooks: []` drops them.
 
-The SDKs send their current list, empty included, every time they connect. `active_hooks` in `daemon.stats` counts these kept hooks too.
+Register hooks before agents: registering an agent can resume a turn at once, and its tool calls run without the hooks the daemon doesn't know yet. The SDKs do so, and send their current list, empty included, every time they connect. `active_hooks` in `daemon.stats` counts these kept hooks too.
 
 ### `registry.list`
 

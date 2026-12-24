@@ -279,7 +279,7 @@ agent = Agent(
 - `Plugin.from_path(dir)` imports `dir/plugin.py` (module-level tools), `INSTRUCTIONS.md` and `skills/`. It runs as ordinary Python: load only trusted plugins.
 - `McpServer("github", url=..., headers=..., tools={"search_issues": "read", "create_issue": "ask"})` adds MCP tools.
 - `await session.submit("/brief Can I return A-1042?")` runs slash commands from a typed line.
-- Hooks: `@agent.client.hook("before_tool")` returning `{"action": "allow"}`, `{"action": "deny", "reason": ...}`, `{"action": "edit_args", "args": ...}` or `{"action": "suspend", ...}`; `timeout_ms=` and `on_error=` (`before_tool` denies on error by default). The other hooks are `before_provider_request`, `after_tool`, `on_yield`, `before_compact` and `after_compact`.
+- Hooks: `@agent.client.hook("before_tool")` returning `{"action": "allow"}`, `{"action": "deny", "reason": ...}`, `{"action": "edit_args", "args": ...}` or `{"action": "suspend", ...}`; `timeout_ms=` and `on_error=` (`before_tool` denies on error by default). Register them before the agent starts; they also apply under `borril run` and `borril repl`. The other hooks are `before_provider_request`, `after_tool`, `on_yield`, `before_compact` and `after_compact`.
 
 ## Connect to a shared daemon
 

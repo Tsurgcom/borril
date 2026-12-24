@@ -1932,6 +1932,8 @@ export abstract class BorrilConnection {
   /** @internal */
   readonly _hookOnError: Map<string, HookErrorPolicy> = new Map();
   /** @internal */
+  _hooksUnsent = false;
+  /** @internal */
   readonly _templates: Map<string, Template> = new Map();
   /** @internal */
   readonly _simpleTemplates: Map<string, Wire> = new Map();
@@ -2215,6 +2217,9 @@ export abstract class BorrilConnection {
    * `{ action: "suspend", interaction }`; `before_provider_request` returns request overrides such
    * as `extraBody`, `extraHeaders`, `reasoningEffort` and `maxOutputTokens`, or `null`.
    *
+   * The daemon learns of the handler when the client connects or an agent starts on it. For agents
+   * that already run on a connected client, call `registerHooks` afterwards.
+   *
    * @param name One of `before_provider_request`, `before_tool`, `after_tool`, `on_yield`,
    *   `before_compact` and `after_compact`.
    * @param handler Receives the hook's input and an abort signal.
@@ -2246,6 +2251,7 @@ export abstract class BorrilConnection {
     if (timeoutMs !== null) this._hookTimeouts.set(name, timeoutMs);
     if (onError !== null) this._hookOnError.set(name, onError);
     this._hooks.set(name, handler as (input: never, callback: CallbackContext) => unknown);
+    this._hooksUnsent = true;
     return handler;
   }
 
@@ -2726,7 +2732,11 @@ export abstract class BorrilConnection {
     const params: Wire = { hooks: names, timeout_ms: options.timeoutMs ?? this._hookTimeoutMs };
     if (Object.keys(timeouts).length > 0) params.hook_timeouts_ms = timeouts;
     if (Object.keys(policies).length > 0) params.on_error = policies;
-    const reply = await this._rpc("registry.register_hooks", params);
+    this._hooksUnsent = false;
+    const reply = await this._rpc("registry.register_hooks", params).catch((error: unknown) => {
+      this._hooksUnsent = true;
+      throw error;
+    });
     return {
       ok: reply.ok === true,
       hooks: Array.isArray(reply.hooks) ? reply.hooks.map(String) : [],
@@ -2919,11 +2929,11 @@ export abstract class BorrilConnection {
     for (const plugin of definitions.plugins ?? []) await this.registerPlugin(plugin);
     for (const wasm of definitions.wasmPlugins ?? []) await this.loadWasmPlugin(wasm);
     for (const server of definitions.mcpServers ?? []) await this.registerMcpServer(server);
+    if (definitions.includeHooks) await this.registerHooks();
     for (const template of definitions.templates ?? []) await this.#sendTemplate(template, version);
     for (const [id, params] of definitions.simpleTemplates ?? []) {
       await this.#sendSimpleTemplate(id, params, version);
     }
-    if (definitions.includeHooks) await this.registerHooks();
   }
 
   /** @internal */
@@ -2947,6 +2957,27 @@ export abstract class BorrilConnection {
     const { db, otelFile, args } = this._managed;
     const otel = otelFile === null ? [] : ["--otel-file", otelFile];
     return ["--db", db || ":memory:", ...otel, ...args];
+  }
+
+  /** @internal */
+  async _overPipes(
+    readable: Readable,
+    writable: Writable,
+    work: () => Promise<void>,
+  ): Promise<void> {
+    const { _managed: managed, autoReconnect } = this;
+    this._pipes = { readable, writable };
+    this._managed = { ...managed, bin: null, stdio: false };
+    this.autoReconnect = false;
+    try {
+      await work();
+    } finally {
+      this._managed = managed;
+      this.autoReconnect = autoReconnect;
+      this._pipes?.readable.destroy();
+      this._pipes?.writable.destroy();
+      this._pipes = null;
+    }
   }
 
   /** @internal */

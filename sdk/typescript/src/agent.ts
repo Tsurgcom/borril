@@ -2639,6 +2639,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
           tools: hostTools,
           plugins,
           mcpServers,
+          includeHooks: client._hooksUnsent,
         });
       }
       for (const wasm of wasmPlugins) await client.loadWasmPlugin(wasm);

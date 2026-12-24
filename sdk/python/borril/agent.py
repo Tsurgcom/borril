@@ -2427,6 +2427,7 @@ class Agent:
                     tools=host_tools,
                     plugins=host_plugins,
                     mcp_servers=mcp_servers,
+                    include_hooks=self.client._hooks_unsent,
                 )
             for wasm in wasm_plugins:
                 await self.client.load_wasm_plugin(wasm)

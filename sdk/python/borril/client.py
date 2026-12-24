@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import ipaddress
@@ -28,6 +29,7 @@ from typing import (
     AsyncGenerator,
     Awaitable,
     Callable,
+    Iterator,
     Mapping,
     Optional,
     Sequence,
@@ -855,6 +857,7 @@ class BorrilClient:
         self._hook_timeout_ms: int = 15_000
         self._hook_timeouts: dict[str, int] = {}
         self._hook_on_error: dict[str, str] = {}
+        self._hooks_unsent = False
         self._templates: dict[str, Template] = {}
         self._simple_templates: dict[str, dict[str, Any]] = {}
 
@@ -1392,6 +1395,10 @@ class BorrilClient:
         `extra_body`, `extra_headers`, `reasoning_effort` and
         `max_output_tokens`, or `None`.
 
+        The daemon learns of the handler when the client connects or an agent
+        starts on it. For agents that already run on a connected client, call
+        `register_hooks` afterwards.
+
         Args:
             hook_name: Name of the hook; one of the six supported hooks.
             timeout_ms: Milliseconds the daemon waits for this hook before
@@ -1422,6 +1429,7 @@ class BorrilClient:
 
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             self._hooks[hook_name] = fn
+            self._hooks_unsent = True
             return fn
 
         return decorator
@@ -1451,20 +1459,33 @@ class BorrilClient:
     def _recent_stderr(self) -> str:
         return "\n".join(self._stderr_tail)
 
-    @classmethod
-    def _over_pipes(
-        cls, read_fd: int, write_fd: int, *, like: "BorrilClient"
-    ) -> "BorrilClient":
-        client = cls(
-            host_id=like.host_id,
-            role="host",
-            rpc_timeout=like.rpc_timeout,
-            stream_idle_timeout=like.stream_idle_timeout,
-            ordered_requests=like.ordered_requests,
-            auto_reconnect=False,
-        )
-        client._pipe_fds = (read_fd, write_fd)
-        return client
+    @contextlib.contextmanager
+    def _over_pipes(self, read_fd: int, write_fd: int) -> Iterator[None]:
+        link: dict[str, Any] = {
+            "_managed_bin": None,
+            "_managed_stdio": False,
+            "auto_reconnect": False,
+        }
+        own = {name: getattr(self, name) for name in link}
+        vars(self).update(link)
+        self._pipe_fds = (read_fd, write_fd)
+        self._leave_event_loop()
+        try:
+            yield
+        finally:
+            vars(self).update(own)
+            self._leave_event_loop()
+            unused, self._pipe_fds = self._pipe_fds, None
+            for fd in unused or ():
+                os.close(fd)
+
+    def _leave_event_loop(self) -> None:
+        self._write_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
+        self._restore_lock = asyncio.Lock()
+        self._rpc_sem = None
+        self._rpc_sem_limit = None
 
     def _daemon_common_flags(self) -> list[str]:
         flags = ["--db", self._managed_db or ":memory:"]
@@ -1642,14 +1663,14 @@ class BorrilClient:
             await self.load_wasm_plugin(wasm)
         for server in mcp_servers:
             await self.register_mcp_server(server)
+        if include_hooks:
+            await self.register_hooks()
         for template in templates:
             await self._send_template(template, protocol_version=protocol_version)
         for template_id, params in simple_templates:
             await self._send_upsert_template(
                 template_id, params, protocol_version=protocol_version
             )
-        if include_hooks:
-            await self.register_hooks()
 
     def _require_protocol(
         self,
@@ -2824,7 +2845,12 @@ class BorrilClient:
             params["hook_timeouts_ms"] = timeouts
         if err_policies:
             params["on_error"] = err_policies
-        return await self._rpc("registry.register_hooks", params)
+        self._hooks_unsent = False
+        try:
+            return await self._rpc("registry.register_hooks", params)
+        except BaseException:
+            self._hooks_unsent = True
+            raise
 
     async def _send_register_tool(self, tool_obj: Tool) -> dict[str, Any]:
         return await self._rpc(

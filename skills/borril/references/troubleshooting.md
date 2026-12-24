@@ -15,6 +15,7 @@ Messages below quote Python where the SDKs differ only in names. In TypeScript, 
 | `borril: no @borril/<platform>-<arch> package is installed ...` (`npx borril`) | The same, for the command. | The same. |
 | `borril: the borril npm package is not installed for <file>; run npm install borril in that project ...` (exit 2) | `borril run`/`repl` on a `.ts` or `.js` file whose project has no `borril` package. | Install it in the file's project, not globally. |
 | `borril: cannot start node: ...; agents in .ts and .js files need Node.js 22.18 or later ...` / `... is Node.js X, and agents in .ts and .js files need 22.18 or later ...` (exit 2) | Node.js is missing or too old. | Install or upgrade it, or name another with `--node PATH` or `BORRIL_NODE`. |
+| `borril: this Agent was still running when the file finished loading; ...` | The Python file starts its agent while it loads, for example with a bare `asyncio.run(agent.start())`. | Start it under `if __name__ == "__main__":`. |
 | `SyntaxError: Cannot use import statement outside a module` | The project is not an ES module. | `npm pkg set type=module`, or name the file `.mts` / `.mjs`. |
 | `SyntaxError` at `await using` | Node.js before 24. | `await agent.close()` in a `finally`. |
 | `two incompatible copies of the borril package are loaded: ...` | A dependency brings its own, incompatible `borril`. | Install one version; `npm ls borril` lists them. |

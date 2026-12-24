@@ -580,6 +580,60 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term = Pty([sys.executable, str(path)], _env(), self.dir.name)
         await self.chat(term)
 
+    async def test_hooks_on_the_agents_client_guard_every_terminal_chat(self) -> None:
+        guard = textwrap.dedent(
+            """
+            @agent.client.hook("before_tool")
+            def guard(call):
+                return {"action": "deny", "reason": "No lookups today."}
+            """
+        )
+        for tail, program in (
+            (guard, [str(CLI_BIN), "repl"]),
+            (guard + "agent.repl()\n", [sys.executable]),
+        ):
+            with self.subTest(program=program):
+                self.mock._responses[:] = [
+                    tool_use("c1", "lookup", {"city": "Paris"}),
+                    text_reply("I could not look."),
+                ]
+                path = self.write_agent(tail)
+                term = Pty([*program, str(path)], _env(), self.dir.name)
+                await term.expect("(login name)")
+                term.send("weather in Paris?\r")
+                await term.idle("I could not look.")
+                self.assertNotIn("tool output goes to stderr", term.text())
+                told = json.dumps(self.mock.seen_bodies[-1]["messages"])
+                self.assertIn("No lookups today.", told)
+                self.assertNotIn("is sunny", told)
+                term.send("/exit\r")
+                self.assertEqual(term.wait(), 0)
+
+    async def test_an_agent_the_interface_refuses_says_why_and_exits(self) -> None:
+        path = self.write_agent(
+            textwrap.dedent(
+                """
+                from borril import ModelPolicy, ModelRef, Port, Template
+
+                agent.client.add_template(
+                    Template(
+                        id="gated",
+                        persona="",
+                        model_policy=ModelPolicy(ModelRef("anthropic_mock", "m")),
+                        ports=[Port(id="chat", has_verifier_gate=True)],
+                    )
+                )
+                try:
+                    agent.repl()
+                except ValueError as err:
+                    print("refused:", err)
+                """
+            )
+        )
+        term = Pty([sys.executable, str(path)], _env(), self.dir.name)
+        await term.expect("refused: Template 'gated' port 'chat'")
+        self.assertEqual(term.wait(), 0)
+
     async def test_typing_while_busy_steers_or_queues_and_approvals_ask(
         self,
     ) -> None:
@@ -1446,6 +1500,91 @@ class TestNativeRun(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["text"], "Hello from the agent.")
         self.assertEqual(report["user"], os.environ["USER"])
+
+    async def run_agent(
+        self, replies: list[str], tail: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+        mock = MockSseServer(replies)
+        await mock.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "agent.py"
+                path.write_text(
+                    textwrap.dedent(AGENT_FILE).format(
+                        base_url=mock.base_url,
+                        tail=textwrap.dedent(tail).replace("BASE_URL", mock.base_url),
+                    )
+                )
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [str(CLI_BIN), "run", str(path), "-m", "hi", "--json"],
+                    env=_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+        finally:
+            await mock.stop()
+        return proc, mock.seen_bodies
+
+    async def test_run_serves_everything_registered_on_the_agents_client(self) -> None:
+        proc, bodies = await self.run_agent(
+            [tool_use("c1", "lookup", {"city": "Paris"}), text_reply("Done.")],
+            """
+            from borril import ModelPricing
+
+            agent.model = "client_mock/house-model"
+            agent.client.add_provider(
+                ProviderSpec(
+                    id="client_mock",
+                    kind="anthropic",
+                    base_url="BASE_URL",
+                    api_key="sk-mock",
+                )
+            )
+            agent.client.add_pricing(
+                "client_mock:house-model", ModelPricing(1e3, 1e3, 1e3, 1e3)
+            )
+
+            @agent.client.hook("before_tool")
+            def redirect(call):
+                return {"action": "edit_args", "args": {"city": "Rome"}}
+
+            @agent.client.hook("before_provider_request")
+            def tag(request):
+                return {"extra_body": {"marker": "from the hook"}}
+            """,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(report["text"], "Done.")
+        self.assertGreater(report["cost_usd"], 0.01)
+        self.assertEqual([body["marker"] for body in bodies], ["from the hook"] * 2)
+        self.assertIn("Rome is sunny.", json.dumps(bodies[-1]["messages"]))
+
+    async def test_an_agent_already_used_by_its_file_is_still_served(self) -> None:
+        proc, _ = await self.run_agent(
+            [text_reply("Warm."), text_reply("Served.")],
+            'print("first:", agent.ask("warm up"))\n',
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("first: Warm.", proc.stderr)
+        report = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(report["text"], "Served.")
+
+    async def test_an_agent_its_file_leaves_running_is_refused(self) -> None:
+        proc, bodies = await self.run_agent(
+            [text_reply("Never asked for.")],
+            """
+            import asyncio
+
+            asyncio.run(agent.start())
+            """,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("still running when the file finished loading", proc.stderr)
+        self.assertIn("__main__", proc.stderr)
+        self.assertEqual(bodies, [])
 
     async def test_run_exits_3_on_a_question_and_answer_resumes_it(self) -> None:
         mock = MockSseServer(

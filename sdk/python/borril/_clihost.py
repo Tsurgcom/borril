@@ -238,6 +238,11 @@ def handshake(agent: Agent, session: Optional[str]) -> dict[str, Any]:
             "error": "this Agent connects to a running daemon (socket= or client=); "
             "the terminal interface runs its own, so start the agent without them"
         }
+    if agent._started or agent.client._writer is not None:
+        return {
+            "error": "this Agent was still running when the file finished loading; "
+            'close it there, or start it under `if __name__ == "__main__":`'
+        }
     return {
         "borril_cli": HANDSHAKE_VERSION,
         "template_id": agent.template_id,
@@ -254,22 +259,15 @@ async def serve(agent: Agent, read_fd: int, write_fd: int) -> None:
         read_fd: Pipe the interface writes protocol frames to.
         write_fd: Pipe the interface reads protocol frames from.
     """
-    from .client import BorrilClient
-
-    own_client = agent.client
-    own_templates = agent._callback_templates
-    agent.client = BorrilClient._over_pipes(read_fd, write_fd, like=own_client)
-    agent._callback_templates = set()
-    try:
-        await agent.start()
-        await agent.client._wait_disconnected()
-    finally:
+    with agent.client._over_pipes(read_fd, write_fd):
         try:
-            await agent.close()
-        except Exception:
-            pass
-        agent.client = own_client
-        agent._callback_templates = own_templates
+            await agent.start()
+            await agent.client._wait_disconnected()
+        finally:
+            try:
+                await agent.close()
+            except Exception:
+                pass
 
 
 def _take_stdio() -> tuple[int, int]:
@@ -376,6 +374,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.describe:
         _write_line(write_fd, {"template_id": loaded.agent.template_id, "db": db})
         return 0
+    loaded.agent._shutdown_sync()
     hello = handshake(loaded.agent, args.session or _default_user())
     _write_line(write_fd, hello)
     if "error" in hello:
@@ -438,10 +437,17 @@ def run_attached(
         exited: asyncio.Future[Any] = loop.run_in_executor(None, proc.wait)
         served = asyncio.ensure_future(serve(agent, host_read, host_write))
         await asyncio.wait({exited, served}, return_when=asyncio.FIRST_COMPLETED)
-        if not served.done():
+        failed_to_serve = served.done()
+        if not failed_to_serve:
             served.cancel()
-        await asyncio.gather(served, return_exceptions=True)
+        (failure,) = await asyncio.gather(served, return_exceptions=True)
         await exited
+        if (
+            failed_to_serve
+            and isinstance(failure, Exception)
+            and not isinstance(failure, ConnectionError)
+        ):
+            raise failure
 
     try:
         asyncio.run(host())

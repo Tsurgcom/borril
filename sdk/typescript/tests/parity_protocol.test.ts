@@ -258,13 +258,13 @@ test("a utility model set before connecting is refused by an old daemon's handsh
   assert.equal(refused.feature, "utilityModel");
   assert.equal(refused.required, "0.17");
   assert.equal(refused.negotiated, "0.16");
-  assert.deepEqual(sent, ["host.hello"]);
+  assert.deepEqual(sent, ["host.hello", "registry.register_hooks"]);
 
   client.negotiatedProtocolVersion = "0.17";
   sent.length = 0;
   const again = await caught(BorrilProtocolError, client._handshakeAndSync({ publish: false }));
   assert.equal(again.feature, "utilityModel");
-  assert.deepEqual(sent, ["host.hello"]);
+  assert.deepEqual(sent, ["host.hello", "registry.register_hooks"]);
 });
 
 test("clients pass the trusted daemon uid on", async (t) => {

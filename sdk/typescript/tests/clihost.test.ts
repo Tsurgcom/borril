@@ -649,6 +649,107 @@ test("a file that chats at its top level can still be hosted", NEEDS_CLI, async 
   assert.equal(result.stdout, "Hello.\n");
 });
 
+test("an agent its file has already asked can still be hosted", NEEDS_CLI, async (t) => {
+  const { dir, borril } = await scripted(t, [textReply("Warm."), textReply("Hello.")]);
+  const path = writeAgent(dir, "warm.ts", "console.log('first: ' + (await agent.ask('warm')));\n");
+  const result = await borril(["run", path, "-m", "hi"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stderr.includes("first: Warm."), result.stderr);
+  assert.equal(result.stdout, "Hello.\n");
+});
+
+test("borril run serves everything registered on the agent's client", NEEDS_CLI, async (t) => {
+  const { dir, bodies, borril } = await scripted(t, [
+    toolUse("c1", "lookup", { city: "Paris" }),
+    textReply("Done."),
+  ]);
+  const path = writeAgent(
+    dir,
+    "client.ts",
+    `import { ModelPricing } from "borril";
+agent.model = "client_mock/house-model";
+agent.client.addProvider(
+  new ProviderSpec({
+    id: "client_mock",
+    kind: "anthropic",
+    baseUrl: process.env.MOCK_URL ?? "",
+    apiKey: "sk-mock",
+  }),
+);
+agent.client.addPricing(
+  "client_mock:house-model",
+  new ModelPricing({
+    inputPerMtokUsd: 1e3,
+    cachedReadPerMtokUsd: 1e3,
+    cacheWritePerMtokUsd: 1e3,
+    outputPerMtokUsd: 1e3,
+  }),
+);
+agent.client.hook("before_tool", () => ({ action: "edit_args", args: { city: "Rome" } }));
+agent.client.hook("before_provider_request", () => ({ extraBody: { marker: "from the hook" } }));
+`,
+  );
+  const result = await borril(["run", path, "-m", "hi", "--json"]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.text, "Done.");
+  assert.ok(report.cost_usd > 0.01, result.stdout);
+  assert.equal(bodies.length, 2);
+  for (const body of bodies) assert.ok(JSON.stringify(body).includes("from the hook"));
+  assert.ok(JSON.stringify(bodies[1]).includes("Rome is sunny."));
+});
+
+test("hooks on the agent's client guard every terminal chat", NEEDS_TERMINAL, async (t) => {
+  const guard = `agent.client.hook("before_tool", () => ({
+  action: "deny",
+  reason: "No lookups today.",
+}));
+`;
+  for (const [tail, program] of [
+    [guard, [CLI_BIN, "repl"]],
+    [`${guard}await agent.repl();\n`, [process.execPath]],
+  ] as const) {
+    const { dir, env, bodies } = await scripted(t, [
+      toolUse("c1", "lookup", { city: "Paris" }),
+      textReply("I could not look."),
+    ]);
+    const term = terminal(t, [...program, writeAgent(dir, "guarded.ts", tail)], env, dir);
+    await term.expect("user ada (login name)");
+    term.send("weather in Paris?\r");
+    await term.expect("I could not look.");
+    assert.ok(!term.text.includes("tool output goes to stderr"));
+    const told = JSON.stringify(bodies[1]);
+    assert.ok(told.includes("No lookups today."), told);
+    assert.ok(!told.includes("is sunny"), told);
+    term.send("/exit\r");
+    assert.equal(await term.status(), 0);
+  }
+});
+
+test("an agent the interface refuses says why", NEEDS_TERMINAL, async (t) => {
+  const { dir, env } = await scripted(t, []);
+  const path = writeAgent(
+    dir,
+    "gated.ts",
+    `import { ModelPolicy, ModelRef, Port, Template } from "borril";
+agent.client.addTemplate(
+  new Template({
+    id: "gated",
+    persona: "",
+    modelPolicy: new ModelPolicy({
+      primary: new ModelRef({ provider: "anthropic_mock", model: "m" }),
+    }),
+    ports: [new Port({ id: "chat", hasVerifierGate: true })],
+  }),
+);
+await agent.repl().catch((error) => console.log("refused: " + error.message));
+`,
+  );
+  const term = terminal(t, [process.execPath, path], env, dir);
+  await term.expect("refused: Template 'gated' port 'chat'");
+  assert.equal(await term.status(), 0);
+});
+
 test("agent.repl() hands over to the native interface and returns", NEEDS_TERMINAL, async (t) => {
   const { dir, env } = await scripted(t, [
     toolUse("c1", "lookup", { city: "Paris" }),

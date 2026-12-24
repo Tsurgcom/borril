@@ -94,7 +94,7 @@ The reply goes to stdout. The tool call line, reasoning and notices go to stderr
 
 A file with any other extension, `.tsx` included, is loaded as Python.
 
-`borril` starts Python or Node.js as a child process: the child loads the file, registers the agent and serves its tools, while the native binary runs the runtime and draws the output.
+`borril` starts Python or Node.js as a child process: the child loads the file, registers the agent and serves its tools, while the native binary runs the runtime and draws the output. Hooks, gates, providers and prices that the file adds to `agent.client` apply here as they do in your app.
 
 <Language only="python">
 
@@ -108,7 +108,11 @@ borril: support.py defines several agents (agent, triage); pick one with --agent
 
 Give each agent an explicit `name`, so the name stays the same when you rename the file. An `Agent` without `name=` gets a name made from the file stem and the variable, such as `support_agent`.
 
-The file is loaded as a module, not as `__main__`, so an `if __name__ == "__main__":` block doesn't run.
+The file is loaded as a module, not as `__main__`, so an `if __name__ == "__main__":` block doesn't run. Put code that starts the agent in such a block. An agent that the file leaves running is refused:
+
+```text
+borril: this Agent was still running when the file finished loading; close it there, or start it under `if __name__ == "__main__":`
+```
 
 The interpreter is `--python PATH`, else `$BORRIL_PYTHON`, else the active virtual environment, else the `.venv` nearest above the file, else `python3`. It must be able to import the `borril` package. `borril doctor` checks this.
 

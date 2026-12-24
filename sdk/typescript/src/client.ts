@@ -1,5 +1,4 @@
 import { AsyncResource } from "node:async_hooks";
-import type { Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { CommandInfo, CommandResult } from "./commands.ts";
 import {
@@ -2304,21 +2303,6 @@ export class BorrilClient extends BorrilConnection {
       address,
       autoReconnect: options.autoReconnect ?? true,
     });
-  }
-
-  /** @internal */
-  static _overPipes(readable: Readable, writable: Writable, like: BorrilConnection): BorrilClient {
-    const client = new BorrilClient({
-      hostId: like.hostId,
-      role: "host",
-      rpcTimeoutMs: like.rpcTimeoutMs,
-      streamIdleTimeoutMs: like.streamIdleTimeoutMs,
-      orderedRequests: like.orderedRequests,
-      autoReconnect: false,
-      logger: like.logger,
-    });
-    client._pipes = { readable, writable };
-    return client;
   }
 
   /**

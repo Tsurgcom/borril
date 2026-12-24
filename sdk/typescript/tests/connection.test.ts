@@ -1245,8 +1245,8 @@ describe("the handshake", () => {
       "host.hello",
       "registry.register_provider",
       "registry.register_tool",
-      "registry.register_template",
       "registry.register_hooks",
+      "registry.register_template",
     ]);
     await client.upsertTemplate({ id: "b", model: "sp/m", compactAtTokens: 10, tools: [lookup()] });
     const sent = daemon.peer().requests.at(-1)?.params;

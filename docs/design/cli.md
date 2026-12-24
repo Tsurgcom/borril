@@ -50,6 +50,10 @@
 
 **Consequences.** Session commands typed during a turn, such as `/compact` or `/undo`, wait until the agent has no running or queued turn, because the user means the conversation as it stands once the reply ends.
 
+The host serves the agent with the agent's own client, and only that client's connection changes: it uses the interface's pipes instead of starting `borrild`. So every hook, gate, tool, price, provider, plugin and callback added to `agent.client` is in force, and a hook that calls the client reaches the runtime the agent runs in. A second client carrying copies would run the agent without whatever was forgotten in the copy, and a missing guard fails silently.
+
+One client has one connection, so an agent its file left running can't be served as well. The SDKs close it first where they can. In Python an agent started on an event loop that has ended can't be closed any more, and `borril` refuses to open it and says so.
+
 Node opens the extra descriptors of a child as Unix sockets, not pipes, so `borril attach` takes either.
 
 **Code.** [crates/borril-cli/src/host.rs](../../crates/borril-cli/src/host.rs), [sdk/python/borril/_clihost.py](../../sdk/python/borril/_clihost.py), [sdk/typescript/src/clihost.ts](../../sdk/typescript/src/clihost.ts), [crates/borril-cli/src/agent_file.rs](../../crates/borril-cli/src/agent_file.rs), [crates/borril-cli/src/dialog.rs](../../crates/borril-cli/src/dialog.rs)

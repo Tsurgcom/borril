@@ -32,7 +32,6 @@ import { isatty } from "node:tty";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { Agent, slugify } from "./agent.ts";
-import { BorrilClient } from "./client.ts";
 import { _bundledBin, _findBorrildBin } from "./connection.ts";
 import { BorrilConnectionLost } from "./types.ts";
 import { BorrilNotFoundError, BorrilValueError, isObject } from "./wire.ts";
@@ -326,18 +325,15 @@ export function handshake(agent: Agent, session: string | null): Handshake {
  * @param writable Carries protocol frames to the interface.
  */
 export async function serve(agent: Agent, readable: Readable, writable: Writable): Promise<void> {
-  const ownClient = agent.client;
-  const ownTemplates = agent._callbackTemplates;
-  agent.client = BorrilClient._overPipes(readable, writable, ownClient);
-  agent._callbackTemplates = new Set();
-  try {
-    await agent.start();
-    await agent.client._waitDisconnected();
-  } finally {
-    await agent.close().catch(() => undefined);
-    agent.client = ownClient;
-    agent._callbackTemplates = ownTemplates;
-  }
+  if (agent._started) await agent.close();
+  await agent.client._overPipes(readable, writable, async () => {
+    try {
+      await agent.start();
+      await agent.client._waitDisconnected();
+    } finally {
+      await agent.close().catch(() => undefined);
+    }
+  });
 }
 
 function duplicate(fd: number, flags: "r" | "w"): number | null {
@@ -545,14 +541,21 @@ export async function runAttached(
   if (!(toCli instanceof Duplex) || !(fromCli instanceof Duplex)) return exited.promise;
   const interrupt = () => child.kill("SIGTERM");
   let served: Promise<void> | undefined;
+  let running = true;
+  let failure: unknown = null;
   process.on("SIGINT", interrupt);
   try {
     toCli.on("error", () => undefined);
     fromCli.on("error", () => undefined);
     toCli.write(`${JSON.stringify(handshake(agent, options.session))}\n`);
-    served = serve(agent, fromCli, toCli).catch(() => undefined);
-    return await exited.promise;
+    served = serve(agent, fromCli, toCli).catch((error: unknown) => {
+      if (running && !(error instanceof BorrilConnectionLost)) failure = error;
+    });
+    const status = await exited.promise;
+    if (failure !== null) throw failure;
+    return status;
   } finally {
+    running = false;
     fromCli.destroy();
     toCli.destroy();
     await served;

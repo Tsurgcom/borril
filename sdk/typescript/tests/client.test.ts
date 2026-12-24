@@ -2369,16 +2369,6 @@ describe("construction", () => {
     assert.equal(new BorrilClient().autoReconnect, false);
   });
 
-  test("a client over pipes keeps the logger of the one it stands in for", () => {
-    const logger = { debug() {}, info() {}, warn() {}, error() {} };
-    const piped = BorrilClient._overPipes(
-      new PassThrough(),
-      new PassThrough(),
-      new BorrilClient({ logger }),
-    );
-    assert.equal(piped.logger, logger);
-  });
-
   test("attach joins as a client, or as an observer", () => {
     const db = join(directory, "app.db");
     assert.throws(() => attach(db), BorrilNotFoundError);

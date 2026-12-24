@@ -368,14 +368,14 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exc.exception.feature, "utility_model")
         self.assertEqual(exc.exception.required, "0.17")
         self.assertEqual(exc.exception.negotiated, "0.16")
-        self.assertEqual(sent_methods, ["host.hello"])
+        self.assertEqual(sent_methods, ["host.hello", "registry.register_hooks"])
 
         client.negotiated_protocol_version = "0.17"
         sent_methods.clear()
         with self.assertRaises(BorrilProtocolError) as reconnect_exc:
             await client._handshake_and_sync(publish=False)
         self.assertEqual(reconnect_exc.exception.feature, "utility_model")
-        self.assertEqual(sent_methods, ["host.hello"])
+        self.assertEqual(sent_methods, ["host.hello", "registry.register_hooks"])
 
 
 class TestMessageQueuedBehindAnApproval(unittest.IsolatedAsyncioTestCase):
