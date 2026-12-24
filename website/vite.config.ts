@@ -10,13 +10,14 @@ import { getSlugs } from "fumadocs-core/source";
 import { fumadocsMdx } from "fumadocs-mdx/vite";
 import { nitro } from "nitro/vite";
 import { defineConfig, type Plugin } from "vite";
+import { changelog } from "./changelog";
 import { pythonReference, typescriptReference } from "./sdk_reference";
 import {
   rehypeModelSwap,
   transformerModelSwap,
 } from "./src/lib/rehype-model-swap";
 import { keepComponent, remarkLanguages } from "./src/lib/remark-languages";
-import { getPageImageUrl } from "./src/lib/shared";
+import { changelogSlug, getPageImageUrl } from "./src/lib/shared";
 
 const catalogFile = new URL(
   "../crates/borril-providers/data/models.default.json",
@@ -51,9 +52,12 @@ function catalogModels(): Plugin {
   };
 }
 
-const ogImageRoutes = globSync("**/*.{md,mdx}", { cwd: "content/docs" }).map(
-  (file) => getPageImageUrl({ slugs: getSlugs(file) }).url,
-);
+const ogImageRoutes = [
+  [changelogSlug],
+  ...globSync("**/*.{md,mdx}", { cwd: "content/docs" }).map((file) =>
+    getSlugs(file),
+  ),
+].map((slugs) => getPageImageUrl({ slugs }).url);
 
 export default defineConfig({
   server: {
@@ -62,6 +66,7 @@ export default defineConfig({
   plugins: [
     pythonReference(),
     typescriptReference(),
+    changelog(),
     fumadocsMdx({
       globalOptions: {
         mdxOptions: {

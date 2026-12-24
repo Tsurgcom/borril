@@ -1,5 +1,5 @@
 import type { BaseLayoutProps } from "fumadocs-ui/layouts/shared";
-import { appName, githubUrl } from "./shared";
+import { appName, changelogRoute, githubUrl } from "./shared";
 
 function Logo() {
   return (
@@ -14,7 +14,10 @@ export function baseOptions(): BaseLayoutProps {
     nav: {
       title: <Logo />,
     },
-    links: [{ text: "Docs", url: "/docs", active: "nested-url" }],
+    links: [
+      { text: "Docs", url: "/docs", active: "nested-url" },
+      { text: "Changelog", url: changelogRoute },
+    ],
     githubUrl,
   };
 }

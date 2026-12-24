@@ -22,6 +22,7 @@ import { baseOptions } from "@/lib/layout.shared";
 import {
   appName,
   appStage,
+  changelogRoute,
   githubUrl,
   siteDescription,
   siteTitle,
@@ -177,6 +178,7 @@ const footerLinks = [
     links: [
       ["Source code", githubUrl],
       ["Issues", `${githubUrl}/issues`],
+      ["Changelog", changelogRoute],
       ["Releases", `${githubUrl}/releases`],
       ["MIT license", `${githubUrl}/blob/master/LICENSE`],
     ],
@@ -487,6 +489,10 @@ function HomePage() {
                         <DocLink to={href} className={footerLink}>
                           {name}
                         </DocLink>
+                      ) : href === changelogRoute ? (
+                        <Link to={changelogRoute} className={footerLink}>
+                          {name}
+                        </Link>
                       ) : (
                         <a href={href} className={footerLink}>
                           {name}

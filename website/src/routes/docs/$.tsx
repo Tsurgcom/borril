@@ -22,7 +22,8 @@ import {
   variesByLanguage,
 } from "@/lib/language";
 import { useLanguage } from "@/lib/language-choice";
-import { appName, getPageImageUrl, gitConfig, siteUrl } from "@/lib/shared";
+import { pageHead } from "@/lib/page-head";
+import { getPageImageUrl, gitConfig, siteUrl } from "@/lib/shared";
 import { docsClient, source } from "@/lib/source";
 
 export const Route = createFileRoute("/docs/$")({
@@ -39,30 +40,7 @@ export const Route = createFileRoute("/docs/$")({
     ]);
     return data;
   },
-  head: ({ loaderData }) => {
-    if (!loaderData) return {};
-    const title = `${loaderData.title} · ${appName}`;
-    const imageUrl = `${siteUrl}${loaderData.imageUrl}`;
-    const meta = [
-      { title },
-      { property: "og:title", content: title },
-      { property: "og:image", content: imageUrl },
-      { name: "twitter:card", content: "summary_large_image" },
-      { name: "twitter:title", content: title },
-      { name: "twitter:image", content: imageUrl },
-    ];
-    if (loaderData.description) {
-      meta.push(
-        { name: "description", content: loaderData.description },
-        { property: "og:description", content: loaderData.description },
-        { name: "twitter:description", content: loaderData.description },
-      );
-    }
-    return {
-      meta,
-      links: [{ rel: "canonical", href: `${siteUrl}${loaderData.url}` }],
-    };
-  },
+  head: ({ loaderData }) => (loaderData ? pageHead(loaderData) : {}),
 });
 
 const serverLoader = createServerFn({

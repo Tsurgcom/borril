@@ -8,6 +8,8 @@ export const siteDescription =
   "Embed durable AI agents directly in your product. Sessions, approvals, schedules, crash recovery and spend caps are built in, for any model provider, from Python, TypeScript, or Rust.";
 export const docsRoute = "/docs";
 export const docsImageRoute = "/og/docs";
+export const changelogSlug = "changelog";
+export const changelogRoute = `/${changelogSlug}` as const;
 
 export const gitConfig = {
   user: "Tsurgcom",

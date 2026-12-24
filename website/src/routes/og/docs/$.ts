@@ -12,7 +12,7 @@ export const Route = createFileRoute("/og/docs/$")({
         const page = source.getPage(slugs);
         if (!page) return new Response(undefined, { status: 404 });
 
-        const image = pageImage(page.data.title, page.slugs);
+        const image = pageImage(page.data.title, page.url);
         image.headers.set(
           "Cache-Control",
           "public, max-age=86400, s-maxage=31536000",

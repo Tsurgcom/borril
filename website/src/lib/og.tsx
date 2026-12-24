@@ -13,8 +13,9 @@ const fonts = [
   },
 ];
 
-export function pageImage(title: string, slugs: string[]) {
-  const folder = [docsRoute.slice(1), ...slugs.slice(0, -1), ""].join("/");
+export function pageImage(title: string, url: string) {
+  const path = url === docsRoute ? `${url}/` : url;
+  const folder = path.slice(1, path.lastIndexOf("/") + 1);
   return new ImageResponse(
     <div
       style={{

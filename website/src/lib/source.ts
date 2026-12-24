@@ -1,10 +1,11 @@
-import { loader } from "fumadocs-core/source";
+import { createGetUrl, loader } from "fumadocs-core/source";
 import { lucideIconsPlugin } from "fumadocs-core/source/plugins/lucide-icons";
 import { metaSchema, pageSchema } from "fumadocs-core/source/schema";
-import { defineDocs } from "fumadocs-mdx/macro";
+import { applyMdxPreset } from "fumadocs-mdx/config";
+import { defineCollections, defineDocs } from "fumadocs-mdx/macro";
 import { z } from "zod";
 import { forLanguage, hasLanguage, type Language } from "./language";
-import { docsRoute } from "./shared";
+import { changelogRoute, changelogSlug, docsRoute } from "./shared";
 
 const docs = defineDocs({
   dir: "content/docs",
@@ -18,10 +19,35 @@ const docs = defineDocs({
   },
 });
 
+const changelog = defineCollections({
+  type: "doc",
+  dir: "..",
+  files: ["CHANGELOG.md"],
+  mdxOptions: applyMdxPreset({}),
+  schema: pageSchema.extend({
+    title: z.string().default("Changelog"),
+    description: z
+      .string()
+      .default("What was added, changed and fixed in each release of Borril."),
+  }),
+});
+
 export const docsClient = docs.client();
 
-export const source = loader(docs.toFumadocsSource(), {
+export const changelogClient = changelog.client();
+
+const docsUrl = createGetUrl(docsRoute);
+
+const sources = {
+  docs: docs.toFumadocsSource(),
+  changelog: changelog.toFumadocsSource(),
+};
+
+export const source = loader(sources, {
   baseUrl: docsRoute,
+  url: (slugs) =>
+    slugs[0] === changelogSlug ? changelogRoute : docsUrl(slugs),
+  slugs: ({ path }) => (path === "CHANGELOG.md" ? [changelogSlug] : undefined),
   plugins: [lucideIconsPlugin()],
   pageTree: {
     transformers: [

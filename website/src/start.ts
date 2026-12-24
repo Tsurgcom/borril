@@ -12,13 +12,14 @@ import {
   referenceLanguage,
   splitLanguage,
 } from "@/lib/language";
-import { docsRoute } from "@/lib/shared";
+import { changelogRoute, changelogSlug, docsRoute } from "@/lib/shared";
 
 const csrfMiddleware = createCsrfMiddleware({
   filter: (ctx) => ctx.handlerType === "serverFn",
 });
 
 const legacyRedirects: Record<string, string> = {
+  [`${docsRoute}/${changelogSlug}`]: changelogRoute,
   "/docs/guides/skills-and-plugins": "/docs/guides/skills",
   "/docs/why/alternatives": "/docs/why/compared",
   "/docs/why/research": "/docs/why",
