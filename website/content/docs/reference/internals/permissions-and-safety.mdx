@@ -182,6 +182,7 @@ A floor command always asks a person in every mode but `allow_all`, whatever the
 - a download piped into a shell
 - global package installs
 - service or cron changes
+- commands too large to check: over 64 KiB, or with too many directory changes or too much nesting
 
 The patterns:
 
@@ -305,6 +306,7 @@ A coding agent is only useful on the user's real files, so isolation cannot be i
 ## Limits
 
 - Masking and the floor are pattern-based and can be evaded by obfuscation. They catch the plain forms an injected instruction would most likely use.
+- Shell commands are checked by the paths they name. A symbolic link that leads out of the project isn't noticed, and a read deny rule misses a file named through braces or a variable, such as `{a,b}` or `$HOME`.
 - `allow_all` turns off the judge and the floor. The secret-flow check and deny and ask rules still apply.
 - The judge is a model. Its delimiting of data is defence in depth, not a proof.
 - Secret files hidden from sandboxed commands are found by a bounded walk. One created by the command itself or nested very deep is not hidden.

@@ -320,6 +320,10 @@ Deny rules are stricter and inspect inside all of those constructs as well:
 
 That means `bash(rm *)=deny` also catches `(rm -f x)`, `env rm -f x`, and `/bin/rm -f x`.
 
+An allow pattern never covers a command over 64 KiB.
+
+Commands are checked by the paths they name: a symbolic link that leads out of the project isn't noticed, and a read deny rule misses a file named through braces or a variable, such as `{a,b}` or `$HOME`.
+
 ### Developer and conversation rules
 
 - **Developer rules** apply across all sessions. They start from the active profile's `[permissions]` table in `borril.toml` and can be added in code.

@@ -1,5 +1,7 @@
 pub use crate::shell::split_command;
-use crate::shell::{command_views, expand_home, is_interpreter_or_shell, normalize, shell_floor};
+use crate::shell::{
+    MAX_COMMAND, command_views, expand_home, is_interpreter_or_shell, normalize, shell_floor,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -381,7 +383,8 @@ pub fn evaluate_rules(
                     found => actions.push(found.map(|(action, _)| action)),
                 }
             }
-            for view in command_views(command) {
+            let (views, complete) = command_views(command);
+            for view in views {
                 if let Some(scoped) = rules.iter().find(|scoped| {
                     scoped.rule.action == RuleAction::Deny
                         && scoped.rule.matches(tool_name, &Subject::Text(&view), home)
@@ -389,7 +392,7 @@ pub fn evaluate_rules(
                     return RuleVerdict::Deny(scoped.rule.clone());
                 }
             }
-            if !vouched {
+            if !vouched || !complete || command.len() > MAX_COMMAND {
                 return match first(&Subject::Bare) {
                     Some((RuleAction::Deny, rule)) => RuleVerdict::Deny(rule.clone()),
                     Some((RuleAction::Allow, _)) => RuleVerdict::Allow,
@@ -738,8 +741,32 @@ fn overlap_at(
 pub fn glob_match(pattern: &str, text: &str, paths: bool) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    if !paths {
+        return plain_glob(&p, &t);
+    }
     let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
-    glob_at(&p, &t, 0, 0, paths, &mut memo)
+    glob_at(&p, &t, 0, 0, &mut memo)
+}
+
+fn plain_glob(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0, 0);
+    let mut star = None;
+    while ti < t.len() {
+        if p.get(pi) == Some(&'*') {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if p.get(pi).is_some_and(|c| *c == '?' || *c == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((at, taken)) = star {
+            star = Some((at, taken + 1));
+            pi = at + 1;
+            ti = taken + 1;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 fn glob_at(
@@ -747,7 +774,6 @@ fn glob_at(
     t: &[char],
     pi: usize,
     ti: usize,
-    paths: bool,
     memo: &mut Vec<Vec<Option<bool>>>,
 ) -> bool {
     if let Some(known) = memo[pi][ti] {
@@ -756,32 +782,32 @@ fn glob_at(
     let result = if pi == p.len() {
         ti == t.len()
     } else if p[pi] == '*' {
-        let double = paths && p.get(pi + 1) == Some(&'*');
+        let double = p.get(pi + 1) == Some(&'*');
         if double {
             let mut next = pi + 2;
             if p.get(next) == Some(&'/') {
                 next += 1;
-                if glob_at(p, t, next, ti, paths, memo) {
+                if glob_at(p, t, next, ti, memo) {
                     memo[pi][ti] = Some(true);
                     return true;
                 }
                 next -= 1;
             }
-            (ti..=t.len()).any(|k| glob_at(p, t, next, k, paths, memo))
+            (ti..=t.len()).any(|k| glob_at(p, t, next, k, memo))
         } else {
             let mut k = ti;
             loop {
-                if glob_at(p, t, pi + 1, k, paths, memo) {
+                if glob_at(p, t, pi + 1, k, memo) {
                     break true;
                 }
-                if k == t.len() || (paths && t[k] == '/') {
+                if k == t.len() || t[k] == '/' {
                     break false;
                 }
                 k += 1;
             }
         }
-    } else if ti < t.len() && (p[pi] == t[ti] || (p[pi] == '?' && !(paths && t[ti] == '/'))) {
-        glob_at(p, t, pi + 1, ti + 1, paths, memo)
+    } else if ti < t.len() && (p[pi] == t[ti] || (p[pi] == '?' && t[ti] != '/')) {
+        glob_at(p, t, pi + 1, ti + 1, memo)
     } else {
         false
     };
@@ -889,6 +915,94 @@ mod tests {
             Some(&edit()),
             Some("/home/me"),
         )
+    }
+
+    #[test]
+    fn a_command_too_long_to_check_is_never_allowed_by_a_pattern() {
+        let long = "echo a; ".repeat(10_000);
+        let short = "echo a; ".repeat(1_000);
+        let pattern = ["bash(echo *)=allow"];
+        assert_eq!(on_bash(&pattern, &short), RuleVerdict::Allow);
+        assert_eq!(on_bash(&pattern, &long), RuleVerdict::Ask);
+        assert_eq!(on_bash(&[], &long), RuleVerdict::None);
+        assert!(matches!(
+            on_bash(
+                &["bash(git push *)=deny", "bash(echo *)=allow"],
+                &format!("{long} git push")
+            ),
+            RuleVerdict::Deny(_)
+        ));
+        let one = format!("echo {}", "a ".repeat(40_000));
+        assert_eq!(on_bash(&pattern, &one), RuleVerdict::Ask);
+        assert_eq!(
+            suggest_rule("bash", &json!({ "command": one }), Some(&bash()), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_redirect_split_over_two_lines_is_not_covered_by_an_allow_rule() {
+        for command in ["git log -1 >&\\\n ~/.bashrc", "git log -1 >&\\\n out"] {
+            assert_eq!(
+                on_bash(&["bash(git log *)=allow"], command),
+                RuleVerdict::Ask,
+                "{command:?}"
+            );
+        }
+        for command in [
+            ">&-git push",
+            "git <<<x push",
+            "git commit -F - <<'EOF'\nIt's done\nEOF\ngit push",
+        ] {
+            assert!(
+                matches!(
+                    on_bash(&["bash(git push *)=deny"], command),
+                    RuleVerdict::Deny(_)
+                ),
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_glob_matches_like_its_definition() {
+        fn slow(p: &[char], t: &[char]) -> bool {
+            match (p.first(), t.first()) {
+                (None, _) => t.is_empty(),
+                (Some('*'), _) => slow(&p[1..], t) || !t.is_empty() && slow(p, &t[1..]),
+                (Some('?'), Some(_)) => slow(&p[1..], &t[1..]),
+                (Some(a), Some(b)) => a == b && slow(&p[1..], &t[1..]),
+                (Some(_), None) => false,
+            }
+        }
+        let all = |letters: &[char], longest: usize| {
+            let mut out = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..longest {
+                let to = out.len();
+                for at in from..to {
+                    for letter in letters {
+                        out.push(format!("{}{letter}", out[at]));
+                    }
+                }
+                from = to;
+            }
+            out
+        };
+        for pattern in all(&['a', '/', '*', '?'], 5) {
+            let p: Vec<char> = pattern.chars().collect();
+            for text in all(&['a', 'b', '/'], 5) {
+                let t: Vec<char> = text.chars().collect();
+                assert_eq!(
+                    glob_match(&pattern, &text, false),
+                    slow(&p, &t),
+                    "{pattern} on {text}"
+                );
+            }
+        }
+        let long = "a ".repeat(100_000);
+        assert!(glob_match(&long, &long, false));
+        assert!(!glob_match("*a * b*", &long, false));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::git_read::config_reads;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 
 pub(crate) const INTERPRETERS: &[&str] = &[
     "python",
@@ -130,6 +131,29 @@ pub struct ShellClass {
 
 const MAX_DEPTH: usize = 4;
 
+pub(crate) const MAX_COMMAND: usize = 64 * 1024;
+
+const MAX_WORK: usize = 16 * 1024 * 1024;
+
+const WORK_PER_READ: usize = 1024;
+
+struct Budget(Cell<usize>);
+
+impl Budget {
+    fn new() -> Self {
+        Self(Cell::new(MAX_WORK))
+    }
+
+    fn spend(&self, work: usize) -> bool {
+        self.0.set(self.0.get().saturating_sub(work));
+        !self.spent()
+    }
+
+    fn spent(&self) -> bool {
+        self.0.get() == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Join {
     #[default]
@@ -142,6 +166,7 @@ enum Join {
 #[derive(Debug, Default)]
 struct Part {
     words: Vec<String>,
+    globs: Vec<usize>,
     text: Vec<String>,
     outputs: Vec<String>,
     inputs: Vec<String>,
@@ -154,6 +179,7 @@ struct Part {
 enum Target {
     Out,
     In,
+    Text,
 }
 
 struct Source {
@@ -219,6 +245,7 @@ struct Parser {
     word: String,
     in_word: bool,
     quoted: bool,
+    glob: bool,
     vouched: bool,
     operator: String,
     target: Option<Target>,
@@ -227,12 +254,16 @@ struct Parser {
 impl Parser {
     fn end_word(&mut self) {
         self.quoted = false;
+        let glob = std::mem::take(&mut self.glob);
         if !self.in_word {
             return;
         }
         let word = std::mem::take(&mut self.word);
         self.in_word = false;
         let Some(target) = self.target.take() else {
+            if glob {
+                self.part.globs.push(self.part.words.len());
+            }
             self.part.text.push(word.clone());
             self.part.words.push(word);
             return;
@@ -245,6 +276,7 @@ impl Parser {
         match target {
             Target::Out => self.part.outputs.push(word),
             Target::In => self.part.inputs.push(word),
+            Target::Text => {}
         }
     }
 
@@ -275,8 +307,7 @@ impl Parser {
         {
             self.vouched = false;
         }
-        let part = &self.part;
-        if part.words.is_empty() && part.outputs.is_empty() && part.inputs.is_empty() {
+        if self.part.words.is_empty() && self.part.text.is_empty() && self.part.outputs.is_empty() {
             return;
         }
         let part = std::mem::take(&mut self.part);
@@ -304,6 +335,7 @@ fn parse(command: &str) -> Parsed {
         word: String::new(),
         in_word: false,
         quoted: false,
+        glob: false,
         vouched: true,
         operator: String::new(),
         target: None,
@@ -368,7 +400,7 @@ fn parse(command: &str) -> Parsed {
             }
             '<' => {
                 p.vouched = false;
-                if matches!(chars.peek(), Some('(') | Some('<')) {
+                if chars.peek() == Some('(') {
                     p.in_word = true;
                     p.word.push(c);
                     continue;
@@ -376,6 +408,22 @@ fn parse(command: &str) -> Parsed {
                 p.start_redirect();
                 p.operator = "<".into();
                 p.target = Some(Target::In);
+                match chars.peek() {
+                    Some('<') => {
+                        p.operator.extend(chars.next());
+                        if matches!(chars.peek(), Some('<' | '-')) {
+                            p.operator.extend(chars.next());
+                        }
+                        p.target = Some(Target::Text);
+                    }
+                    Some('&') => {
+                        p.operator.extend(chars.next());
+                        if chars.take_dash() || chars.take_descriptor() {
+                            p.target = None;
+                        }
+                    }
+                    _ => {}
+                }
             }
             '>' => {
                 let descriptor = p.start_redirect();
@@ -448,6 +496,7 @@ fn parse(command: &str) -> Parsed {
             ' ' | '\t' => p.end_word(),
             _ => {
                 p.in_word = true;
+                p.glob |= matches!(c, '*' | '?' | '[');
                 p.word.push(c);
             }
         }
@@ -479,25 +528,206 @@ pub fn split_command(command: &str) -> (Vec<String>, bool) {
     (parts, parsed.vouched)
 }
 
-fn loosened(command: &str) -> String {
+fn loose_readings(command: &str) -> [Parsed; 2] {
+    [parse(&quotes_kept(command)), parse(&quotes_opened(command))]
+}
+
+const BREAK: &str = " ; ";
+
+fn quotes_opened(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '$' if chars.peek() == Some(&'(') => {
+            '$' | '<' | '>' if chars.peek() == Some(&'(') => {
                 chars.next();
-                out.push_str(" ; ");
+                out.push_str(BREAK);
             }
-            '<' | '>' if chars.peek() == Some(&'(') => {
-                chars.next();
-                out.push_str(" ; ");
-            }
-            '`' | '(' | ')' | '{' | '}' => out.push_str(" ; "),
+            '`' | '(' | ')' | '{' | '}' => out.push_str(BREAK),
             '"' => out.push(' '),
             _ => out.push(c),
         }
     }
     out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Within {
+    Quotes,
+    Group,
+    Substitution,
+    Backticks,
+}
+
+fn push_literal(out: &mut String, c: char) {
+    if c == '\n' {
+        out.push_str("'\n'");
+        return;
+    }
+    if c.is_ascii() && !c.is_ascii_alphanumeric() {
+        out.push('\\');
+    }
+    out.push(c);
+}
+
+fn quotes_kept(command: &str) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let joined = |mut at: usize| {
+        while chars.get(at..at + 2) == Some(&['\\', '\n']) {
+            at += 2;
+        }
+        at
+    };
+    let mut out = String::with_capacity(command.len());
+    let mut within: Vec<Within> = Vec::new();
+    let mut backtick = None;
+    let mut documents: Vec<String> = Vec::new();
+    let mut word_starts = true;
+    let mut at = joined(0);
+    while let Some(&c) = chars.get(at) {
+        at += 1;
+        let after = joined(at);
+        let next = chars.get(after).copied();
+        let quoted = within.last() == Some(&Within::Quotes);
+        let starts_word = std::mem::replace(&mut word_starts, false);
+        match c {
+            '`' => {
+                if let Some(open) = backtick.take() {
+                    within.truncate(open);
+                } else {
+                    backtick = Some(within.len());
+                    within.push(Within::Backticks);
+                    word_starts = true;
+                }
+                out.push_str(BREAK);
+            }
+            '$' | '<' | '>' if next == Some('(') && (c == '$' || !quoted) => {
+                at = after + 1;
+                within.push(Within::Substitution);
+                word_starts = true;
+                out.push_str(BREAK);
+            }
+            '"' if quoted => {
+                within.pop();
+            }
+            '\\' if quoted => match chars.get(at) {
+                Some(&escaped @ ('$' | '`' | '"' | '\\')) => {
+                    at += 1;
+                    push_literal(&mut out, escaped);
+                }
+                _ => push_literal(&mut out, c),
+            },
+            _ if quoted => push_literal(&mut out, c),
+            '$' if next == Some('\'') => {
+                at = after + 1;
+                out.push_str("''");
+                while let Some(&c) = chars.get(at) {
+                    at += 1;
+                    match (c, chars.get(at)) {
+                        ('\'', _) => break,
+                        ('\\', Some(&escaped)) => {
+                            at += 1;
+                            let literal = match escaped {
+                                'n' => '\n',
+                                't' => '\t',
+                                other => other,
+                            };
+                            push_literal(&mut out, literal);
+                        }
+                        _ => push_literal(&mut out, c),
+                    }
+                }
+            }
+            '$' if next == Some('"') => {}
+            '\'' => {
+                if let Some(length) = chars[at..].iter().position(|c| *c == '\'') {
+                    out.push('\'');
+                    out.extend(&chars[at..=at + length]);
+                    at += length + 1;
+                }
+            }
+            '"' => {
+                within.push(Within::Quotes);
+                out.push_str("''");
+            }
+            '\\' => {
+                if let Some(&escaped) = chars.get(at) {
+                    out.extend([c, escaped]);
+                    at += 1;
+                }
+            }
+            '(' => {
+                within.push(Within::Group);
+                word_starts = true;
+                out.push_str(BREAK);
+            }
+            ')' => {
+                word_starts = within.last() != Some(&Within::Substitution);
+                within.pop_if(|w| matches!(w, Within::Group | Within::Substitution));
+                out.push_str(BREAK);
+            }
+            '{' | '}' => out.push_str(BREAK),
+            '#' if starts_word => {
+                while chars.get(at).is_some_and(|c| *c != '\n') {
+                    at += 1;
+                }
+            }
+            '<' if next == Some('<') => {
+                at = after + 1;
+                out.push_str("<<");
+                let third = joined(at);
+                if chars.get(third) == Some(&'<') {
+                    at = third + 1;
+                    out.push('<');
+                } else if let Some(delimiter) = here_delimiter(&chars[at..]) {
+                    documents.push(delimiter);
+                }
+            }
+            '\n' => {
+                word_starts = true;
+                out.push(c);
+                for delimiter in std::mem::take(&mut documents) {
+                    at += read_document(&chars[at..], &delimiter, &mut out);
+                }
+            }
+            _ => {
+                word_starts = matches!(c, ' ' | '\t' | ';' | '&' | '|' | '<' | '>');
+                out.push(c);
+            }
+        }
+        at = joined(at);
+    }
+    out
+}
+
+fn here_delimiter(rest: &[char]) -> Option<String> {
+    let rest = rest.strip_prefix(&['-']).unwrap_or(rest);
+    let delimiter: String = rest
+        .iter()
+        .skip_while(|c| matches!(c, ' ' | '\t'))
+        .take_while(|c| !matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')'))
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    (!delimiter.is_empty()).then_some(delimiter)
+}
+
+fn read_document(rest: &[char], delimiter: &str, out: &mut String) -> usize {
+    let mut taken = 0;
+    while taken < rest.len() {
+        let line: String = rest[taken..].iter().take_while(|c| **c != '\n').collect();
+        taken = rest.len().min(taken + line.chars().count() + 1);
+        if line.trim_start_matches('\t') == delimiter {
+            break;
+        }
+        let line = if line.matches('"').count() % 2 == 1 {
+            line.replace('"', " ")
+        } else {
+            line
+        };
+        out.push_str(&quotes_kept(&line));
+        out.push('\n');
+    }
+    taken
 }
 
 fn program(word: &str) -> &str {
@@ -613,17 +843,32 @@ fn unwrapped(words: &[String]) -> (usize, Vec<&str>) {
     (i.min(words.len()), wrappers)
 }
 
+fn wrapper_args<'a>(words: &'a [String], wrappers: usize, name: &str) -> Vec<&'a [String]> {
+    let found: Vec<usize> = (0..words.len().min(wrappers))
+        .filter(|i| program(&words[*i]) == name)
+        .collect();
+    let ends = found[1.min(found.len())..]
+        .iter()
+        .map(|next| next + 1)
+        .chain([words.len()]);
+    found
+        .iter()
+        .zip(ends)
+        .map(|(i, end)| &words[i + 1..end])
+        .collect()
+}
+
 fn carried(words: &[String]) -> Vec<&str> {
     let (at, _) = unwrapped(words);
     let mut out = Vec::new();
-    for (i, word) in words.iter().enumerate().take(at + 1) {
-        let (long, short, attached) = match program(word) {
-            "env" => ("--split-string", 'S', "uCS"),
-            "flock" => ("--command", 'c', "wEc"),
-            "script" => ("--command", 'c', "EoTIOBmc"),
-            _ => continue,
-        };
-        out.extend(option_values(&words[i + 1..], long, Some(short), attached));
+    for (name, long, short, attached) in [
+        ("env", "--split-string", 'S', "uCS"),
+        ("flock", "--command", 'c', "wEc"),
+        ("script", "--command", 'c', "EoTIOBmc"),
+    ] {
+        for args in wrapper_args(words, at + 1, name) {
+            out.extend(option_values(args, long, Some(short), attached));
+        }
     }
     out
 }
@@ -698,11 +943,22 @@ fn flag_values<'a>(args: &'a [String], names: &[&str]) -> Vec<&'a str> {
 struct Cx<'a> {
     policy: &'a ShellPolicy,
     home: Option<&'a str>,
+    budget: Budget,
 }
 
-impl Cx<'_> {
+const MAX_PATH: usize = 4096;
+
+impl<'a> Cx<'a> {
+    fn new(policy: &'a ShellPolicy, home: Option<&'a str>) -> Self {
+        Self {
+            policy,
+            home,
+            budget: Budget::new(),
+        }
+    }
+
     fn resolve(&self, raw: &str, cwd: &str) -> Option<String> {
-        if raw.is_empty() || raw.contains(['$', '`']) {
+        if raw.is_empty() || raw.contains(['$', '`']) || raw.len().max(cwd.len()) > MAX_PATH {
             return None;
         }
         let expanded = expand_home(raw, self.home);
@@ -740,6 +996,12 @@ impl Cx<'_> {
         dirs.iter()
             .filter_map(|dir| self.resolve(raw, dir))
             .collect()
+    }
+
+    fn add_reads(&self, raw: &str, dirs: &[String], out: &mut Vec<String>) {
+        if self.budget.spend(dirs.len() * WORK_PER_READ) {
+            out.extend(self.resolve_all(raw, dirs));
+        }
     }
 
     fn stays_inside(&self, raw: &str, dirs: &[String]) -> bool {
@@ -1332,17 +1594,9 @@ fn pipeline_floor(parts: &[Part], loose: bool) -> Option<String> {
                 Some((prog, DOWNLOADERS.contains(&prog), decoder(prog, args)))
             })
             .collect();
+        let last_runner = kinds.iter().rposition(|(prog, ..)| runner(prog));
         for (i, (_, download, decode)) in kinds.iter().enumerate() {
-            if !download && !decode {
-                continue;
-            }
-            let runs = |(prog, ..): &(&str, bool, bool)| runner(prog);
-            let later = if loose {
-                kinds.iter().any(runs)
-            } else {
-                kinds[i + 1..].iter().any(runs)
-            };
-            if later {
+            if (*download || *decode) && last_runner.is_some_and(|last| loose || last > i) {
                 return Some(if *download {
                     "runs code downloaded from the network".into()
                 } else {
@@ -1358,7 +1612,13 @@ const UNKNOWN_DIR: &str = "?";
 
 const MAX_DIRS: usize = 64;
 
+const MAX_CHANGES: usize = 64;
+
 const LOOPS: &[&str] = &["for", "while", "until", "select"];
+
+fn size(dirs: &[String]) -> usize {
+    dirs.iter().map(|dir| dir.len() + 1).sum()
+}
 
 fn merge(dirs: &mut Vec<String>, more: &[String]) {
     for dir in more {
@@ -1405,16 +1665,22 @@ fn change_of(cx: &Cx<'_>, words: &[String], from: &[String], depth: usize) -> Op
     let args = &words[1..];
     match words[0].as_str() {
         "eval" if depth < MAX_DEPTH => {
-            let inner = parse(&args.join(" "));
+            let inner = args.join(" ");
             let mut to = from.to_vec();
-            merge(&mut to, &placed(cx, &inner, from, depth + 1).end);
+            if cx.budget.spend(inner.len()) {
+                merge(&mut to, &placed(cx, &parse(&inner), from, depth + 1).end);
+            } else {
+                merge(&mut to, &[UNKNOWN_DIR.into()]);
+            }
             (to.len() > from.len()).then_some(Change { to, certain: false })
         }
         prog @ ("cd" | "pushd" | "popd") => {
             let target = changed_to(prog, args);
             let mut to = Vec::new();
             for dir in from {
-                let path = target.and_then(|target| cx.resolve(target, dir));
+                let path = target
+                    .and_then(|target| cx.resolve(target, dir))
+                    .filter(|path| path.len() <= MAX_PATH);
                 merge(&mut to, &[path.unwrap_or_else(|| UNKNOWN_DIR.into())]);
             }
             if redirected {
@@ -1453,14 +1719,13 @@ fn changed_to<'a>(prog: &str, args: &'a [String]) -> Option<&'a str> {
 fn wrapper_dirs(cx: &Cx<'_>, words: &[String], dirs: &[String]) -> Vec<String> {
     let (at, _) = unwrapped(words);
     let mut dirs = dirs.to_vec();
-    for (i, word) in words[..at].iter().enumerate() {
-        if program(word) != "env" {
-            continue;
-        }
-        for target in option_values(&words[i + 1..at], "--chdir", Some('C'), "uS") {
+    for args in wrapper_args(&words[..at], at, "env") {
+        for target in option_values(args, "--chdir", Some('C'), "uS") {
+            let followed = cx.budget.spend(size(&dirs));
             for dir in &mut dirs {
                 *dir = cx
                     .resolve(target, dir)
+                    .filter(|_| followed)
                     .unwrap_or_else(|| UNKNOWN_DIR.into());
             }
         }
@@ -1471,6 +1736,17 @@ fn wrapper_dirs(cx: &Cx<'_>, words: &[String], dirs: &[String]) -> Vec<String> {
 struct Placed<'p> {
     parts: Vec<(&'p Part, Vec<String>)>,
     end: Vec<String>,
+    lost: bool,
+}
+
+impl<'p> Placed<'p> {
+    fn lose(mut self, cx: &Cx<'_>, rest: &'p [Part]) -> Self {
+        self.end = vec![cx.policy.root.clone(), UNKNOWN_DIR.into()];
+        self.lost = true;
+        self.parts
+            .extend(rest.iter().map(|part| (part, self.end.clone())));
+        self
+    }
 }
 
 fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) -> Placed<'p> {
@@ -1489,7 +1765,11 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
         parsed.vouched
             && !compound
             && starts_with(part, &["exit"])
-            && part.words.len() <= 2
+            && match &part.words[1..] {
+                [] => true,
+                [code] => (1..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit()),
+                _ => false,
+            }
             && part.outputs.is_empty()
             && part.inputs.is_empty()
     };
@@ -1498,13 +1778,24 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
     let mut base = from.to_vec();
     let mut succeeded = from.to_vec();
     let mut failed: Vec<String> = Vec::new();
+    let mut changes = 0;
     let mut at = 0;
+    let unfinished = |out| Placed {
+        parts: out,
+        end: Vec::new(),
+        lost: false,
+    };
     while at < parts.len() {
         let piped = parts[at + 1..]
             .iter()
             .take_while(|part| part.join == Join::Pipe)
             .count();
         let group = &parts[at..=at + piped];
+        let words: usize = group.iter().map(|part| part.words.len() + 1).sum();
+        let dirs = size(&succeeded).max(size(&failed));
+        if changes > MAX_CHANGES || !cx.budget.spend(words * dirs) {
+            return unfinished(out).lose(cx, &parts[at..]);
+        }
         at += group.len();
         let join = group[0].join;
         let mut entry = match join {
@@ -1529,6 +1820,7 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
             let Some(mut change) = change_of(cx, &part.words, &entry, depth) else {
                 continue;
             };
+            changes += 1;
             if change.to.iter().any(|dir| dir == UNKNOWN_DIR) {
                 merge(&mut change.to, &seen);
             }
@@ -1578,15 +1870,32 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
                 break;
             }
         }
+        if !cx.budget.spend(size(&seen) * out.len()) {
+            return unfinished(Vec::new()).lose(cx, parts);
+        }
         for (_, dirs) in &mut out {
             merge(dirs, &seen);
         }
         end = seen;
     }
-    Placed { parts: out, end }
+    Placed {
+        parts: out,
+        end,
+        lost: false,
+    }
+}
+
+const TOO_LONG: &str = "is too long to check";
+
+fn whole_floor(cx: &Cx<'_>, command: &str) -> Option<String> {
+    floor_of(cx, command, &cx.start(), 0)
+        .or_else(|| (command.len() > MAX_COMMAND || cx.budget.spent()).then(|| TOO_LONG.into()))
 }
 
 fn floor_of(cx: &Cx<'_>, command: &str, from: &[String], depth: usize) -> Option<String> {
+    if !cx.budget.spend(command.len()) {
+        return Some(TOO_LONG.into());
+    }
     let parsed = parse(command);
     if let Some(reason) =
         parts_floor(cx, &parsed, from, depth).or_else(|| pipeline_floor(&parsed.parts, false))
@@ -1596,38 +1905,47 @@ fn floor_of(cx: &Cx<'_>, command: &str, from: &[String], depth: usize) -> Option
     if parsed.vouched {
         return None;
     }
-    let loose = parse(&loosened(command));
-    parts_floor(cx, &loose, from, depth).or_else(|| pipeline_floor(&loose.parts, true))
+    if !cx.budget.spend(command.len().saturating_mul(4)) {
+        return Some(TOO_LONG.into());
+    }
+    loose_readings(command).iter().find_map(|loose| {
+        parts_floor(cx, loose, from, depth).or_else(|| pipeline_floor(&loose.parts, true))
+    })
 }
 
 fn parts_floor(cx: &Cx<'_>, parsed: &Parsed, from: &[String], depth: usize) -> Option<String> {
-    placed(cx, parsed, from, depth)
+    let placed = placed(cx, parsed, from, depth);
+    let too_often = || "changes directory too often to follow".to_string();
+    placed
         .parts
         .iter()
         .find_map(|(part, dirs)| {
             if dirs.len() > MAX_DIRS {
-                return Some("changes directory too often to follow".into());
+                return Some(too_often());
             }
             part_floor(cx, &part.words, &part.outputs, dirs, depth)
         })
+        .or_else(|| (placed.lost && !cx.budget.spent()).then(too_often))
 }
 
-pub(crate) fn command_views(command: &str) -> Vec<String> {
+pub(crate) fn command_views(command: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
-    views_of(command, 0, &mut out);
+    let budget = Budget::new();
+    views_of(command, 0, &budget, &mut out);
     out.sort();
     out.dedup();
-    out
+    (out, !budget.spent())
 }
 
-fn views_of(command: &str, depth: usize, out: &mut Vec<String>) {
-    let strict = parse(command);
-    let loose = if strict.vouched {
-        Vec::new()
-    } else {
-        parse(&loosened(command)).parts
-    };
-    for part in strict.parts.iter().chain(&loose) {
+fn views_of(command: &str, depth: usize, budget: &Budget, out: &mut Vec<String>) {
+    if !budget.spend(command.len()) {
+        return;
+    }
+    let mut readings = vec![parse(command)];
+    if !readings[0].vouched && budget.spend(command.len().saturating_mul(4)) {
+        readings.extend(loose_readings(command));
+    }
+    for part in readings.iter().flat_map(|reading| &reading.parts) {
         let (at, _) = unwrapped(&part.words);
         for words in [&part.words[..], &part.words[at..]] {
             let Some(first) = words.first() else {
@@ -1648,7 +1966,7 @@ fn views_of(command: &str, depth: usize, out: &mut Vec<String>) {
             continue;
         }
         for inner in carried(&part.words) {
-            views_of(inner, depth + 1, out);
+            views_of(inner, depth + 1, budget, out);
         }
         let words = &part.words[at..];
         let Some(first) = words.first() else {
@@ -1662,15 +1980,15 @@ fn views_of(command: &str, depth: usize, out: &mut Vec<String>) {
                 .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
             && let Some(inner) = args.get(i + 1)
         {
-            views_of(inner, depth + 1, out);
+            views_of(inner, depth + 1, budget, out);
         }
         if prog == "eval" {
-            views_of(&args.join(" "), depth + 1, out);
+            views_of(&args.join(" "), depth + 1, budget, out);
         }
         if matches!(prog, "find" | "fd" | "fdfind")
             && let Some(tail) = exec_tail(args)
         {
-            views_of(&tail.join(" "), depth + 1, out);
+            views_of(&tail.join(" "), depth + 1, budget, out);
         }
     }
 }
@@ -1934,7 +2252,7 @@ fn reads_of(
     out: &mut Vec<String>,
 ) {
     for input in inputs {
-        out.extend(cx.resolve_all(input, dirs));
+        cx.add_reads(input, dirs, out);
     }
     let dirs = &wrapper_dirs(cx, words, dirs);
     if depth < MAX_DEPTH {
@@ -1951,11 +2269,11 @@ fn reads_of(
     let args = &words[1..];
     if PRINTERS.contains(&prog) || DIGESTERS.contains(&prog) {
         for raw in file_operands(prog, args) {
-            out.extend(cx.resolve_all(&raw, dirs));
+            cx.add_reads(&raw, dirs, out);
         }
     }
     for raw in option_reads(prog, args) {
-        out.extend(cx.resolve_all(raw, dirs));
+        cx.add_reads(raw, dirs, out);
     }
     if prog == "git" {
         let at = args
@@ -1964,21 +2282,18 @@ fn reads_of(
             .unwrap_or(args.len());
         if matches!(args.get(at).map(String::as_str), Some("diff" | "blame")) {
             for raw in positionals(&args[at + 1..], &[]) {
-                out.extend(cx.resolve_all(raw, dirs));
+                cx.add_reads(raw, dirs, out);
             }
         }
         if args.get(at).is_some_and(|sub| sub == "blame") {
             for raw in option_values(&args[at + 1..], "--contents", None, "") {
-                out.extend(cx.resolve_all(raw, dirs));
+                cx.add_reads(raw, dirs, out);
             }
         }
         if matches!(args.get(at).map(String::as_str), Some("show" | "cat-file")) {
             for spec in &args[at + 1..] {
-                if let Some((_, path)) = spec.split_once(':')
-                    && !path.is_empty()
-                    && let Some(path) = cx.resolve(path, &cx.policy.root)
-                {
-                    out.push(path);
+                if let Some((_, path)) = spec.split_once(':') {
+                    cx.add_reads(path, &cx.start(), out);
                 }
             }
         }
@@ -2009,10 +2324,13 @@ fn collect_reads(cx: &Cx<'_>, command: &str, from: &[String], depth: usize, out:
             reads_of(cx, &part.words, &part.inputs, &dirs, depth, out);
         }
     };
+    if !cx.budget.spend(command.len()) {
+        return;
+    }
     let parsed = parse(command);
     read(&parsed);
-    if !parsed.vouched {
-        read(&parse(&loosened(command)));
+    if !parsed.vouched && cx.budget.spend(command.len().saturating_mul(4)) {
+        loose_readings(command).iter().for_each(read);
     }
 }
 
@@ -2323,11 +2641,12 @@ fn git_ok(args: &[String], sandboxed: bool) -> bool {
                 "--ignore-case",
             ]) && (!positional || rest.iter().any(|a| a == "-l" || a == "--list"))
         }
-        "remote" => {
-            rest.is_empty()
-                || (rest.len() == 1 && (rest[0] == "-v" || rest[0] == "--verbose"))
-                || matches!(rest[0].as_str(), "show" | "get-url")
-        }
+        "remote" => match rest {
+            [] => true,
+            [only] => only == "-v" || only == "--verbose",
+            [get, name] => get == "get-url" && !name.starts_with('-'),
+            _ => false,
+        },
         "stash" => matches!(rest.first().map(String::as_str), Some("list" | "show")),
         "config" => config_reads(rest),
         "reflog" => rest
@@ -2529,7 +2848,31 @@ fn check_ok(prog: &str, args: &[String]) -> bool {
     }
 }
 
-fn safe_part(cx: &Cx<'_>, words: &[String], dirs: &[String]) -> bool {
+fn stores_a_count(format: &str) -> bool {
+    let mut rest = format;
+    while let Some(at) = rest.find('%') {
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('%') {
+            rest = after;
+            continue;
+        }
+        let conversion =
+            rest.trim_start_matches(|c: char| c.is_ascii_digit() || "#'-+ .*hjlLtz".contains(c));
+        if conversion.starts_with('n') {
+            return true;
+        }
+    }
+    false
+}
+
+fn printf_ok(part: &Part) -> bool {
+    let at = 1 + usize::from(part.words.get(1).is_some_and(|word| word == "--"));
+    part.globs.iter().all(|glob| *glob > at)
+        && part.words.get(at).is_none_or(|word| !stores_a_count(word))
+}
+
+fn safe_part(cx: &Cx<'_>, part: &Part, dirs: &[String]) -> bool {
+    let words = &part.words;
     let Some(first) = words.first() else {
         return false;
     };
@@ -2542,6 +2885,9 @@ fn safe_part(cx: &Cx<'_>, words: &[String], dirs: &[String]) -> bool {
     }
     let prog = program(first);
     let args = &words[1..];
+    if prog == "printf" && !printf_ok(part) {
+        return false;
+    }
     if prog == "cd" {
         let rest = positionals(args, &[]);
         if rest.len() != 1 || rest[0] == "-" || args.iter().any(|a| a.starts_with('-')) {
@@ -2592,7 +2938,7 @@ fn safe(cx: &Cx<'_>, command: &str) -> bool {
         .all(|(part, dirs)| {
             part.inputs.is_empty()
                 && part.outputs.iter().all(|o| o == "/dev/null")
-                && safe_part(cx, &part.words, dirs)
+                && safe_part(cx, part, dirs)
         })
 }
 
@@ -2608,7 +2954,8 @@ fn safe(cx: &Cx<'_>, command: &str) -> bool {
 ///
 /// The floor patterns are best-effort: they look through wrappers, `sh -c` and substitutions,
 /// but shell obfuscation can evade them, so they are a second line behind the sandbox and the
-/// secret checks, not a guarantee.
+/// secret checks, not a guarantee. A command over 64 KiB, or one that takes too much work to
+/// check, is never safe and always asks.
 ///
 /// # Examples
 ///
@@ -2627,14 +2974,18 @@ fn safe(cx: &Cx<'_>, command: &str) -> bool {
 /// assert!(classify_shell("echo x > .borril/a", &policy, None).floor.is_some());
 /// ```
 pub fn classify_shell(command: &str, policy: &ShellPolicy, home: Option<&str>) -> ShellClass {
-    let cx = Cx { policy, home };
-    let floor = floor_of(&cx, command, &cx.start(), 0);
+    let cx = Cx::new(policy, home);
+    let mut floor = whole_floor(&cx, command);
+    let reading = Cx::new(policy, home);
     let mut reads = Vec::new();
-    collect_reads(&cx, command, &cx.start(), 0, &mut reads);
+    collect_reads(&reading, command, &cx.start(), 0, &mut reads);
     reads.sort();
     reads.dedup();
+    if reading.budget.spent() {
+        floor.get_or_insert_with(|| TOO_LONG.into());
+    }
     ShellClass {
-        safe: floor.is_none() && safe(&cx, command),
+        safe: floor.is_none() && safe(&Cx::new(policy, home), command),
         floor,
         reads,
     }
@@ -2653,11 +3004,7 @@ pub(crate) fn shell_floor(
         sandboxed: false,
         guarded: Vec::new(),
     };
-    let cx = Cx {
-        policy: policy.unwrap_or(&fallback),
-        home,
-    };
-    floor_of(&cx, command, &cx.start(), 0)
+    whole_floor(&Cx::new(policy.unwrap_or(&fallback), home), command)
 }
 
 #[cfg(test)]
@@ -3135,6 +3482,271 @@ mod tests {
         for command in ["ls 2>&\\\n1", "ls 2>\\\n&1", "ls >&\\\n2 | head -3"] {
             assert!(class(command, false).safe, "{command:?}");
         }
+    }
+
+    #[test]
+    fn a_redirect_beside_a_command_does_not_hide_it() {
+        for command in [
+            ">&-git push",
+            "git >&-push",
+            ">& -git push",
+            "2>&-sudo ls",
+            "<&0 git push",
+            "git <&0 push",
+            "<&-git push",
+            "<<<x git push",
+            "git <<<x push",
+            "git <<< x push",
+            "2<<<x git push",
+            "sudo<<<x",
+            "<<EOF git push\nEOF",
+            "git push<<EOF\nEOF",
+            "git <<-EOF push\nEOF",
+            "git << EOF push\nEOF",
+            "<<<x; git push",
+        ] {
+            let found = class(command, true);
+            assert!(found.floor.is_some(), "{command:?}");
+            assert!(!found.safe, "{command:?}");
+            assert!(!split_command(command).1, "{command:?}");
+            assert!(
+                command_views(command)
+                    .0
+                    .iter()
+                    .any(|view| view == "git push" || view == "sudo" || view == "sudo ls"),
+                "{command:?}: {:?}",
+                command_views(command)
+            );
+        }
+        assert_eq!(
+            class("cat <&0 .env <<<x", true).reads,
+            ["/home/me/proj/.env"]
+        );
+        for command in [
+            "cat <<EOF\nEOF",
+            "cat <<<x",
+            "cat <&0",
+            "cat <&-",
+            "ls 2>& -",
+        ] {
+            let found = class(command, true);
+            assert!(!found.safe, "{command:?}");
+            assert_eq!(found.floor, None, "{command:?}");
+            assert!(found.reads.is_empty(), "{command:?}");
+        }
+        assert!(class("ls 2>&-", false).safe);
+        assert!(class("ls 2>&- | head", false).safe);
+    }
+
+    #[test]
+    fn quoted_text_does_not_hide_the_commands_after_it() {
+        for command in [
+            "git commit -F - <<'EOF'\nIt's done\nEOF\ngit push",
+            "git commit -F - <<EOF\nIt's done\nEOF\ngit push",
+            "git commit -F - <<-'EOF'\n\tIt's done\n\tEOF\ngit push",
+            "cat <<A <<'B'\nit's\nA\nit's\nB\ngit push",
+            "python3 - <<'EOF'\nprint(\"it's\")\nEOF\ngit push",
+            "python3 - <<'EOF'\nprint('a\")\nEOF\ngit push",
+            "git commit -m $'Don\\'t' && git push",
+            "echo \"it's $(git push)\"",
+            "echo \"it's `git push`\"",
+            "echo \"PR # $(git push)\"",
+            "echo $x # it's\ngit push",
+            "echo $x \\\n# it's\ngit push",
+            "echo $x \\\\ # it's\ngit push",
+            "echo ${#x} it; git push",
+            "echo $(date)#it; git push",
+            "bash -c $'git push'",
+            "bash -c $'cd x\\ngit push'",
+            "echo $x; $\"git\" push",
+            "git commit -m \"$(cat <<'EOF'\nIt's (done\nEOF\n)\" && git push",
+            "echo \"$(echo \"it's\")\" && git push",
+            "echo \"`(`'\" ; git push",
+            "echo $\\\n(git push)",
+            "ssh host \"cd app; git push $BRANCH\"",
+        ] {
+            let found = class(command, true);
+            assert!(found.floor.is_some(), "{command:?}");
+            assert!(
+                command_views(command)
+                    .0
+                    .iter()
+                    .any(|view| view.starts_with("git push")),
+                "{command:?}: {:?}",
+                command_views(command)
+            );
+        }
+        assert_eq!(
+            class("git commit -F - <<'EOF'\nIt's done\nEOF\ncat .env", true).reads,
+            ["/home/me/proj/.env"]
+        );
+    }
+
+    #[test]
+    fn quoted_text_is_not_taken_for_a_command() {
+        for command in [
+            "git commit -m \"$(cat <<'EOF'\nDon't drop the last event\n\nIt's kept until the turn ends.\nEOF\n)\"",
+            "git commit -m \"it's $x (see git push)\"",
+            "git commit -m \"don't $x {git push}\"",
+            "cat > notes.md <<'EOF'\n# It's a title\n\n- don't push yet\n- \"quoted\"\nEOF",
+            "python3 - <<'EOF'\nd = {'a': 1}\nprint(f\"it's {d['a']}\")\nEOF",
+            "echo \"it's $HOME\" # don't git push",
+            "for f in *.rs; do echo \"it's $f\"; done",
+            "x=$((1 << 2)); echo \"it's $x\"",
+        ] {
+            assert_eq!(class(command, true).floor, None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn printf_is_safe_only_when_its_format_stores_nothing() {
+        for command in [
+            "printf '%n' PATH",
+            "printf %n PATH; ls",
+            "printf '%5n' PATH",
+            "printf '%-5.3n' PATH",
+            "printf '%.*n' 3 PATH",
+            "printf '%ln' PATH",
+            "printf -- '%n' PATH",
+            "printf 'a %s %%%n' x PATH",
+            "printf '\\%n' PATH",
+            "printf * PATH",
+            "printf -- a? PATH",
+            "printf [a]b PATH",
+        ] {
+            assert!(!class(command, true).safe, "{command}");
+        }
+        for command in [
+            "printf '%s\\n' x",
+            "printf '%d%% new\\n' 5",
+            "printf '100%%n'",
+            "printf '%-10s|%5.2f\\n' a 1",
+            "printf '%*d\\n' 5 3",
+            "printf 'really? [y/n] *\\n'",
+            "printf '%s\\n' *",
+            "printf '\\n'",
+            "printf '%s' '%n'",
+        ] {
+            assert!(class(command, false).safe, "{command}");
+        }
+    }
+
+    #[test]
+    fn only_an_exit_that_surely_leaves_ends_the_command() {
+        for command in [
+            "cd sub || exit x; rm -rf ../z",
+            "cd sub || exit ''; touch ../z",
+            "cd sub || exit --help; touch ../z",
+            "cd sub || exit 99999999999999999999; touch ../z",
+            "cd sub || exit 1 2; touch ../z",
+            "cd sub || return 1; touch ../z",
+            "cd sub || exec true x; touch ../z",
+        ] {
+            assert!(class(command, true).floor.is_some(), "{command}");
+        }
+        assert_eq!(
+            class("cd sub || exit x; cat ../.ssh/id_rsa", true).reads,
+            ["/home/me/.ssh/id_rsa", "/home/me/proj/.ssh/id_rsa"]
+        );
+        for command in [
+            "cd sub || exit; touch ../z",
+            "cd sub || exit 130; touch ../z",
+        ] {
+            assert_eq!(class(command, true).floor, None, "{command}");
+        }
+    }
+
+    #[test]
+    fn git_remote_is_safe_only_where_it_contacts_nobody() {
+        for command in [
+            "git remote show origin",
+            "git remote show https://example.com/x",
+            "git remote update",
+            "git remote get-url",
+            "git remote get-url origin other",
+            "git remote -v show origin",
+        ] {
+            assert!(!class(command, true).safe, "{command}");
+        }
+        for command in ["git remote", "git remote -v", "git remote get-url origin"] {
+            assert!(class(command, false).safe, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_nested_command_is_read_once_however_many_wrappers_carry_it() {
+        let words = parse(&format!("{}-S 'git push'", "env ".repeat(40))).parts[0]
+            .words
+            .clone();
+        assert_eq!(carried(&words), ["git push"]);
+        let words = parse("env -S 'git push' env -S 'sudo ls'").parts[0]
+            .words
+            .clone();
+        assert_eq!(carried(&words), ["git push", "sudo ls"]);
+        assert_eq!(
+            class("env env -C sub cat ../../x", true).reads,
+            ["/home/me/x"]
+        );
+    }
+
+    #[test]
+    fn the_work_of_a_check_is_bounded() {
+        let nested = |wrappers: &str| {
+            (0..4).fold("git status".to_string(), |inner, _| {
+                format!("{wrappers}'{}'", inner.replace('\'', "'\\''"))
+            })
+        };
+        let policy = policy(true);
+        for (command, limit) in [
+            (nested(&format!("{}-S ", "env ".repeat(40))), 200_000),
+            (nested("bash -c "), 20_000),
+            ("cd a;".repeat(8_000), 1_000_000),
+            ("cd a && ".repeat(8_000), 1_000_000),
+            ("env -C a ".repeat(7_000), 6_000_000),
+            ("curl x|".repeat(8_000), 1_000_000),
+            ("eval 'cd a;' ;".repeat(4_000), MAX_WORK),
+            (
+                format!("cd {}; touch {}", "a/".repeat(2_000), "b ".repeat(20_000)),
+                MAX_WORK,
+            ),
+        ] {
+            let shown = &command[..20];
+            let cx = Cx::new(&policy, HOME);
+            whole_floor(&cx, &command);
+            let work = MAX_WORK - cx.budget.0.get();
+            assert!(work <= limit, "{shown}: floor {work}");
+            let cx = Cx::new(&policy, HOME);
+            collect_reads(&cx, &command, &cx.start(), 0, &mut Vec::new());
+            let work = MAX_WORK - cx.budget.0.get();
+            assert!(work <= limit, "{shown}: reads {work}");
+            let budget = Budget::new();
+            let mut views = Vec::new();
+            views_of(&command, 0, &budget, &mut views);
+            let work = MAX_WORK - budget.0.get();
+            assert!(work <= limit, "{shown}: views {work}");
+            let length: usize = views.iter().map(String::len).sum();
+            assert!(length <= 8 * command.len(), "{shown}: {length}");
+            assert!(!class(&command, true).safe, "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_command_too_long_to_check_always_asks() {
+        let long = "echo a; ".repeat(10_000);
+        let found = class(&long, true);
+        assert!(!found.safe);
+        assert_eq!(found.floor.as_deref(), Some("is too long to check"));
+        let found = class(&format!("{long} cat .env; git push"), true);
+        assert_eq!(found.floor.as_deref(), Some("pushes to a git remote"));
+        assert_eq!(found.reads, ["/home/me/proj/.env"]);
+        let document = "It's a line of ordinary text in a file.\n".repeat(1_500);
+        let command = format!("cd src; cat > notes.md <<'EOF'\n{document}EOF");
+        assert_eq!(class(&command, true).floor, None);
+        assert_eq!(
+            class(&"cd a && ".repeat(100), true).floor.as_deref(),
+            Some("changes directory too often to follow")
+        );
+        assert_eq!(class(&"cd a && ".repeat(20), true).floor, None);
     }
 
     #[test]
