@@ -1300,7 +1300,10 @@ export interface NotebookListOptions {
 
 /** A memory to store with {@link BorrilClient.vaultInsert}. */
 export interface VaultMemory {
-  /** Id of the entry. */
+  /**
+   * Id of the entry, unique across all users. Storing the same id again for the same session
+   * replaces the entry.
+   */
   entryId: string;
   /** Session, as `templateId:key`. */
   instanceId: string;
@@ -4155,8 +4158,8 @@ export class BorrilClient extends BorrilConnection {
    *
    * @param memory The memory and where it came from.
    * @returns The daemon's reply, with the entry's id.
-   * @throws {BorrilRpcError} The daemon rejected the entry, for example an invalid namespace or a
-   *   session being deleted.
+   * @throws {BorrilRpcError} The daemon rejected the entry, for example an invalid namespace, an id
+   *   another session already uses, or a session being deleted.
    */
   async vaultInsert(memory: VaultMemory): Promise<VaultInsertResult> {
     const { instanceId } = memory;

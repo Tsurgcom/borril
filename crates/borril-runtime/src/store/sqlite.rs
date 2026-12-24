@@ -26,7 +26,6 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
-use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
     MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS,
@@ -39,6 +38,7 @@ pub(super) use super::shared::{
     split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
     waiting_instances,
 };
+use super::shared::{artifact_owned_elsewhere, vault_id_taken, without_nul};
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -556,7 +556,7 @@ impl SqliteStore {
         }
         migrate(&mut conn, None)?;
         conn.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
-        ensure_vault_fts_secure_delete(&mut conn)?;
+        ensure_vault_index_holds_only_stored_words(&mut conn)?;
         let journal: String = conn
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .map_err(map_sql_err)?;
@@ -616,30 +616,41 @@ fn wal_checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
         .map_err(map_sql_err)
 }
 
-fn ensure_vault_fts_secure_delete(conn: &mut Connection) -> Result<(), StoreError> {
-    let enabled: Option<i64> = conn
+const VAULT_INDEX_REBUILT: &str = "vault_index_rebuilt";
+
+fn ensure_vault_index_holds_only_stored_words(conn: &mut Connection) -> Result<(), StoreError> {
+    let (secure, rebuilt): (bool, bool) = conn
         .query_row(
-            "SELECT v FROM vault_fts_config WHERE k = 'secure-delete'",
-            [],
-            |r| r.get(0),
+            "SELECT EXISTS (SELECT 1 FROM vault_fts_config WHERE k = 'secure-delete' AND v = 1),
+                    EXISTS (SELECT 1 FROM store_meta WHERE key = ?1)",
+            params![VAULT_INDEX_REBUILT],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()
         .map_err(map_sql_err)?;
-    if enabled == Some(1) {
+    if secure && rebuilt {
         return Ok(());
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql_err)?;
-    tx.execute(
-        "INSERT INTO vault_fts(vault_fts, rank) VALUES('secure-delete', 1)",
-        [],
-    )
-    .map_err(map_sql_err)?;
+    if !secure {
+        tx.execute(
+            "INSERT INTO vault_fts(vault_fts, rank) VALUES('secure-delete', 1)",
+            [],
+        )
+        .map_err(map_sql_err)?;
+    }
     tx.execute("INSERT INTO vault_fts(vault_fts) VALUES('rebuild')", [])
         .map_err(map_sql_err)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO store_meta (key, value) VALUES (?1, '1')",
+        params![VAULT_INDEX_REBUILT],
+    )
+    .map_err(map_sql_err)?;
     tx.commit().map_err(map_sql_err)?;
-    conn.execute_batch("VACUUM;").map_err(map_sql_err)?;
+    if !secure {
+        conn.execute_batch("VACUUM;").map_err(map_sql_err)?;
+    }
     wal_checkpoint_truncate(conn)
 }
 
@@ -1340,11 +1351,21 @@ CREATE TABLE IF NOT EXISTS pending_steers (
 CREATE INDEX IF NOT EXISTS idx_pending_steers_instance ON pending_steers (instance_id, seq);
 ";
 
-fn insert_vault_entry(conn: &Connection, entry: &VaultEntry) -> Result<(), StoreError> {
-    conn.execute(
-        "INSERT OR REPLACE INTO vault_entries
+fn insert_vault_entry(
+    tx: &rusqlite::Transaction<'_>,
+    entry: &VaultEntry,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM vault_entries WHERE id = ?1 AND namespace = ?2",
+        params![entry.id, entry.namespace],
+    )
+    .map_err(map_sql_err)?;
+    let written = tx
+        .execute(
+            "INSERT INTO vault_entries
          (id, namespace, category, content, source_turn_id, confidence, citation_count, last_cited_at_ms, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (id) DO NOTHING",
         params![
             entry.id,
             entry.namespace,
@@ -1358,6 +1379,9 @@ fn insert_vault_entry(conn: &Connection, entry: &VaultEntry) -> Result<(), Store
         ],
     )
     .map_err(map_sql_err)?;
+    if written == 0 {
+        return Err(vault_id_taken(&entry.id));
+    }
     Ok(())
 }
 
@@ -2966,8 +2990,14 @@ impl BorrilStore for SqliteStore {
 
     async fn vault_insert(&self, entry: &VaultEntry) -> Result<(), StoreError> {
         let entry = entry.clone();
-        self.run_blocking(move |conn| insert_vault_entry(conn, &entry))
-            .await
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            insert_vault_entry(&tx, &entry)?;
+            tx.commit().map_err(map_sql_err)
+        })
+        .await
     }
 
     async fn vault_insert_for_turn(
@@ -3000,7 +3030,7 @@ impl BorrilStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<VaultEntry>, StoreError> {
         let ns = namespace.to_string();
-        let safe_query: String = query
+        let safe_query: String = without_nul(query)
             .split_whitespace()
             .filter(|w| !w.is_empty())
             .map(|w| format!("\"{}\"", w.replace('"', "")))
@@ -6631,6 +6661,61 @@ mod tests {
             0
         );
         assert_eq!(fts_hits(&store, "tea").await, 0);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_memory_removes_its_old_words_from_the_index() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let memory = |content: &str| VaultEntry {
+            id: "pref-1".into(),
+            namespace: "vault:assistant:alice".into(),
+            category: "fact".into(),
+            content: content.into(),
+            source_turn_id: "t1".into(),
+            confidence: 1.0,
+            citation_count: 0,
+            last_cited_at_ms: None,
+            created_at_ms: 1,
+        };
+        store.vault_insert(&memory("likes tea")).await.unwrap();
+        store.vault_insert(&memory("likes coffee")).await.unwrap();
+        assert_eq!(fts_hits(&store, "coffee").await, 1);
+        assert_eq!(fts_hits(&store, "tea").await, 0);
+    }
+
+    #[tokio::test]
+    async fn opening_a_store_drops_words_an_older_build_left_in_the_memory_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "borril-fts-residue-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("residue.db");
+        drop(SqliteStore::open_file(&path).unwrap());
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA secure_delete = ON;
+             DELETE FROM store_meta WHERE key = 'vault_index_rebuilt';
+             INSERT INTO vault_entries (id, namespace, category, content, source_turn_id, created_at_ms)
+             VALUES ('m1', 'vault:assistant:alice', 'fact', 'peanut allergy', 't1', 1);
+             INSERT OR REPLACE INTO vault_entries (id, namespace, category, content, source_turn_id, created_at_ms)
+             VALUES ('m1', 'vault:assistant:alice', 'fact', 'likes trains', 't1', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = SqliteStore::open_file(&path).unwrap();
+        assert_eq!(fts_hits(&store, "peanut").await, 0);
+        assert_eq!(fts_hits(&store, "trains").await, 1);
+        for file in [path.clone(), wal_path(&path)] {
+            assert!(!bytes_contain(
+                &std::fs::read(&file).unwrap_or_default(),
+                b"peanut"
+            ));
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

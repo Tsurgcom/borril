@@ -42,6 +42,7 @@ The store contract, Postgres locking, write scaling, deletion and schema upgrade
 - [Writes scale with new data, and hibernated agents write nothing](stores.md#writes-scale-with-new-data-and-hibernated-agents-write-nothing)
 - [SQLite commits share a sync](stores.md#sqlite-commits-share-a-sync)
 - [Deleting a user's data stops everything first, then forgets in one transaction](stores.md#deleting-a-users-data-stops-everything-first-then-forgets-in-one-transaction)
+- [A memory's ID belongs to the user who has it](stores.md#a-memorys-id-belongs-to-the-user-who-has-it)
 - [Deleting an agent deletes its stored sessions, never its definition](stores.md#deleting-an-agent-deletes-its-stored-sessions-never-its-definition)
 - [Schema upgrades are backed up, explicit in production, and never go backwards](stores.md#schema-upgrades-are-backed-up-explicit-in-production-and-never-go-backwards)
 - [Management reads the database without its lock](stores.md#management-reads-the-database-without-its-lock)

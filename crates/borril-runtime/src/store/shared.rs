@@ -6,6 +6,7 @@ use borril_kernel::{
     SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 
 use crate::store::{
     ArtifactRecord, ArtifactSummary, DurableEventRecord, ExportedInstanceState, ExportedMessage,
@@ -427,6 +428,20 @@ pub(crate) fn artifact_owned_elsewhere(artifact_id: &str) -> StoreError {
     StoreError::InvalidId(format!(
         "artifact '{artifact_id}' already belongs to another instance"
     ))
+}
+
+pub(crate) fn vault_id_taken(entry_id: &str) -> StoreError {
+    StoreError::InvalidId(format!(
+        "vault entry id '{entry_id}' is already used in another namespace: choose an id that is unique across all users"
+    ))
+}
+
+pub(crate) fn without_nul(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', "\u{FFFD}"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 pub(crate) fn cap_to_sql(cap: Limit<u64>) -> Option<i64> {

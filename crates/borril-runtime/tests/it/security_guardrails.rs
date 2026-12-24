@@ -453,6 +453,62 @@ async fn vault_recall_never_returns_another_sessions_memories() {
     );
 }
 
+#[tokio::test]
+async fn read_artifact_never_returns_another_sessions_artifact() {
+    let read = |id: &str| tool_call_turn("r1", "read_artifact", json!({ "artifact_id": id }));
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            read("art_alice"),
+            completed_turn("refused"),
+            read("bm_alice"),
+            completed_turn("refused"),
+            read("art_alice"),
+            completed_turn("found"),
+        ],
+    ));
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("assistant")
+                .model("mock/m1")
+                .tool("read_artifact"),
+        )
+        .build()
+        .await
+        .unwrap();
+    let alice = rt.session("assistant", "alice");
+    store
+        .store_artifact(&borril_runtime::ArtifactRecord {
+            artifact_id: "art_alice".into(),
+            instance_id: alice.instance_id().canonical(),
+            turn_id: "t0".into(),
+            bookmark_key: Some("bm_alice".into()),
+            content_type: "text/plain".into(),
+            byte_len: 19,
+            sha256: "x".into(),
+            content: "alice's payslip row".into(),
+            created_at_ms: 1,
+            trusted: true,
+        })
+        .await
+        .unwrap();
+
+    let bob = rt.session("assistant", "bob");
+    bob.run("Read it by id.").await.unwrap();
+    bob.run("Read it by bookmark.").await.unwrap();
+    alice.run("Read mine.").await.unwrap();
+
+    let requests = provider.seen_requests();
+    let seen = |i: usize| tool_result_contents(&anthropic_body(&requests[i])).join("\n");
+    assert!(!seen(1).contains("payslip"), "{}", seen(1));
+    assert!(!seen(3).contains("payslip"), "{}", seen(3));
+    assert!(seen(5).contains("payslip"), "{}", seen(5));
+    rt.shutdown().await;
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct BigArgs {}
 

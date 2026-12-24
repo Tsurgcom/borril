@@ -89,6 +89,8 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         advance_checkpoint_fenced_persists_summary_and_enforces_fence,
         idle_compaction_is_due_once_at_its_deadline,
         vault_recall_stays_in_its_namespace,
+        a_vault_id_is_replaced_only_in_its_own_namespace,
+        a_nul_in_a_recall_query_separates_words,
         subagents_are_recorded_once,
         instance_time_zones_are_stored_and_cleared,
         permission_modes_are_stored_and_cleared,
@@ -1842,6 +1844,97 @@ async fn vault_recall_stays_in_its_namespace<B: ConformanceBackend>(
         .unwrap();
     assert_eq!(cited.citation_count, 1);
     assert_eq!(cited.last_cited_at_ms, Some(77));
+}
+
+async fn a_vault_id_is_replaced_only_in_its_own_namespace<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let alice = InstanceId::new("assistant", "alice");
+    let bob = InstanceId::new("assistant", "bob");
+    store
+        .enqueue_mailbox(&bob, &sample_envelope("t1", 1), None)
+        .await
+        .unwrap();
+    store
+        .claim_and_hydrate(&bob, "boot", 60_000, 1)
+        .await
+        .unwrap();
+    let first = turn_memory(&alice, "pref-1", "t1");
+    store.vault_insert(&first).await.unwrap();
+
+    let taken = turn_memory(&bob, "pref-1", "t1");
+    assert!(matches!(
+        store.vault_insert(&taken).await,
+        Err(StoreError::InvalidId(_))
+    ));
+    assert!(matches!(
+        store.vault_insert_for_turn(&bob, &taken).await,
+        Err(StoreError::InvalidId(_))
+    ));
+    let recall = async |instance: &InstanceId, query: &str| {
+        store
+            .vault_recall(&format!("vault:{}", instance.canonical()), query, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.content)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recall(&alice, "tea").await, ["likes tea"]);
+    assert!(recall(&bob, "tea").await.is_empty());
+
+    let updated = VaultEntry {
+        content: "likes coffee".into(),
+        ..first
+    };
+    store.vault_insert(&updated).await.unwrap();
+    assert_eq!(recall(&alice, "coffee").await, ["likes coffee"]);
+    assert!(recall(&alice, "tea").await.is_empty());
+
+    store.delete_instance(&alice, "boot", 2).await.unwrap();
+    let carol = InstanceId::new("assistant", "carol");
+    for id in ["pref-1", "pref-2"] {
+        store
+            .vault_insert(&VaultEntry {
+                content: "gardening tips".into(),
+                ..turn_memory(&carol, id, "t1")
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(recall(&carol, "gardening").await.len(), 2);
+    assert!(recall(&carol, "tea").await.is_empty());
+}
+
+async fn a_nul_in_a_recall_query_separates_words<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let alice = InstanceId::new("assistant", "alice");
+    store
+        .vault_insert(&turn_memory(&alice, "v1", "t1"))
+        .await
+        .unwrap();
+    let namespace = format!("vault:{}", alice.canonical());
+    for (query, found) in [
+        ("likes\0tea", 1),
+        ("tea \0", 1),
+        ("tea\0coffee", 0),
+        ("\0", 0),
+    ] {
+        assert_eq!(
+            store
+                .vault_recall(&namespace, query, 10)
+                .await
+                .unwrap()
+                .len(),
+            found,
+            "{query:?}"
+        );
+    }
 }
 
 async fn subagents_are_recorded_once<B: ConformanceBackend>(

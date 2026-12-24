@@ -827,9 +827,9 @@ Params `from_instance_id`, `target_instance_id`, `port_id` and `payload`. Starts
 
 Params are one entry: `id`, `namespace`, `category`, `content`, `source_turn_id`, `confidence`, `citation_count`, `last_cited_at_ms` (or `null`) and `created_at_ms`, all required.
 
-`namespace` is `vault:` followed by the session's `template_id:key`, the namespace `vault.recall` searches and erasure deletes.
+`namespace` is `vault:` followed by the session's `template_id:key`, the namespace `vault.recall` searches and erasure deletes. `id` is unique across all namespaces. Inserting an `id` its namespace already holds replaces that entry.
 
-Result: `{"ok": true, "id"}`. Fails with `-32002` when the namespace has another form, `id` or `content` is empty, or `confidence` is outside 0 to 1.
+Result: `{"ok": true, "id"}`. Fails with `-32002` when the namespace has another form, another namespace already uses the `id`, `id` or `content` is empty, or `confidence` is outside 0 to 1.
 
 ### `vault.recall`
 

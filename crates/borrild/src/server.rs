@@ -3864,6 +3864,7 @@ fn runtime_rpc_error(e: RuntimeError) -> RpcError {
         | RuntimeError::SubagentNotAllowed { .. }
         | RuntimeError::SubagentDepthExceeded { .. }
         | RuntimeError::Store(StoreError::AlreadyLeased { .. })
+        | RuntimeError::Store(StoreError::InvalidId(_))
         | RuntimeError::Store(StoreError::IdempotencyConflict { .. }) => {
             RpcError::validation(e.to_string())
         }

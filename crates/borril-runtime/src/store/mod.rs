@@ -1122,6 +1122,12 @@ pub trait BorrilStore: Send + Sync {
 
     async fn checkpoint_wal(&self) -> Result<(), StoreError>;
 
+    /// Stores a memory, replacing the entry with the same id in the same namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidId`] when another namespace holds the id, and another
+    /// [`StoreError`] when the store cannot be written.
     async fn vault_insert(&self, entry: &VaultEntry) -> Result<(), StoreError>;
 
     async fn vault_recall(

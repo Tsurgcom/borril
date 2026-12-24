@@ -2,7 +2,6 @@ mod conn;
 mod erasure;
 mod schema;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -18,7 +17,6 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 
 use self::conn::{Pool, map_pg_err};
-use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
     MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS,
@@ -31,6 +29,7 @@ pub(super) use super::shared::{
     split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
     waiting_instances,
 };
+use super::shared::{artifact_owned_elsewhere, vault_id_taken, without_nul};
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
@@ -447,14 +446,6 @@ impl PostgresStore {
     }
 }
 
-fn without_nul(text: &str) -> Cow<'_, str> {
-    if text.contains('\0') {
-        Cow::Owned(text.replace('\0', "\u{FFFD}"))
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
 fn params<'a>(values: &'a [BoxedParam]) -> Vec<Param<'a>> {
     values
         .iter()
@@ -538,17 +529,18 @@ async fn insert_vault_entry<C: GenericClient>(
     client: &C,
     entry: &VaultEntry,
 ) -> Result<(), StoreError> {
-    client
+    let written = client
         .execute(
             "INSERT INTO vault_entries
              (id, namespace, category, content, source_turn_id, confidence, citation_count,
               last_cited_at_ms, created_at_ms)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (id) DO UPDATE SET
-                namespace = EXCLUDED.namespace, category = EXCLUDED.category,
-                content = EXCLUDED.content, source_turn_id = EXCLUDED.source_turn_id,
-                confidence = EXCLUDED.confidence, citation_count = EXCLUDED.citation_count,
-                last_cited_at_ms = EXCLUDED.last_cited_at_ms, created_at_ms = EXCLUDED.created_at_ms",
+                category = EXCLUDED.category, content = EXCLUDED.content,
+                source_turn_id = EXCLUDED.source_turn_id, confidence = EXCLUDED.confidence,
+                citation_count = EXCLUDED.citation_count,
+                last_cited_at_ms = EXCLUDED.last_cited_at_ms, created_at_ms = EXCLUDED.created_at_ms
+             WHERE vault_entries.namespace = EXCLUDED.namespace",
             &[
                 &entry.id,
                 &entry.namespace,
@@ -563,6 +555,9 @@ async fn insert_vault_entry<C: GenericClient>(
         )
         .await
         .map_err(map_pg_err)?;
+    if written == 0 {
+        return Err(vault_id_taken(&entry.id));
+    }
     Ok(())
 }
 

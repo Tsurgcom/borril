@@ -5170,7 +5170,8 @@ class BorrilClient:
         """Stores or replaces a memory entry in a session's vault.
 
         Args:
-            entry_id: Id of the entry.
+            entry_id: Id of the entry, unique across all users. Storing the
+                same id again for the same session replaces the entry.
             instance_id: Instance as `template_id:key`.
             content: Text to store and make searchable.
             source_turn_id: Turn the memory came from.
@@ -5186,7 +5187,8 @@ class BorrilClient:
 
         Raises:
             BorrilRpcError: The daemon rejected the entry, for example an
-                invalid namespace or a session being deleted.
+                invalid namespace, an id another session already uses, or a
+                session being deleted.
         """
         resolved_ns = (
             namespace

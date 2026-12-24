@@ -237,6 +237,44 @@ async fn always_allow_adds_the_suggested_rule_and_later_calls_follow_it() {
 }
 
 #[tokio::test]
+async fn standing_approvals_of_one_user_never_cover_another_or_outlive_a_deletion() {
+    let log: Log = Arc::default();
+    let test = |id: &str| call(id, "shell", json!({ "command": "cargo test -p x" }));
+    let (rt, _) = runtime(
+        None,
+        vec![test("c1"), say("tested"), test("c2"), test("c3")],
+        &log,
+        None,
+    )
+    .await;
+    let alice = rt.session("coder", "alice");
+    let first = alice.run("test").await.unwrap();
+    let pending = suspended(&first.outcome).expect("the first call asks");
+    let suggested = alice.suggested_rule(&pending).await.unwrap();
+    alice
+        .approve_with_rule(&pending.interaction_id, RuleScope::Conversation, suggested)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert_eq!(alice.permission_rules().await.unwrap().len(), 1);
+
+    let bob = rt.session("coder", "bob");
+    assert!(bob.permission_rules().await.unwrap().is_empty());
+    let asked = bob.run("test").await.unwrap();
+    assert!(suspended(&asked.outcome).is_some());
+
+    rt.delete_instance(alice.instance_id()).await.unwrap();
+    let returned = rt.session("coder", "alice");
+    assert!(returned.permission_rules().await.unwrap().is_empty());
+    let asked = returned.run("test").await.unwrap();
+    assert!(suspended(&asked.outcome).is_some());
+    assert_eq!(*log.lock().unwrap(), ["cargo test -p x"]);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn always_allow_drops_the_rule_it_added_when_resuming_fails() {
     let log: Log = Arc::default();
     let (rt, _) = runtime(
