@@ -318,9 +318,15 @@ fn start_turn(
     let mut effects = Vec::new();
     let mut new_entries = Vec::new();
     let reconcile_profile = state.frame.head_moved();
-    let already_has_user_input =
-        state.frame.entries().iter().any(|e| {
-            e.turn_id == env.turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. })
+    let already_has_user_input = carried_turn(state, &env.turn_id).is_some()
+        || state.frame.entries().iter().any(|e| {
+            e.turn_id == env.turn_id
+                && matches!(
+                    e.kind,
+                    FrameEntryKind::UserInput { .. }
+                        | FrameEntryKind::AssistantToolCalls { .. }
+                        | FrameEntryKind::ToolResult(_)
+                )
         });
     if !already_has_user_input
         && last_calls_are_open(state)
@@ -525,7 +531,7 @@ fn resume_interrupted_turn(state: &mut InstanceState) -> Vec<Effect> {
     let Some(turn_id) = state.active_turn.as_ref().map(|t| t.turn_id.clone()) else {
         return Vec::new();
     };
-    let mut steps = 0u32;
+    let mut steps = carried_turn(state, &turn_id).map_or(0, |t| t.steps);
     let mut open: Vec<(PendingToolCall, Recovery)> = Vec::new();
     for entry in state
         .frame

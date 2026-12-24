@@ -7630,6 +7630,49 @@ fn a_long_turn_is_compacted_as_often_as_it_needs() {
 }
 
 #[test]
+fn a_turn_redelivered_after_its_message_was_compacted_continues_from_its_history() {
+    let mut state = small_window_instance();
+    let mut effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let has_message = |state: &InstanceState| {
+        state
+            .frame
+            .entries()
+            .iter()
+            .any(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
+    };
+    for step_no in 0..90 {
+        if !has_message(&state) {
+            break;
+        }
+        let (request_id, _, _) =
+            compact_until_model_call(&mut state, effects, "The user asked about pendulums.");
+        effects = run_tool_step(&mut state, request_id, step_no, 6_000);
+    }
+    assert!(!has_message(&state), "a compaction dropped the message");
+    compact_until_model_call(&mut state, effects, "The user asked about pendulums.");
+
+    let mut next = small_window_instance();
+    next.hydrate(Hydration {
+        history_version: state.history_version,
+        checkpoint_seq: state.checkpoint_seq,
+        compaction_summary: state.compaction_summary.clone(),
+        host_truth_baseline: state.host_truth_baseline.clone(),
+        core_profile: state.core_profile.clone(),
+        core_profile_baseline: state.core_profile_baseline.clone(),
+        thinking_floor_seq: state.thinking_floor_seq,
+        suspended: None,
+        frame: FrameLog::from_persisted(state.frame.entries().to_vec()),
+        last_message_at_ms: None,
+    });
+    step(&mut next, pop(sample_envelope("t1", "ask")));
+    assert!(!has_message(&next), "the message was appended again");
+    assert_eq!(
+        next.active_turn.as_ref().unwrap().step_index,
+        state.active_turn.as_ref().unwrap().step_index
+    );
+}
+
+#[test]
 fn the_context_estimate_counts_the_last_reply_once() {
     let mut state = new_instance(10, false);
     let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
