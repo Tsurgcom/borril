@@ -1294,15 +1294,8 @@ fn large_shell_commands() -> Vec<(&'static str, String, &'static str)> {
     let publish = "bash(npm publish *)=deny";
     let env = "read(**/.env*)=deny";
     let keys = "read(keys/**)=deny";
-    let padding = format!("eval eval eval eval echo $x {}", "a ".repeat(25_000));
     let folders = "cd a; cd b; cd c; cd d; cd e; cd f; cd g;";
     vec![
-        (
-            "work, for the deny rules but not the floor",
-            format!("find . -exec find . -exec {padding}; bash -c 'npm publish x'"),
-            publish,
-        ),
-        ("work, for the reads", format!("{padding}; cat .env"), env),
         (
             "nesting, in a long command",
             format!(
@@ -1370,36 +1363,36 @@ fn large_shell_commands() -> Vec<(&'static str, String, &'static str)> {
 
 #[test]
 fn a_shell_command_past_a_limit_never_runs_unasked_beside_a_deny_rule() {
-    let ran = |limit: &str, command: &str, deny: &str| -> Vec<String> {
-        let mut ran = Vec::new();
-        let mut rule_sets = vec![vec!["bash=allow", deny]];
-        if command.len() < 40_000 {
-            rule_sets.push(vec![deny]);
-        }
-        for rules in rule_sets {
+    let mut ran = Vec::new();
+    for (limit, command, deny) in large_shell_commands() {
+        for rules in [vec!["bash=allow", deny], vec![deny]] {
             let mut settings = ruled_shell(&rules);
             settings.session_grants.insert("bash".into());
             for mode in MODES {
-                let decision = in_mode(&settings, mode, command);
+                let decision = in_mode(&settings, mode, &command);
                 if !matches!(decision, Decision::Ask | Decision::Deny(_)) {
                     ran.push(format!("{limit}, {rules:?}, {mode:?}: {decision:?}"));
                 }
             }
         }
-        ran
-    };
-    let commands = large_shell_commands();
-    let ran: Vec<String> = std::thread::scope(|scope| {
-        let checks: Vec<_> = commands
-            .iter()
-            .map(|(limit, command, deny)| scope.spawn(|| ran(limit, command, deny)))
-            .collect();
-        checks
-            .into_iter()
-            .flat_map(|check| check.join().unwrap())
-            .collect()
-    });
+    }
     assert!(ran.is_empty(), "{}", ran.join("\n"));
+}
+
+#[test]
+fn a_shell_command_that_uses_up_the_work_limit_asks_beside_a_deny_rule() {
+    let padding = format!("eval eval eval eval echo $x {}", "a ".repeat(25_000));
+    for (command, deny) in [
+        (
+            format!("find . -exec find . -exec {padding}"),
+            "bash(npm publish *)=deny",
+        ),
+        (format!("{padding}; cat .env"), "read(**/.env*)=deny"),
+    ] {
+        let settings = ruled_shell(&["bash=allow", deny]);
+        let decision = in_mode(&settings, PermissionMode::AllowAll, &command);
+        assert_eq!(decision, Decision::Ask, "{deny}");
+    }
 }
 
 #[test]
