@@ -1,8 +1,8 @@
 ## One instance per user or scope, as a virtual actor
 
-**Decision.** An agent instance is identified by template and key, and serves exactly one user or scope. Instances are loaded on demand and hibernate to zero memory when idle. Chats, tool waits, approvals and subagents all use the same primitive: suspend, persist and resume.
+**Decision.** An agent instance is identified by template and key, and serves exactly one user or scope. Instances are loaded on demand and hibernate to zero memory when idle. Chats, tool waits, approvals and subagents all use the same primitive: suspend, persist and resume. An instance leaves memory only after the store says it is suspended or hibernated, so an inspection that finds it unloaded reads its settled state.
 
-**Why.** Most agents are idle most of the time, so idle cost decides how many a deployment can hold. Other harnesses run separate engines for chat, workflows and approvals, which then disagree about state. Shared multi-user sessions are out of scope; give each user their own instance.
+**Why.** Most agents are idle most of the time, so idle cost decides how many a deployment can hold. Other harnesses run separate engines for chat, workflows and approvals, which then disagree about state. Shared multi-user sessions are out of scope; give each user their own instance. In the other order, an instance that is neither loaded nor hibernated looks like one whose process crashed.
 
 **Code.** [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs)
 

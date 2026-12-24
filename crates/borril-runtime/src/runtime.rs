@@ -4681,14 +4681,19 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
     ) -> Result<Option<InstanceInspection>, RuntimeError> {
         let key = instance_id.canonical();
-        let mut info = self.inner.store.inspect_instance(instance_id).await?;
-        if let Some(ref mut i) = info {
-            {
-                let map = self.inner.residents.read().await;
-                if let Some(entry) = map.get(&key) {
-                    entry.fill_inspection(i);
-                }
+        let mut info = loop {
+            let was_loaded = self.inner.residents.read().await.contains_key(&key);
+            let mut row = self.inner.store.inspect_instance(instance_id).await?;
+            let map = self.inner.residents.read().await;
+            let entry = map.get(&key);
+            if let (Some(entry), Some(row)) = (entry, row.as_mut()) {
+                entry.fill_inspection(row);
             }
+            if entry.is_some() || !was_loaded {
+                break row;
+            }
+        };
+        if let Some(ref mut i) = info {
             i.active_subagents = self.active_subagent_count_for(instance_id);
             self.fill_model_and_cache_expiry(i).await;
         }

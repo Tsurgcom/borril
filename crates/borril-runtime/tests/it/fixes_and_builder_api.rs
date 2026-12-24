@@ -186,6 +186,8 @@ struct FaultyStore {
 enum HoldPoint {
     AfterPop,
     Recall,
+    Release,
+    AfterInspect,
 }
 
 struct StoreHold {
@@ -436,6 +438,7 @@ impl BorrilStore for FaultyStore {
         target_lifecycle: &str,
         now_ms: u64,
     ) -> Result<(), StoreError> {
+        self.hold_at(HoldPoint::Release).await;
         self.inner
             .release_lease_fenced(instance_id, expected_fence, target_lifecycle, now_ms)
             .await
@@ -513,7 +516,9 @@ impl BorrilStore for FaultyStore {
         &self,
         instance_id: &InstanceId,
     ) -> Result<Option<InstanceInspection>, StoreError> {
-        self.inner.inspect_instance(instance_id).await
+        let row = self.inner.inspect_instance(instance_id).await;
+        self.hold_at(HoldPoint::AfterInspect).await;
+        row
     }
     async fn list_instances(
         &self,
@@ -3005,6 +3010,78 @@ async fn a_cancel_during_memory_recall_ends_the_turn_before_any_model_call() {
         assert_eq!(provider.seen_requests().len(), 1);
         rt.shutdown().await;
     }
+}
+
+async fn hibernating_session(hold: Arc<StoreHold>) -> (BorrilRuntime, InstanceId) {
+    let rt = BorrilRuntime::builder()
+        .store(held_store(hold))
+        .provider(Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![completed_turn("done")],
+        )))
+        .agent(
+            AgentDef::new("sleeper")
+                .model("mock/demo-1")
+                .idle_evict(Duration::from_millis(200)),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("sleeper", "u1");
+    within("the turn", session.run("hello")).await.unwrap();
+    let id = session.instance_id().clone();
+    (rt, id)
+}
+
+async fn unloaded(rt: &BorrilRuntime, id: &InstanceId) {
+    within("the session unloads", async {
+        while rt.is_resident(id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_stays_loaded_until_the_store_says_it_hibernates() {
+    let hold = StoreHold::at(HoldPoint::Release);
+    let (rt, id) = hibernating_session(hold.clone()).await;
+    within("the lease release", hold.reached.notified()).await;
+    let leaving = rt.inspect(&id).await.unwrap().unwrap();
+    assert_eq!(
+        (leaving.resident, leaving.lifecycle.as_str()),
+        (true, "active")
+    );
+    hold.resume.notify_one();
+    unloaded(&rt, &id).await;
+    let left = rt.inspect(&id).await.unwrap().unwrap();
+    assert_eq!(
+        (left.resident, left.lifecycle.as_str()),
+        (false, "hibernated")
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_inspection_during_which_a_session_unloads_reads_it_again() {
+    let hold = StoreHold::at(HoldPoint::AfterInspect);
+    let (rt, id) = hibernating_session(hold.clone()).await;
+    let inspection = {
+        let (rt, id) = (rt.clone(), id.clone());
+        tokio::spawn(async move { rt.inspect(&id).await })
+    };
+    within("the first read", hold.reached.notified()).await;
+    unloaded(&rt, &id).await;
+    hold.resume.notify_one();
+    within("a second read", hold.reached.notified()).await;
+    hold.resume.notify_one();
+    let info = within("the inspection", inspection).await.unwrap();
+    let info = info.unwrap().unwrap();
+    assert_eq!(
+        (info.resident, info.lifecycle.as_str()),
+        (false, "hibernated")
+    );
+    rt.shutdown().await;
 }
 
 #[tokio::test]

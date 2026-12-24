@@ -3773,7 +3773,6 @@ impl<'a> ActorDriver<'a> {
                 if let Some(rt) = self.handles.runtime.upgrade() {
                     rt.cancel_children_of(&state.id);
                 }
-                self.cleanup.remove_now().await;
                 let handed_off_turn = force_handoff_evict
                     && state.lifecycle != LifecycleState::Suspended
                     && self.exec.active_mailbox_row.take().is_some();
@@ -3816,6 +3815,7 @@ impl<'a> ActorDriver<'a> {
                         })
                         .await;
                 }
+                self.cleanup.remove_now().await;
                 sync_live_turn(state, &self.handles.live_turn, None);
                 drop(evict_guard);
                 drop(inst_lock);
