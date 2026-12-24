@@ -851,6 +851,8 @@ export interface InstanceExport {
   readonly messages: ExportedMessage[];
   /** Steers the running turn has not read yet, as the daemon stores them. */
   readonly pendingSteers: Record<string, unknown>[];
+  /** Receipts of the running turn's tool calls, as the daemon stores them. */
+  readonly toolReceipts: Record<string, unknown>[];
   /** Stored events. */
   readonly events: ExportedEvent[];
   /** Vault memories. */
@@ -1835,6 +1837,7 @@ function instanceExport(raw: Wire): InstanceExport {
       createdAtMs: number(message, "created_at_ms"),
     })),
     pendingSteers: objects(raw, "pending_steers"),
+    toolReceipts: objects(raw, "tool_receipts"),
     events: objects(raw, "events").map((event) => ({
       instanceId: string(event, "instance_id"),
       eventSeq: number(event, "event_seq"),

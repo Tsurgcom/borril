@@ -163,7 +163,7 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("key in file ANTHROPIC_API_KEY=ignored", result.stdout)
         self.assertIn("keystore  file", result.stdout)
         self.assertIn("warn  environment: ANTHROPIC_API_KEY", result.stdout)
-        self.assertIn("borril SDK protocol 0.18", result.stdout)
+        self.assertIn("borril SDK protocol 0.19", result.stdout)
 
     def test_json_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,11 +204,11 @@ class TestDoctor(unittest.TestCase):
         limits = {limit["key"]: limit for limit in report["profile"]["limits"]}
         self.assertEqual(limits["max_turn_spend_usd"]["value"], "$15")
         self.assertEqual(limits["max_turn_spend_usd"]["source"], "built-in")
-        self.assertEqual(report["protocol_version"], "0.18")
-        self.assertEqual(report["python"]["sdk_protocol_version"], "0.18")
+        self.assertEqual(report["protocol_version"], "0.19")
+        self.assertEqual(report["python"]["sdk_protocol_version"], "0.19")
         self.assertEqual(
             report["db"],
-            {"path": db, "source": "--db", "schema": {"exists": False, "build": 22}},
+            {"path": db, "source": "--db", "schema": {"exists": False, "build": 23}},
         )
         providers = {p["id"]: p for p in report["providers"]}
         self.assertTrue(providers["anthropic"]["registered"])

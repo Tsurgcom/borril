@@ -1304,7 +1304,7 @@ async fn p1_api_key_env_allowlist_and_p2_hello_bad_json_ordered_requests() {
     .await
     .unwrap();
     assert_eq!(hello["protocol_version"], "0.15");
-    assert_eq!(hello["server_protocol_version"], "0.18");
+    assert_eq!(hello["server_protocol_version"], "0.19");
     assert_eq!(hello["capabilities"]["subscribe"], true);
 
     let exfil1 = send_rpc(

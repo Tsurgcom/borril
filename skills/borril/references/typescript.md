@@ -92,7 +92,7 @@ export const readReview = tool({
 ```
 
 - `name` is required. `description` is what the model reads; so is the text given to each schema.
-- `run(args, ctx)`: arguments first, typed from `params`; `ctx` always comes second and the model never sees it. `ToolContext` has `sessionKey`, `callId`, `turnId`, `depth`, `approved`, `timeoutMs`, `signal`, `heartbeat()`.
+- `run(args, ctx)`: arguments first, typed from `params`; `ctx` always comes second and the model never sees it. `ToolContext` has `sessionKey`, `callId`, `turnId`, `depth`, `approved`, `timeoutMs`, `signal`, `heartbeat()` and `receipt(value)`. Await `ctx.receipt(...)` right after an effect that must not repeat (a payment, an email). It is durable when it returns, and if the call is then cut off by a crash, timeout, lost connection or cancel, the model gets the receipt as the result instead of `RecoveryRequired` or an error.
 - Name parameters as the model should see them. Keep snake_case when a Python app shares the database, so permission rules and stored approvals match.
 - `s` has `string`, `number`, `integer`, `boolean`, `enum`, `literal`, `array`, `object`, `record`, `tuple`, `union`, `nullable`, `unknown`, each with `.describe()`, `.optional()` and `.default()`. A required `nullable` field lets the model pass `null`. Leave `params` out for a tool without arguments.
 - `params` also takes a Zod 4, Valibot or ArkType object schema (Standard Schema). A library version that cannot produce JSON Schema needs `paramsSchema` too. `paramsSchema` alone is a raw JSON Schema: `run` then gets an unchecked `Record<string, unknown>`. `tool.paramsSchema` shows the result.

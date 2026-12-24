@@ -41,7 +41,7 @@ let runtime = BorrilRuntime::builder()
 | Schedules | Preserved. Each scheduled firing runs once, even across restarts. |
 | Turn interrupted before it called any tool | Runs again from the start (the interrupted model call is re-run and billed again). |
 | Turn interrupted after every tool call's result was stored | Resumes from the stored results with a new model call. No tool is re-executed. |
-| Turn interrupted while a tool call had no stored result | Ends with `RecoveryRequired`, unless the tool declared what to do instead: run the call again, or tell the model it was interrupted. |
+| Turn interrupted while a tool call had no stored result | Ends with `RecoveryRequired`, unless the call left a [receipt](#receipts) or the tool declared what to do instead: run the call again, or tell the model it was interrupted. |
 | Live events (text deltas, tool progress, per-call usage) | Not persisted. Reconnecting clients read the stored turn outcome instead. |
 | Unread notices from tools or the host | Dropped, since they refer to state from the dead process. |
 
@@ -109,6 +109,55 @@ let order_status = tool_fn("order_status", |args: OrderStatus, _cx| async move {
 If one interrupted step mixes tools, the strictest declaration wins: one Manual call ends the turn with `RecoveryRequired`. Borril also compares the declaration stored with the call to the one registered now and uses the stricter, so a tool that drops its declaration is never re-run.
 
 Built-in tools that only read, such as `read_artifact` and `load_skill`, and the coding plugin's `read`, `glob` and `grep` declare Rerun. MCP tools stay Manual whatever their annotations say.
+
+### Receipts
+
+A tool that did something it must not repeat can say so before it returns. Record a receipt right after the effect:
+
+```python tab="Python"
+from borril import ToolContext, tool
+
+@tool
+async def refund(ctx: ToolContext, order_id: str) -> str:
+    """Refunds an order."""
+    refund_id = await payments.refund(order_id, idempotency_key=ctx.call_id)
+    await ctx.receipt({"refund_id": refund_id})
+    await email_receipt(order_id, refund_id)
+    return f"Refunded {order_id}."
+```
+
+```ts tab="TypeScript"
+import { s, tool } from "borril";
+
+const refund = tool({
+  name: "refund",
+  description: "Refunds an order.",
+  params: { order_id: s.string("Order ID, such as A-1001.") },
+  run: async ({ order_id }, ctx) => {
+    const refundId = await payments.refund(order_id, { idempotencyKey: ctx.callId });
+    await ctx.receipt({ refund_id: refundId });
+    await emailReceipt(order_id, refundId);
+    return `Refunded ${order_id}.`;
+  },
+});
+```
+
+```rust tab="Rust"
+let refund = tool_fn("refund", |args: Refund, cx| async move {
+    let refund_id = payments.refund(&args.order_id, &cx.call_id).await?;
+    cx.receipt(json!({ "refund_id": refund_id })).await?;
+    email_receipt(&args.order_id, &refund_id).await?;
+    Ok(format!("Refunded {}.", args.order_id))
+})
+.mutating();
+```
+
+The receipt is stored when `receipt` returns. If the call is cut off after that, the model reads the receipt as the call's result, and the turn goes on without `RecoveryRequired`. This covers a crash, a timeout, a lost connection to your application, and a user who stops the turn.
+
+- A call that finishes gives its own result, and the receipt is dropped. A call that fails gives its error with the receipt.
+- A second receipt replaces the first.
+- A crash between the effect and the receipt still leaves the outcome unknown, so the tool's declaration applies.
+- Secrets are masked and long receipts shortened, as in tool results.
 
 ### Handling a turn that needs recovery
 

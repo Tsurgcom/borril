@@ -10,7 +10,8 @@ use borril_runtime::tools::MAY_HAVE_RUN;
 use borril_runtime::{
     ActorContext, AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
-    OnYieldInput, ToolHandler, ToolProgress, ToolProgressCallback, VerifierGateHandler,
+    OnYieldInput, ReceiptSink, ToolHandler, ToolProgress, ToolProgressCallback,
+    VerifierGateHandler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -157,9 +158,10 @@ struct PendingCallback {
     _load: Option<Arc<PoolLoad>>,
 }
 
-struct HeartbeatEntry {
+struct OpenToolCall {
     conn_id: u64,
-    tx: mpsc::Sender<Option<String>>,
+    heartbeats: mpsc::Sender<Option<String>>,
+    receipts: ReceiptSink,
 }
 
 pub struct PeerRpcHub {
@@ -169,7 +171,7 @@ pub struct PeerRpcHub {
     host_peers: RwLock<HashMap<u64, String>>,
     callback_peer_id: RwLock<Option<u64>>,
     pending_callbacks: StdMutex<HashMap<String, PendingCallback>>,
-    tool_heartbeats: StdMutex<HashMap<String, HeartbeatEntry>>,
+    open_calls: StdMutex<HashMap<String, OpenToolCall>>,
     instance_cancels: StdMutex<HashMap<String, HashMap<u64, CancellationToken>>>,
     tool_owners: RwLock<HashMap<String, OwnerRef>>,
     tool_timeouts: StdMutex<HashMap<String, (u64, u64)>>,
@@ -237,7 +239,7 @@ impl PeerRpcHub {
             host_peers: RwLock::new(HashMap::new()),
             callback_peer_id: RwLock::new(None),
             pending_callbacks: StdMutex::new(HashMap::new()),
-            tool_heartbeats: StdMutex::new(HashMap::new()),
+            open_calls: StdMutex::new(HashMap::new()),
             instance_cancels: StdMutex::new(HashMap::new()),
             tool_owners: RwLock::new(HashMap::new()),
             tool_timeouts: StdMutex::new(HashMap::new()),
@@ -649,17 +651,23 @@ impl PeerRpcHub {
         call_id: &str,
         progress_text: Option<String>,
     ) -> bool {
-        let guard = self
-            .tool_heartbeats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(call_id)
-            && entry.conn_id == conn_id
+        let guard = self.open_calls.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(call) = guard.get(call_id)
+            && call.conn_id == conn_id
         {
-            let _ = entry.tx.try_send(progress_text);
+            let _ = call.heartbeats.try_send(progress_text);
             return true;
         }
         false
+    }
+
+    pub fn open_call_receipts(&self, conn_id: u64, call_id: &str) -> Option<ReceiptSink> {
+        self.open_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(call_id)
+            .filter(|call| call.conn_id == conn_id)
+            .map(|call| call.receipts.clone())
     }
 
     fn register_instance_cancel(&self, instance_id: &str) -> (u64, CancellationToken) {
@@ -968,31 +976,43 @@ impl PeerRpcHub {
             .remove(rpc_id);
     }
 
-    fn register_heartbeat(&self, conn_id: u64, call_id: String) -> mpsc::Receiver<Option<String>> {
-        let (tx, rx) = mpsc::channel(16);
-        self.tool_heartbeats
+    fn open_call(
+        &self,
+        conn_id: u64,
+        call_id: String,
+        receipts: ReceiptSink,
+    ) -> mpsc::Receiver<Option<String>> {
+        let (heartbeats, rx) = mpsc::channel(16);
+        self.open_calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(call_id, HeartbeatEntry { conn_id, tx });
+            .insert(
+                call_id,
+                OpenToolCall {
+                    conn_id,
+                    heartbeats,
+                    receipts,
+                },
+            );
         rx
     }
 
-    fn remove_heartbeat(&self, call_id: &str) {
-        self.tool_heartbeats
+    fn close_call(&self, call_id: &str) {
+        self.open_calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(call_id);
     }
 }
 
-struct HeartbeatGuard {
+struct OpenCallGuard {
     hub: Arc<PeerRpcHub>,
     call_id: String,
 }
 
-impl Drop for HeartbeatGuard {
+impl Drop for OpenCallGuard {
     fn drop(&mut self) {
-        self.hub.remove_heartbeat(&self.call_id);
+        self.hub.close_call(&self.call_id);
     }
 }
 
@@ -1164,8 +1184,10 @@ impl ToolHandler for RemoteHostTool {
             ),
         };
 
-        let mut hb_rx = self.hub.register_heartbeat(peer.conn_id, call_id.clone());
-        let _hb_guard = HeartbeatGuard {
+        let mut hb_rx = self
+            .hub
+            .open_call(peer.conn_id, call_id.clone(), ctx.receipts.clone());
+        let _open_call = OpenCallGuard {
             hub: self.hub.clone(),
             call_id: call_id.clone(),
         };

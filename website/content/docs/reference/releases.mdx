@@ -14,7 +14,7 @@ Borril is currently in `0.x` beta. The CLI, daemon, Python and TypeScript SDKs, 
 `borril --version` prints the installed release. The first line of `borril doctor` prints it alongside the wire protocol:
 
 ```text title="Output"
-borril 0.4.1 (protocol 0.18)
+borril 0.4.1 (protocol 0.19)
 ```
 
 | Number | When it goes up |
@@ -108,13 +108,13 @@ The protocol has its own number, and each side supports a range:
 
 | Side | Supports |
 | --- | --- |
-| `borrild` | `0.15` to `0.18` |
+| `borrild` | `0.15` to `0.19` |
 | Python and TypeScript SDKs | `0.16` and later, so they need a `borrild` that speaks at least `0.16` |
 
 A client sends its range in the `host.hello` handshake, and the daemon picks the highest one both support. If the major numbers differ or the ranges don't overlap, the daemon refuses the connection and names its own range:
 
 ```text title="Output"
-unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'
+unsupported protocol_version '1.0'; daemon supports '0.15'..='0.19'
 ```
 
 The SDKs turn this into a sentence that says which side is too old and the command that updates it. See [Troubleshooting](/docs/guides/troubleshooting#daemon-too-old-or-too-new).

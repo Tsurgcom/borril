@@ -72,7 +72,7 @@ class Peer:
                     self.replied.set()
                     continue
                 self.requests.append(msg)
-                result: Any = {"protocol_version": "0.18", "ok": True}
+                result: Any = {"protocol_version": "0.19", "ok": True}
                 if self.handler is not None:
                     result = await self.handler(self, msg) or result
                 if isinstance(result, bytes):

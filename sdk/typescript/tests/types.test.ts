@@ -950,6 +950,23 @@ describe("ToolContext", () => {
     await assert.rejects(failing.heartbeat(), /gone/);
   });
 
+  test("a receipt names the call, and needs no function in a test", async () => {
+    const sent: unknown[] = [];
+    const ctx = new ToolContext({
+      ...options,
+      receipt: async (...receipt) => {
+        sent.push(receipt);
+      },
+    });
+    await ctx.receipt({ id: 1 });
+    await ctx.receipt(undefined);
+    assert.deepEqual(sent, [
+      ["c1", { id: 1 }],
+      ["c1", null],
+    ]);
+    await new ToolContext(options).receipt("done");
+  });
+
   test("suspend fills in what is left out", () => {
     const ctx = new ToolContext(options);
     const bare = ctx.suspend({ kind: "payment" });

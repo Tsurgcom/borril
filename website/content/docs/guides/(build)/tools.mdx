@@ -532,6 +532,7 @@ async fn export_order_history(args: ExportArgs, cx: ToolCx) -> Result<String, To
 
 - `ctx.session_key` is the key the session was opened with, such as `"user-42"`. Use it to find the user whose data the tool should read. A subagent's call carries the key of the session that started it.
 - `await ctx.heartbeat(text)` tells the daemon the tool is still working, which resets its timeout, and shows `text` to clients as progress.
+- `await ctx.receipt(value)` stores what the call did, right after an effect that must not happen twice. If the call is then cut off, the model reads the receipt as its result. See [Receipts](/docs/concepts/durability#receipts).
 - `ctx.approved` says whether a person approved this call.
 - `ctx.call_id`, `ctx.turn_id`, `ctx.depth` and the other fields are in the [Python tools reference](/docs/reference/python/tools).
 
@@ -544,6 +545,7 @@ Both sync and async functions work. Async functions run on the event loop. Sync 
 - `ctx.sessionKey` is the key the session was opened with, such as `"user-42"`. Use it to find the user whose data the tool should read. A subagent's call carries the key of the session that started it.
 - `await ctx.heartbeat(text)` tells the daemon the tool is still working, which resets its timeout, and shows `text` to clients as progress.
 - `ctx.signal` is an `AbortSignal`, aborted when the turn is cancelled or the call times out. Pass it to `fetch` and to whatever else the tool waits on. The call has already failed by then, so what the tool returns afterwards is dropped.
+- `await ctx.receipt(value)` stores what the call did, right after an effect that must not happen twice. If the call is then cut off, the model reads the receipt as its result. See [Receipts](/docs/concepts/durability#receipts).
 - `ctx.approved` says whether a person approved this call.
 - `ctx.callId`, `ctx.turnId`, `ctx.depth` and the other fields are in the [TypeScript tools reference](/docs/reference/typescript/tools).
 
@@ -559,6 +561,7 @@ A synchronous `run` blocks the event loop while it works, and with it every othe
 - `cx.cancel` is a cancellation token, cancelled when the turn is cancelled or the call times out.
 - `cx.progress.send_text(..)` and `send_json(..)` send progress events to every subscriber.
 - `cx.notices.send(..)` leaves a short notice the model reads at its next call, even after the tool returned, such as a background job finishing.
+- `cx.receipt(value).await?` stores what the call did, right after an effect that must not happen twice. If the call is then cut off, the model reads the receipt as its result. See [Receipts](/docs/concepts/durability#receipts).
 - `cx.approved`, `cx.approved_by_person` and `cx.plan_mode` describe how the call was approved and whether the session is in plan mode.
 
 To share state such as a database pool, capture an `Arc` in a closure:

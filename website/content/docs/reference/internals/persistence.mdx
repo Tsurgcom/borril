@@ -11,7 +11,7 @@ All of it sits behind one trait, `BorrilStore` (`borril-runtime/src/store/mod.rs
 
 - the instance row: lifecycle, fence, lease, counters and checkpoint
 - an append-only log of frame entries
-- a durable mailbox and pending steers
+- a durable mailbox, pending steers and the running turn's tool receipts
 - suspensions and schedules
 - durable events
 - the memory vault, notebook documents and artifacts
@@ -37,14 +37,14 @@ flowchart LR
   Q -- no --> A[Redeliver the turn]
   Q -- yes --> R{Every call has a result?}
   R -- yes --> A
-  R -- no --> D{Every open call declared Rerun or Report?}
+  R -- no --> D{Every open call left a receipt<br>or declared Rerun or Report?}
   D -- yes --> A
   D -- no --> B[RecoveryRequired]
 ```
 
 - **Cut off before any tool call was recorded:** the turn runs again from the start. The worst case is a repeated model call.
 - **Cut off after every recorded call's result was stored:** the turn is redelivered and resumes from its stored history with a new model call. No tool runs again.
-- **Cut off while a call had no stored result:** a step's results are stored together, so every call of that step is open. If any open call's tool is undeclared (`Manual`), the turn is dead-lettered and ends as `Failed` with `RecoveryRequired`. Borril can't know whether an external action happened, so it never runs that tool a second time. Otherwise the turn is redelivered: `Rerun` calls run again with their call IDs and `Report` calls get an error result saying they were interrupted.
+- **Cut off while a call had no stored result:** a step's results are stored together, so every call of that step is open. If any open call's tool is undeclared (`Manual`), the turn is dead-lettered and ends as `Failed` with `RecoveryRequired`. Borril can't know whether an external action happened, so it never runs that tool a second time. Otherwise the turn is redelivered: `Rerun` calls run again with their call IDs and `Report` calls get an error result saying they were interrupted. A call that left a receipt counts as settled, whatever its tool declared: the kernel stores the receipt as its result (`ReceiptsRecovered`) before the turn starts again. Receipts are rows of `tool_receipts`, written under the lease, and the transaction that stores the turn's end deletes them.
 - **Keeps crashing the process:** the message is dead-lettered after five attempts, and the turn fails with `RecoveryRequired` if a call is still open, otherwise with `PoisonMessage`.
 
 ### Leases and fencing

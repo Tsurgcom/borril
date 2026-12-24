@@ -118,7 +118,7 @@ A step is one pass from `CallingModel` back to `Preparing`. The turn ends when t
 
 | Family | Events |
 | --- | --- |
-| Input | `MailboxPop`, `SteeringArrived`, `NoticeArrived`, `SteersRecovered`, `HostResume`, `CancelRequested` |
+| Input | `MailboxPop`, `SteeringArrived`, `NoticeArrived`, `SteersRecovered`, `ReceiptsRecovered`, `HostResume`, `CancelRequested` |
 | Store acknowledgements | `ToolCallsPersisted`, `SuspensionPersisted`, `TurnCommitted`, `FenceLost` |
 | Model | `ModelOutputStarted`, `ModelPartialText`, `ModelCompleted`, `ModelFailed`, `ModelCallUnaffordable`, `BackoffElapsed` |
 | Tools | `ToolCallsReviewed`, `ToolCallFinished`, `TimeBudgetElapsed`, `PortGateResult` |

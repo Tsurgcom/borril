@@ -6,6 +6,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ### Added
 
+- A tool can record a receipt right after an effect that must not happen twice, with `await ctx.receipt(value)` in Python and TypeScript and `cx.receipt(value).await?` in Rust. If the call is then cut off by a crash, a timeout, a lost connection or a cancelled turn, the model gets the receipt as its result and the turn goes on, instead of ending with `RecoveryRequired`. Needs protocol `0.19` (`tool.receipt`); the store moves to schema 23.
 - `inspect` says why a session's stored messages don't run, in `blocked`, and how many wait, in `pending_messages` (`pendingMessages` in TypeScript). `daemon.stats` counts such sessions by agent and reason, and `borrild` logs a warning for each.
 - `borrild health --ready` exits 0 once the daemon can serve its agents: its stored work is recovered, an agent is registered, and no agent misses a tool or a gate. `daemon.stats` has the same answer in `ready` and `not_ready`.
 

@@ -5,7 +5,7 @@ description: The framing, handshake, methods, notifications, host callbacks and 
 
 Write a client for `borrild` in any language with this protocol. The Python and TypeScript SDKs are two such clients.
 
-`borrild` speaks JSON-RPC 2.0 over its standard input and output under `--stdio`, over a Unix socket, or over TCP. The current protocol version is `0.18`, and the daemon accepts clients from `0.15` to `0.18`.
+`borrild` speaks JSON-RPC 2.0 over its standard input and output under `--stdio`, over a Unix socket, or over TCP. The current protocol version is `0.19`, and the daemon accepts clients from `0.15` to `0.19`.
 
 - Your client calls methods.
 - The daemon calls the host back to run tools, gates and hooks.
@@ -59,7 +59,7 @@ def receive():
 
 
 send({"jsonrpc": "2.0", "id": 1, "method": "host.hello",
-      "params": {"protocol_version": "0.18", "host_id": "support-desk"}})
+      "params": {"protocol_version": "0.19", "host_id": "support-desk"}})
 print(receive()["result"]["role"])
 
 send({"jsonrpc": "2.0", "id": 2, "method": "daemon.health", "params": {}})
@@ -101,7 +101,7 @@ async function receive() {
 
 send({
   jsonrpc: "2.0", id: 1, method: "host.hello",
-  params: { protocol_version: "0.18", host_id: "support-desk" },
+  params: { protocol_version: "0.19", host_id: "support-desk" },
 });
 console.log((await receive()).result.role);
 
@@ -144,7 +144,7 @@ fn main() -> std::io::Result<()> {
 
     send(&mut stdin, &json!({
         "jsonrpc": "2.0", "id": 1, "method": "host.hello",
-        "params": { "protocol_version": "0.18", "host_id": "support-desk" }
+        "params": { "protocol_version": "0.19", "host_id": "support-desk" }
     }))?;
     println!("{}", receive(&mut stdout)?["result"]["role"].as_str().unwrap());
 
@@ -174,9 +174,9 @@ Send `host.hello` as the first request on a connection:
   "id": 1,
   "method": "host.hello",
   "params": {
-    "protocol_version": "0.18",
+    "protocol_version": "0.19",
     "min_protocol_version": "0.15",
-    "max_protocol_version": "0.18",
+    "max_protocol_version": "0.19",
     "host_id": "support-desk",
     "role": "host",
     "capabilities": { "ordered_requests": false, "opt_out_notifications": [] }
@@ -211,8 +211,8 @@ Send `host.hello` as the first request on a connection:
 
 ```json
 {
-  "protocol_version": "0.18",
-  "server_protocol_version": "0.18",
+  "protocol_version": "0.19",
+  "server_protocol_version": "0.19",
   "min_protocol_version": "0.15",
   "host_id": "support-desk",
   "role": "host",
@@ -325,7 +325,7 @@ The daemon handles a connection's requests concurrently, up to 64 at a time, so 
 
 ## Methods
 
-The table lists all 78 methods with the least role that may call them. "Before hello" marks methods allowed before the handshake.
+The table lists all 79 methods with the least role that may call them. "Before hello" marks methods allowed before the handshake.
 
 | Method | Least role | Purpose |
 | --- | --- | --- |
@@ -366,6 +366,7 @@ The table lists all 78 methods with the least role that may call them. "Before h
 | [`notebook.list`](#notebooklist) | observer | List a session's notebook documents. |
 | [`notebook.pinned`](#notebookpinned) | observer | Read the pinned documents. |
 | [`notebook.usage`](#notebookusage) | observer | Count a notebook's documents and bytes. |
+| [`tool.receipt`](#toolreceipt) | host | Record what a running tool call did. |
 | [`bus.send`](#bussend) | host | Send a message from one session to another. |
 | [`vault.insert`](#vaultinsert) | host | Store a memory entry. |
 | [`vault.recall`](#vaultrecall) | observer | Search memory entries. |
@@ -427,7 +428,7 @@ No params. `daemon.stats` returns the same.
     {"agent": "support-desk", "sessions": 1, "reason": "agent_not_registered",
      "missing": ["support-desk"], "detail": "agent 'support-desk' is not registered"}
   ]},
-  "profile": "development", "version": "0.4.1", "protocol_version": "0.18",
+  "profile": "development", "version": "0.4.1", "protocol_version": "0.19",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
   "connected_peers": 1, "callback_peer_id": 1, "host_pools": [], "resident_instances": 0, "active_turns": 0,
   "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
@@ -501,7 +502,7 @@ Registers a tool whose calls the daemon sends to this host as [`host.invoke_tool
 | `max_wall_ms` | number | `600000`, or `timeout_ms` if larger | A hard ceiling on the call, heartbeats or not. |
 | `permission` | string | `"ask_if_mutating"` | `"allow"`, `"ask_if_mutating"` or `"ask"`. |
 | `approval` | boolean | — | Older form of `permission`, used when `permission` is absent: `true` means `"ask"`, `false` means `"allow"`. |
-| `recovery` | string | `"manual"` | What a restart does with a call whose result was never stored: `"manual"` ends the turn with `RecoveryRequired`, `"rerun"` sends the call again with the same `call_id`, `"report"` gives the model an error result saying the call may have run. |
+| `recovery` | string | `"manual"` | What a restart does with a call whose result was never stored: `"manual"` ends the turn with `RecoveryRequired`, `"rerun"` sends the call again with the same `call_id`, `"report"` gives the model an error result saying the call may have run. A call that left a [receipt](#toolreceipt) is answered with it instead. |
 
 Result: `{"ok": true, "name": "…"}`.
 
@@ -1165,6 +1166,25 @@ Runs one call of a tool registered with `registry.register_tool`. The daemon sto
 
 The call fails when `timeout_ms` passes without a response or heartbeat, or when `max_wall_ms` passes. While a long call runs, send the notification `host.tool_heartbeat` with `{"call_id", "progress_text"}` to reset the timeout. `progress_text` is optional and becomes a `tool.progress` notification.
 
+### `tool.receipt`
+
+From `0.19`. A request your host sends while a call runs, right after an effect that must not happen twice.
+
+```json
+{"jsonrpc": "2.0", "id": 9, "method": "tool.receipt",
+ "params": {"call_id": "support:user-42::t1::c1", "content": {"refund_id": "re_1"}}}
+```
+
+`call_id` is the one from `host.invoke_tool`, and `content` is any JSON value. The reply `{"ok": true}` means the receipt is stored. If the call is then cut off, by a daemon restart, a timeout, a lost connection or a cancelled turn, the model gets this result instead of an error:
+
+```json
+{"receipt": {"refund_id": "re_1"}, "note": "The call was interrupted before it returned, …"}
+```
+
+A call that replies `ok` gives its own result as usual, and one that replies with an error gives the error with the receipt. A second receipt replaces the first. Secrets in `content` are masked, and long content is shortened as in a tool result.
+
+Only the connection that serves the call can send its receipt, and only until the call ends. Anything else fails with `-32002`.
+
 ### `host.invoke_gate`
 
 Checks a draft answer of an agent whose port has a gate. Params: `gate_id`, `instance_id`, `turn_id`, `port_id`, `draft_output`, `attempt`.
@@ -1228,10 +1248,10 @@ Some `-32002` errors carry `data`: `{"refusal"}` from `instance.undo` and `insta
 
 ## Versioning
 
-The current protocol version is `0.18`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.15` to `0.18`).
+The current protocol version is `0.19`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.15` to `0.19`).
 
 The majors must match. The result is the newest minor version in both ranges. A range with no overlap, a minimum above the maximum or a malformed version fails with `-32002`:
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'"}}
+{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.15'..='0.19'"}}
 ```

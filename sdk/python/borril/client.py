@@ -619,6 +619,7 @@ class _Unsent(Exception):
 
 SESSION_GRANT_AND_UTILITY_PROTOCOL = "0.17"
 COMPACT_AT_PROTOCOL = "0.18"
+TOOL_RECEIPT_PROTOCOL = "0.19"
 _NOT_GIVEN: Any = object()
 
 
@@ -4811,10 +4812,10 @@ class BorrilClient:
 
         Returns:
             The export, or `None` when nothing is stored. It holds `state`,
-            `history`, `messages`, `pending_steers`, `events`, `vault`,
-            `notebook`, `schedules`, `artifacts` and `traces`, and `subagents`,
-            each with its `record` and its own `export`. Files a plugin keeps,
-            such as a sandbox workspace, are not included.
+            `history`, `messages`, `pending_steers`, `tool_receipts`, `events`,
+            `vault`, `notebook`, `schedules`, `artifacts` and `traces`, and
+            `subagents`, each with its `record` and its own `export`. Files a
+            plugin keeps, such as a sandbox workspace, are not included.
         """
         res = await self._rpc(
             "instance.export", {"template_id": template_id, "key": key}
@@ -5643,6 +5644,10 @@ class BorrilClient:
             params["progress_text"] = progress_text
         await self._notify("host.tool_heartbeat", params)
 
+    async def _send_receipt(self, call_id: str, content: Any) -> None:
+        self._require_protocol("ToolContext.receipt", TOOL_RECEIPT_PROTOCOL)
+        await self._rpc("tool.receipt", {"call_id": call_id, "content": content})
+
     def _cache_tool_args(
         self, call_id: str, model_call_id: Optional[str], args: Any
     ) -> None:
@@ -5855,6 +5860,7 @@ class BorrilClient:
                 approved=bool(params.get("approved", False)),
                 timeout_ms=int(params.get("timeout_ms", 60_000)),
                 _heartbeat_fn=self._send_heartbeat,
+                _receipt_fn=self._send_receipt,
             )
 
             raw = await registered.invoke(ctx, validated_args)

@@ -154,6 +154,16 @@ An accepted steer is persisted, fenced by the lease, before the client hears tha
 
 **Code.** [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/src/session.rs](../../crates/borril-runtime/src/session.rs), [crates/borril-runtime/src/store/shared.rs](../../crates/borril-runtime/src/store/shared.rs), [crates/borril-runtime/tests/it/recovery.rs](../../crates/borril-runtime/tests/it/recovery.rs)
 
+## A receipt settles a call that was cut off
+
+**Decision.** A running tool can store a receipt: a statement that its effect happened, and what the model should be told. A call that ends without its own result is answered with its receipt as a normal result, whatever its tool declared. That holds after a crash, a timeout, a panic, a lost host, a cancel and the end of the time budget. A call that returns a result drops its receipt, and a call that fails gives its error with the receipt attached. The last receipt of a call wins. Only the connection that serves a call can send its receipt. Receipts live until the turn's end is committed. When recovery ends the turn instead, because another call of the step is unknown, they stay until the session loads again and move into its history then.
+
+**Why.** `Rerun` needs a tool that dedupes and `Report` needs a model that can check, so a plain payment tool could only stop and ask a person. The tool is the one party that knows the effect happened. A callback that asks the application to look up an unknown call was left out: a tool that can look up an outcome by its call ID can already declare `Rerun`. The last receipt wins because a tool with several effects describes them as it goes, and only its latest statement covers them all.
+
+**Consequences.** A crash between the effect and the receipt still leaves the outcome unknown. Each receipt costs one store write, and the tool waits for it. A receipt sent while the call is being cancelled fails with an error even if it was stored, because the model may not see it.
+
+**Code.** [crates/borril-runtime/src/receipt.rs](../../crates/borril-runtime/src/receipt.rs), [crates/borril-kernel/src/step.rs](../../crates/borril-kernel/src/step.rs), [crates/borrild/src/bridge.rs](../../crates/borrild/src/bridge.rs), [crates/borril-runtime/tests/it/crash_points.rs](../../crates/borril-runtime/tests/it/crash_points.rs)
+
 ## Blocked and ready are worked out, not stored
 
 **Decision.** A session whose stored messages can't run is blocked, for one of four reasons: its agent, a tool or a gate is not registered, or loading it failed. A missing provider needs no reason of its own, because an agent can't be registered without its provider. The runtime works this out from what is registered when someone asks, and the recovery sweep counts it by agent and reason and logs each once. Readiness is worked out in the same way: the first sweep is done, the daemon isn't draining, an agent is registered, and every agent has what it needs. Agent definitions are not stored either: the application registers them again after each restart, and a daemon without them is healthy but not ready.

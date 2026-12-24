@@ -107,6 +107,7 @@ export const VALID_HOOK_NAMES: ReadonlySet<string> = new Set([
 
 const SESSION_GRANT_AND_UTILITY_PROTOCOL = "0.17";
 const COMPACT_AT_PROTOCOL = "0.18";
+const TOOL_RECEIPT_PROTOCOL = "0.19";
 const MAX_UNCLAIMED_PROACTIVE = 1000;
 const MAX_TOOL_ARGS_CACHED = 512;
 const TOOL_ARGS_WAIT_MS = 50;
@@ -3876,6 +3877,11 @@ export abstract class BorrilConnection {
     }
   }
 
+  async #sendReceipt(callId: string, content: unknown): Promise<void> {
+    this._requireProtocol("ToolContext.receipt", TOOL_RECEIPT_PROTOCOL);
+    await this._rpc("tool.receipt", { call_id: callId, content });
+  }
+
   /** @internal */
   _cacheToolArgs(callId: string, modelCallId: string | null, args: unknown): void {
     if (!isObject(args)) return;
@@ -4109,6 +4115,7 @@ export abstract class BorrilConnection {
           timeoutMs: Number(params.timeout_ms ?? 60_000),
           signal,
           heartbeat: (id, progressText) => this.#sendHeartbeat(id, progressText),
+          receipt: (id, content) => this.#sendReceipt(id, content),
         });
         return toolResultToWire(await registered.invoke(context, args));
       },

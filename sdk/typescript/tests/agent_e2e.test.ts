@@ -1602,6 +1602,74 @@ test("invalid time settings are rejected at start", async (t) => {
   }
 });
 
+test("a receipt answers a call interrupted by a crash", async (t) => {
+  const dir = tempDir(t);
+  const refunds: string[] = [];
+  const running: Agent[] = [];
+  const refund = tool({
+    name: "refund",
+    description: "Refunds an order.",
+    params: { order: s.string("Order to refund.") },
+    run: async ({ order }, ctx) => {
+      refunds.push(order);
+      await ctx.receipt({ refund_id: "re_1" });
+      running[0]?.client._managedProcess?.kill("SIGKILL");
+      return "too late";
+    },
+  });
+  const make = (replies: Parameters<typeof ProviderSpec.scripted>[1]) => {
+    const agent = new Agent({
+      name: "recovering",
+      model: SCRIPTED,
+      tools: [refund],
+      db: join(dir, "agent.db"),
+      provider: scripted(...replies),
+      borrildBin: BORRILD_BIN,
+    });
+    t.after(() => agent.close());
+    return agent;
+  };
+  const first = await make([[["refund", { order: "A-1" }]]]).start();
+  running.push(first);
+  await assert.rejects(first.session("ada").run("Refund A-1.", { idempotencyKey: "refund-a-1" }));
+  await first.close();
+  const second = await make(["Refunded as re_1."]).start();
+  const session = second.session("ada");
+  const reply = await session.run("Refund A-1.", { idempotencyKey: "refund-a-1" });
+  assert.equal(reply.text, "Refunded as re_1.");
+  assert.deepEqual(refunds, ["A-1"]);
+  const history = JSON.stringify((await session.history()).entries);
+  assert.match(history, /re_1/);
+  assert.doesNotMatch(history, /too late/);
+});
+
+test("a receipt answers a call that times out, and one after the end is refused", async (t) => {
+  const late: unknown[] = [];
+  const refund = tool({
+    name: "refund",
+    description: "Refunds the order.",
+    timeoutMs: 1_000,
+    run: async (_args, ctx) => {
+      await ctx.receipt({ refund_id: "pending" });
+      await ctx.receipt({ refund_id: "re_1" });
+      await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve));
+      await ctx.receipt("after the end").catch((error: unknown) => late.push(error));
+      return "too late";
+    },
+  });
+  const agent = await start(t, {
+    tools: [refund],
+    provider: scripted([["refund", {}]], "Refunded."),
+  });
+  const session = agent.session("ada");
+  assert.equal((await session.run("Refund it.")).text, "Refunded.");
+  const history = JSON.stringify((await session.history()).entries);
+  assert.match(history, /re_1/);
+  assert.doesNotMatch(history, /pending|after the end|too late/);
+  await eventually(() => (late.length > 0 ? true : undefined));
+  assert.ok(late[0] instanceof BorrilRpcError);
+});
+
 test("a crash with every result stored resumes the turn", async (t) => {
   const dir = tempDir(t);
   const lookedUp: string[] = [];

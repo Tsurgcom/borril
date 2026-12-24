@@ -10,13 +10,13 @@ borril doctor
 ```
 
 ```text title="Output"
-borril 0.4.1 (protocol 0.18)
-  python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.18)
+borril 0.4.1 (protocol 0.19)
+  python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.19)
   node       node (Node.js 24.12.0, no borril SDK in this directory)
   profile    development (from default)
   config     -
   db         ~/.local/share/borril/chat.db (from chat)
-  schema     no database yet (created at v22)
+  schema     no database yet (created at v23)
   sandbox    bwrap at /usr/bin/bwrap
   agent bash sandboxed by bubblewrap: borril agent's commands can write only the project
   agent config none
@@ -134,7 +134,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 ```json title="Output"
 {
   "version": "0.4.1",
-  "protocol_version": "0.18",
+  "protocol_version": "0.19",
   "ok": false,
   "checks": [
     {
@@ -147,7 +147,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
     "path": "~/projects/support-desk/.venv/bin/python",
     "version": "3.10.21",
     "sdk": true,
-    "sdk_protocol_version": "0.18"
+    "sdk_protocol_version": "0.19"
   },
   "node": {
     "path": "node",
@@ -185,7 +185,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
   "db": {
     "path": "~/.local/share/borril/chat.db",
     "source": "chat",
-    "schema": { "exists": false, "build": 22 }
+    "schema": { "exists": false, "build": 23 }
   },
   "sandbox": { "bwrap": "/usr/bin/bwrap" },
   "agent_bash": { "sandboxed": true },

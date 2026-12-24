@@ -46,7 +46,7 @@ borrild health --ready --socket /run/borril/borril.sock   # exit 0 when agents a
 - Besides `[daemon]` and `[<profile>.limits]`, the config file takes `models_files` and `[catalog]` (custom models and their pricing), `[permissions]` and `[<profile>.permissions]` (rules), `[mcp.NAME]` (MCP servers whose tools agents can get), and the CLI's `[agent]`, `[credentials]` and `[ui]`. The annotated example of every key is `crates/borrild/borril.example.toml` in the repository; `borrild --help` lists the flags.
 - The ready log line `listening on ... env_providers=["openai"]` lists providers with credentials. Keys must be in the daemon's environment, not the app's.
 - Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` (`/tmp/borril-UID/borril.sock` on macOS). Service accounts on Linux lack the latter two: always set it.
-- `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns carry on at the next start from what was stored, except those with a tool call whose result was never stored and whose tool declares no `recovery`, which end with `RecoveryRequired`.
+- `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns carry on at the next start from what was stored, except those with a tool call whose result was never stored, that left no receipt (`ctx.receipt`) and whose tool declares no `recovery`, which end with `RecoveryRequired`.
 
 ## TCP listener
 
@@ -157,7 +157,7 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 - Procedure: install the new CLI and daemon → `borrild upgrade --db PATH --check` (safe while running) → stop the daemon → `borrild upgrade --db PATH` (backup + one transaction + integrity checks; refuses to overwrite an existing `.bak`) → start → `borril doctor`. Postgres: `pg_dump` first, add `--db-password-file`.
 - Roll back: stop, restore the `.bak` (remove `-wal`/`-shm` files beside it) or the dump, start the old build.
 - Routine SQLite backups: `sqlite3 /var/lib/borril/borril.db "VACUUM INTO '/var/backups/borril/borril-$(date +%F).db'"`, never `cp` of a live WAL database. Also back up `--sandbox-root` if agents keep work there.
-- SDK/daemon protocol: the daemon speaks `0.18` and accepts clients down to `0.15`; the Python and TypeScript SDKs need `0.16`, so they refuse an older daemon. Upgrade the daemon first, then the SDK.
+- SDK/daemon protocol: the daemon speaks `0.19` and accepts clients down to `0.15`; the Python and TypeScript SDKs need `0.16`, so they refuse an older daemon. Upgrade the daemon first, then the SDK.
 
 ## Postgres
 

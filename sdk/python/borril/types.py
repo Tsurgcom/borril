@@ -2120,6 +2120,7 @@ class ToolContext:
     approved: bool
     timeout_ms: int
     _heartbeat_fn: Callable[[str, Optional[str]], Awaitable[None]]
+    _receipt_fn: Optional[Callable[[str, Any], Awaitable[None]]] = None
 
     @property
     def session_key(self) -> str:
@@ -2136,6 +2137,43 @@ class ToolContext:
             progress_text: Progress to show the host, if any.
         """
         await self._heartbeat_fn(self.call_id, progress_text)
+
+    async def receipt(self, content: Any) -> None:
+        """Records that the call took effect, and returns once that is durable.
+
+        Await it right after an effect that must not happen twice, such as a
+        payment, with what the model should know about it. If the call is then
+        cut off, because the daemon or this process dies, the call times out or
+        the user stops the turn, the model gets the receipt as the call's
+        result, whatever the tool's `recovery` says. A call that returns gives
+        its own result as usual, and a call that raises gives its error with
+        the receipt. A second receipt replaces the first.
+
+        A crash between the effect and the receipt still leaves the outcome
+        unknown.
+
+        Args:
+            content: What the model should know, as JSON data.
+
+        Raises:
+            BorrilProtocolError: The daemon is older than protocol 0.19.
+            BorrilRpcError: The call has ended or been cancelled, or the store
+                refused the receipt. The effect has still happened, so return a
+                result that says so.
+            BorrilConnectionLost: The connection dropped before the daemon
+                confirmed the receipt.
+
+        Example:
+            ```python
+            async def refund(ctx: ToolContext, order: str) -> str:
+                refund_id = await payments.refund(order)
+                await ctx.receipt({"refund_id": refund_id})
+                await email_customer(order, refund_id)
+                return f"Refunded {order}."
+            ```
+        """
+        if self._receipt_fn is not None:
+            await self._receipt_fn(self.call_id, content)
 
     def suspend(
         self,

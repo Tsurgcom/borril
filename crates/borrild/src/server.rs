@@ -35,10 +35,10 @@ use borril_runtime::{
     AgentEvent, BorrilRuntime, Command, CommandKind, CommandOutcome, CommandSet, CommandSource,
     Confirmation, EventSubscription, InstanceListQuery, KeyScope, MetricsQuery, NewSchedule,
     NotReady, Origin, ParsedInput, Permission, PermissionMode, Plugin, PluginRegistrar,
-    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings, RuntimeError,
-    SequencedAgentEvent, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler, TraceQuery,
-    VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
-    subagent_tool_specs,
+    ProactiveEvent, ProactiveEventRecord, ProactiveOutcome, PromptSettings, ReceiptError,
+    RuntimeError, SequencedAgentEvent, SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler,
+    TraceQuery, VaultEntry, canonical_timezone, is_proactive_turn, is_scheduled_turn,
+    scheduling_tool_specs, subagent_tool_specs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1557,6 +1557,7 @@ async fn handle_request(
         Method::NotebookList => (handle_notebook_list(state, params).await, None),
         Method::NotebookPinned => (handle_notebook_pinned(state, params).await, None),
         Method::NotebookUsage => (handle_notebook_usage(state, params).await, None),
+        Method::ToolReceipt => (handle_tool_receipt(state, conn_id, params).await, None),
     }
 }
 
@@ -5999,6 +6000,35 @@ async fn handle_notebook_usage(state: &DaemonState, params: Value) -> Result<Val
         "file_count": usage.file_count,
         "total_bytes": usage.total_bytes,
     }))
+}
+
+#[derive(Deserialize)]
+struct ToolReceiptParams {
+    call_id: String,
+    content: Value,
+}
+
+async fn handle_tool_receipt(
+    state: &DaemonState,
+    conn_id: u64,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let p: ToolReceiptParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let receipts = state
+        .hub
+        .open_call_receipts(conn_id, &p.call_id)
+        .ok_or_else(|| {
+            RpcError::validation(format!(
+                "this connection has no open tool call '{}': the call has ended, or another connection serves it",
+                p.call_id
+            ))
+        })?;
+    receipts.record(p.content).await.map_err(|e| match e {
+        ReceiptError::CallEnded | ReceiptError::Cancelled => RpcError::validation(e.to_string()),
+        ReceiptError::Store(_) => RpcError::internal(e.to_string()),
+    })?;
+    Ok(json!({ "ok": true }))
 }
 
 async fn handle_artifact_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {

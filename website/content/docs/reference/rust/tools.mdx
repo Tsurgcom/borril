@@ -194,6 +194,8 @@ What a call knows about itself. These fields are public:
 
 `cx.rule_verdict(tool_name, &args, subject)` applies the session's rules to arguments you resolved further, such as a path through a symbolic link. `cx.known_secret_values()` returns the values the runtime masks, longest first.
 
+`cx.receipt(value).await?` stores what the call did, right after an effect that must not happen twice. If the call is then cut off, the model reads the receipt as its result. See [Receipts](/docs/concepts/durability#receipts). A handler written against `ToolHandler` records it with `ctx.receipts.record(value)`, which fails with a `ReceiptError`.
+
 ### Progress and notices
 
 `ProgressSink` has `send(ToolProgress)`, `send_text(message)` and `send_json(data)`. Progress reaches subscribers as `AgentEvent::ToolCallProgress`.

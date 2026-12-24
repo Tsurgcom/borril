@@ -901,7 +901,7 @@ describe("replies", () => {
       },
       profile: "development",
       version: "0.3.0",
-      protocol_version: "0.18",
+      protocol_version: "0.19",
       daemon_boot_id: "boot",
       pid: 7,
       uptime_ms: 12,
@@ -945,7 +945,7 @@ describe("replies", () => {
       },
       profile: "development",
       version: "0.3.0",
-      protocolVersion: "0.18",
+      protocolVersion: "0.19",
       daemonBootId: "boot",
       pid: 7,
       uptimeMs: 12,
@@ -1511,6 +1511,7 @@ describe("replies", () => {
       hidden_history_seqs: [1],
       messages: [{ status: "done", attempts: 1, envelope: { turn_id: "t" }, created_at_ms: 4 }],
       pending_steers: [{ content: "wait", timestamp_ms: 4, seq: 1 }],
+      tool_receipts: [{ turn_id: "t", call_id: "c1", content: { id: 1 } }],
       notebook: [
         {
           instance_id: ALICE,
@@ -1573,6 +1574,7 @@ describe("replies", () => {
     assert.equal(result.state?.permissionMode, "plan");
     assert.equal(result.state?.modelOverride?.model, "y");
     assert.deepEqual(result.pendingSteers, exported.pending_steers);
+    assert.deepEqual(result.toolReceipts, exported.tool_receipts);
     assert.equal(result.notebook[0]?.path, "plan.md");
     assert.equal(result.notebook[0]?.content, "ship");
     assert.deepEqual(result.subagents[0]?.export.notebook, []);

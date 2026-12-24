@@ -3101,6 +3101,9 @@ export function isResumeDecision(value: unknown): value is ResumeDecision {
 /** Sends a tool's heartbeat to the daemon. */
 export type HeartbeatFn = (callId: string, progressText: string | null) => Promise<void>;
 
+/** Sends a tool's receipt to the daemon. */
+export type ReceiptFn = (callId: string, content: unknown) => Promise<void>;
+
 /** What a `ToolContext` is built from. The client builds one for every tool call. */
 export interface ToolContextOptions
   extends Pick<
@@ -3116,6 +3119,8 @@ export interface ToolContextOptions
   > {
   /** Called by `heartbeat` to reach the daemon. */
   readonly heartbeat: HeartbeatFn;
+  /** Called by `receipt` to reach the daemon. Left out, `receipt` records nothing. */
+  readonly receipt?: ReceiptFn | null;
   /** Aborted when the call is cancelled or times out. Left out, it never aborts. */
   readonly signal?: AbortSignal | null;
 }
@@ -3176,6 +3181,7 @@ export class ToolContext {
    */
   readonly signal: AbortSignal;
   readonly #heartbeat: HeartbeatFn;
+  readonly #receipt: ReceiptFn | null;
 
   /**
    * Creates a context. The client does this for every call; create one yourself only to test a
@@ -3194,6 +3200,7 @@ export class ToolContext {
     this.timeoutMs = options.timeoutMs;
     this.signal = options.signal ?? new AbortController().signal;
     this.#heartbeat = options.heartbeat;
+    this.#receipt = options.receipt ?? null;
   }
 
   /**
@@ -3212,6 +3219,35 @@ export class ToolContext {
    */
   async heartbeat(progressText?: string | null): Promise<void> {
     await this.#heartbeat(this.callId, progressText ?? null);
+  }
+
+  /**
+   * Records that the call took effect, and returns once that is durable.
+   *
+   * Await it right after an effect that must not happen twice, such as a payment, with what the
+   * model should know about it. If the call is then cut off, because the daemon or this process
+   * dies, the call times out or the user stops the turn, the model gets the receipt as the call's
+   * result, whatever the tool's `recovery` says. A call that returns gives its own result as
+   * usual, and a call that throws gives its error with the receipt. A second receipt replaces the
+   * first.
+   *
+   * A crash between the effect and the receipt still leaves the outcome unknown.
+   *
+   * @param content What the model should know, as JSON data.
+   * @throws {BorrilProtocolError} The daemon is older than protocol 0.19.
+   * @throws {BorrilRpcError} The call has ended or been cancelled, or the store refused the
+   *   receipt. The effect has still happened, so return a result that says so.
+   * @throws {BorrilConnectionLost} The connection dropped before the daemon confirmed the receipt.
+   * @example
+   * ```ts
+   * const refundId = await payments.refund(order);
+   * await ctx.receipt({ refund_id: refundId });
+   * await emailCustomer(order, refundId);
+   * return `Refunded ${order}.`;
+   * ```
+   */
+  async receipt(content: unknown): Promise<void> {
+    await this.#receipt?.(this.callId, content ?? null);
   }
 
   /**

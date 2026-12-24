@@ -1,7 +1,7 @@
 import type { Readable } from "node:stream";
 
 /** Newest daemon protocol this SDK speaks. */
-export const PROTOCOL_VERSION = "0.18";
+export const PROTOCOL_VERSION = "0.19";
 /** Oldest daemon protocol this SDK accepts. */
 export const MIN_PROTOCOL_VERSION = "0.16";
 /** Largest frame body, in bytes, either side may send. */

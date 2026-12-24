@@ -185,7 +185,7 @@ If you install `borrild` yourself, make sure it is on the `PATH` of the process 
 ### Daemon too old or too new
 
 ```text
-BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0.16) is too old for borril SDK 0.4.1 (protocol 0.16..0.18); restart it with borrild 0.4.1, installed by `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.4.1`
+BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0.16) is too old for borril SDK 0.4.1 (protocol 0.16..0.19); restart it with borrild 0.4.1, installed by `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.4.1`
 ```
 
 Run the command at the end of the error. It updates whichever side is behind.
@@ -195,7 +195,7 @@ If the error names `the borril command running this agent`, run the [project's o
 ### Daemon exits at startup
 
 ```text
-RuntimeError: borrild at .../borril/_bin/borrild exited at startup: borrild: database error: the database has schema 23, newer than this build's 22: ...; upgrade the SDK with `uv add --upgrade borril`
+RuntimeError: borrild at .../borril/_bin/borrild exited at startup: borrild: database error: the database has schema 24, newer than this build's 23: ...; upgrade the SDK with `uv add --upgrade borril`
 ```
 
 A newer release of Borril already opened this database. Upgrade the SDK, or point `db` at another file.
@@ -307,7 +307,7 @@ Refusing the process on UDS socket '…': the socket was replaced while connecti
 ### Protocol mismatch
 
 ```text
-unsupported protocol_version '…'; daemon supports '0.15'..='0.18'
+unsupported protocol_version '…'; daemon supports '0.15'..='0.19'
 ```
 
 The SDK and the daemon share no protocol version. Upgrade the older of the two, usually the daemon.
@@ -359,8 +359,8 @@ Production refuses an in-memory database and a temporary sandbox directory, beca
 ### Older or newer database schema
 
 ```text
-… has schema 21 and this build uses 22; it is not upgraded on open here: run borrild upgrade --db … (add --check to see the steps first), then start again
-… has schema 23, newer than this build's 22: it was written by a newer Borril, so upgrade Borril to use it
+… has schema 22 and this build uses 23; it is not upgraded on open here: run borrild upgrade --db … (add --check to see the steps first), then start again
+… has schema 24, newer than this build's 23: it was written by a newer Borril, so upgrade Borril to use it
 ```
 
 - **Older:** you installed a newer Borril. Run `borrild upgrade`.

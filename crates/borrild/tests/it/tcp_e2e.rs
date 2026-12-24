@@ -151,7 +151,7 @@ async fn closed<S: AsyncRead + AsyncWrite>(conn: &mut Split<S>) -> bool {
 }
 
 fn hello(extra: Value) -> Value {
-    let mut params = json!({"protocol_version": "0.18", "host_id": "tcp-e2e"});
+    let mut params = json!({"protocol_version": "0.19", "host_id": "tcp-e2e"});
     params
         .as_object_mut()
         .unwrap()

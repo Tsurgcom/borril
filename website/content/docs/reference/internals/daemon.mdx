@@ -43,7 +43,7 @@ A length prefix is simpler and safer to parse than delimiters: no escaping, no s
 
 The first request on a connection is `host.hello`. It names a protocol version, optionally a range, and a role.
 
-The daemon supports versions `0.15` to `0.18`. It picks the highest version both sides support and refuses a version outside its range.
+The daemon supports versions `0.15` to `0.19`. It picks the highest version both sides support and refuses a version outside its range.
 
 Changes that would break an older peer, such as `interaction.answered` and the `durable` flag of 0.16, are sent only to peers that negotiated those versions. A new notification or field that an older SDK can ignore may reach it.
 
@@ -84,7 +84,7 @@ sequenceDiagram
   Note over A: ToolCallFinished
 ```
 
-`host.invoke_tool` carries the call, instance and turn IDs, the tool name, arguments, approval and timeout. The host can send `host.tool_heartbeat` while the function runs.
+`host.invoke_tool` carries the call, instance and turn IDs, the tool name, arguments, approval and timeout. While the function runs, the host can send `host.tool_heartbeat`, and `tool.receipt` to store what the call did.
 
 The daemon sends a JSON-RPC request to the host peer that registered the tool. It waits on a pending-callback entry keyed by a fresh request ID.
 
@@ -101,7 +101,7 @@ When the turn is cancelled or a deadline passes:
 
 1. The daemon sends `host.cancel` and `host.cancel_tool` notifications.
 2. After a cancellation it waits a 250 ms grace window for a result that may already be in flight. After a deadline it doesn't wait.
-3. It settles the call as an error.
+3. It settles the call as an error, or with its receipt when it left one.
 
 If the host connection closes, every pending callback for it fails at once with a host-disconnected error.
 

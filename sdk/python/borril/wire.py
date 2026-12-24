@@ -11,7 +11,7 @@ from pathlib import PurePath
 from typing import Any, Optional
 from uuid import UUID
 
-PROTOCOL_VERSION = "0.18"
+PROTOCOL_VERSION = "0.19"
 MIN_PROTOCOL_VERSION = "0.16"
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 DEFAULT_FRAME_BODY_TIMEOUT = 30.0

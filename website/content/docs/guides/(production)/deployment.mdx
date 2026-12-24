@@ -220,7 +220,7 @@ Node.js exits at once on `SIGTERM` unless you handle it. The handler above stops
 </Language>
 
 - **A turn** keeps running in the daemon after your application disconnects. Its reply is stored in the session.
-- **A tool** runs in your application, so its call fails when the application goes away. The model reads that the host disconnected and that the call may already have run, and carries on. [Make a tool that must not act twice idempotent](/docs/concepts/durability#handling-a-turn-that-needs-recovery).
+- **A tool** runs in your application, so its call fails when the application goes away. The model reads that the host disconnected and that the call may already have run, or gets the call's [receipt](/docs/concepts/durability#receipts), and carries on. [Make a tool that must not act twice idempotent](/docs/concepts/durability#handling-a-turn-that-needs-recovery).
 
 Only one process at a time can register agents with a daemon, unless every process joins a [host pool](/docs/guides/web-apps#every-worker-as-a-host). Without a pool, stop the old version of your application before you start the new one, or the new one fails with error `-32005`. A web server with several worker processes either keeps the tools in one of them, as [Several worker processes](/docs/guides/web-apps#several-worker-processes) shows, or lets every worker host the agent in a pool.
 
@@ -232,7 +232,7 @@ Your application can stay up while `borrild` restarts. The SDK reconnects, regis
 
 - A turn that hasn't called a tool yet runs again from the start and finishes.
 - A turn whose tool results were all stored resumes with a new model call.
-- A turn stopped before a tool call's result was stored fails with `RecoveryRequired`, because the tool may already have had its effect, unless the tool [declared its recovery](/docs/concepts/durability#declaring-a-tool-safe-to-recover). See [Troubleshooting](/docs/guides/troubleshooting).
+- A turn stopped before a tool call's result was stored fails with `RecoveryRequired`, because the tool may already have had its effect, unless the call left a [receipt](/docs/concepts/durability#receipts) or the tool [declared its recovery](/docs/concepts/durability#declaring-a-tool-safe-to-recover). See [Troubleshooting](/docs/guides/troubleshooting).
 
 <Language only="python">
 

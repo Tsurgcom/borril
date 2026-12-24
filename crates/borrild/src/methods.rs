@@ -134,6 +134,7 @@ pub enum Method {
     NotebookList,
     NotebookPinned,
     NotebookUsage,
+    ToolReceipt,
 }
 
 /// What a scoped connection's request is checked against.
@@ -506,6 +507,10 @@ pub const METHODS: &[MethodSpec] = &[
     any(Method::NotebookList, "notebook.list"),
     any(Method::NotebookPinned, "notebook.pinned"),
     any(Method::NotebookUsage, "notebook.usage"),
+    scoped(
+        host(Method::ToolReceipt, "tool.receipt"),
+        ScopeTarget::Unscoped,
+    ),
 ];
 
 pub fn method_spec(method: &str) -> Option<&'static MethodSpec> {
