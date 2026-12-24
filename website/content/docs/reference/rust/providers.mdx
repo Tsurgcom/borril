@@ -133,18 +133,19 @@ A provider stream yields these:
 | --- | --- |
 | `TransientRateLimit { retry_after_ms }` | Yes |
 | `TransientNetwork { detail }` | Yes |
+| `Overloaded { retry_after_ms, detail }` | Yes |
 | `ContextOverflow { limit_tokens, detail }` | No. The runtime tries Stage 1 mechanical pruning first, then escalates to Stage 2 compaction and tries again. |
 | `ContentFiltered { detail }` | No |
 | `InvalidRequest { detail }` | No |
 | `AuthFatal { detail }` | No |
 
-`is_retryable()` is `true` for the two transient variants, and `is_overloaded()` for a network error that says the provider is overloaded.
+`is_retryable()` is `true` for the first three variants, and `is_overloaded()` for `Overloaded` and for a network error that says the provider is overloaded.
 
 ## `ScriptedProvider`
 
 Use it in tests and examples that must not call a model API. Each script is one model reply, and the provider answers requests in order. Once the scripts run out, each reply is an empty completed reply.
 
-Give the provider the id your agents' models use, here `anthropic`, so the same agent definition runs against the real provider in production:
+Give the provider the id your agents' models use, here `openai`, so the same agent definition runs against the real provider in production:
 
 ```rust
 use borril_providers::ScriptedProvider;
@@ -206,7 +207,7 @@ Each adapter takes a config struct with public fields, and has three constructor
 | `with_catalog(config, catalog)` | Takes model limits from that catalog instead. |
 | `with_client(reqwest::Client)` | Sends requests through your client. |
 
-All adapters honour the usual proxy environment variables.
+All adapters honour the usual proxy environment variables, except for a base URL on this machine.
 
 ### `AnthropicMessagesProvider`
 
@@ -302,7 +303,7 @@ Pass the source to `ModelCatalog::refresh_remote`. A failed fetch falls back to 
 
 - `RemoteCatalogFormat` is `Borril`, `ModelsDev`, `OpenRouter` or `OpenAiModels`.
 - `with_provider_id(id)` names the provider the fetched models belong to, for formats that list one provider's models.
-- Without a cache path the TTL is 6 hours.
+- `with_cache_path(path, ttl)` keeps the fetched list in a file and reads it from there until `ttl` has passed. Without it, every refresh fetches.
 - `RefreshOutcome` reports `updated`, `from_cache`, `not_modified` and `warnings`.
 
 ## `build_provider`
@@ -326,4 +327,4 @@ pub fn build_provider_from_env(
 
 `build_provider` looks up the entry's `api_key_env` and `base_url_env` variables through `env_lookup`. `build_provider_from_env` reads the process environment instead.
 
-Both fail with `AuthFatal` when an Anthropic or OpenAI Responses provider has no key, and with `InvalidRequest` when there is no base URL.
+Both fail with `AuthFatal` when an Anthropic provider, or an OpenAI Responses one that names an `api_key_env`, has no key, and with `InvalidRequest` when there is no base URL.

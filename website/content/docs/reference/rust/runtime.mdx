@@ -236,7 +236,7 @@ These do at run time what the builder methods do at build: `register_provider`, 
 | `SubagentNotAllowed { parent, child }` | An agent spawned a subagent its definition doesn't allow. |
 | `SubagentDepthExceeded { depth, max_depth }` | Subagents nested too deep. |
 | `Draining` | The runtime is shutting down. |
-| `InvalidResume { instance_id, interaction_id }` | The session is not suspended on that interaction. |
+| `InvalidResume { instance_id, interaction_id, pending_interaction_id }` | The session is not suspended on that interaction. `pending_interaction_id` is the one it waits on, if any. |
 | `AlreadyAnswered(Box<AnswerRecord>)` | Another answer already resumed the interaction. It carries the winning answer. |
 | `Deleting(String)`, `NotFound(String)` | The instance or its whole agent is being deleted, or the instance has nothing stored. |
 | `AgentDeletionIncomplete { agent, deleted, source }` | `delete_agent` stopped partway. `deleted` holds what it already removed; retry to finish. |
@@ -377,12 +377,13 @@ Text events carry `item_id` and `stream_gen`. A `StreamReset` with a newer gener
 | `CompactionStarted`, `Compaction`, `CompactionFailed` | `reason`, ... | History is summarized. |
 | `SubagentProgress` | `subagent_id`, `status` | A subagent changed state. |
 | `Suspended` | `interaction: PendingInteraction` | The turn waits for an answer. Terminal for the stream. |
-| `InteractionAnswered` | `interaction_id`, `approved`, `answers`, `by` | Someone answered. The first valid answer wins. |
+| `FileSent` | `call_id`, `artifact_id`, `path`, `filename`, `media_type`, `encoding`, `byte_len`, `sha256`, `caption` | The model sent a file with `send_file`. Load it with `BorrilRuntime::load_artifact`. |
+| `InteractionAnswered` | `interaction_id`, `approved`, `answers`, `by`, `principal` | Someone answered. The first valid answer wins. |
 | `TurnFinished` | `outcome: TurnOutcome` | The turn ended. Terminal. |
 | `PermissionModeChanged` | `mode` | The session's permission mode changed. |
 | `TurnsUndone`, `TurnsRedone` | `report` | Undo or redo moved the head. |
 | `Gap` | `missed`, `channel: GapChannel` | Events were dropped for a slow reader. |
 
-`event.turn_id()` returns the turn an event belongs to, if any. `MessageSource` is `Host { by }`, `Schedule`, `Proactive` or `Agent { from }`.
+`event.turn_id()` returns the turn an event belongs to, if any. `MessageSource` is `Host { by, principal }`, `Client { by, principal }`, `Schedule`, `Proactive` or `Agent { from }`.
 
 For how live and durable events relate, see [Events](/docs/concepts/events).

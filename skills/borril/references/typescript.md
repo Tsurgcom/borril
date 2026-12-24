@@ -214,7 +214,7 @@ export async function resumeLater(agent: Agent): Promise<void> {
 - Dialog form: `error.suspended.dialog` has `title` and `questions` (options `approve`, `always`, `reject`); answer with `session.answer(id, [new DialogAnswer({ questionId: "decision", selected: ["reject"], text: "reason" })])`.
 - `askUser: true`: the model asks multiple-choice questions; kind `"ask_user"`; answer with `DialogAnswer.choose(question.id, optionId)`. An answer never approves a tool call.
 - `proposePlan: true` with `permissionMode: PermissionMode.PLAN`: kind `"plan_approval"`, the plan in the payload's `plan`; `await session.approvePlan(id, { mode: PermissionMode.ASK })`.
-- Mode/permission matrix: `allow` always runs; read-only tools always run; mutating `ask_if_mutating` goes to the judge in `auto`, a person in `ask`, runs in `allow_all`; `ask` tools go to a person in every mode except `allow_all`.
+- Mode/permission matrix: `allow` always runs; read-only tools always run; mutating `ask_if_mutating` goes to the judge in `auto`, a person in `ask`, runs in `allow_all`; `ask` tools go to a person in every mode except `allow_all`. In `plan`, mutating calls are refused whatever the permission.
 - While a turn is suspended, new messages queue behind it. The first valid answer wins.
 
 ## Host truth

@@ -5,7 +5,7 @@ description: The framing, handshake, methods, notifications, host callbacks and 
 
 Write a client for `borrild` in any language with this protocol. The Python and TypeScript SDKs are two such clients.
 
-`borrild` speaks JSON-RPC 2.0 over its standard input and output under `--stdio`, or over a Unix socket. The current protocol version is `0.18`, and the daemon accepts clients from `0.15` to `0.18`.
+`borrild` speaks JSON-RPC 2.0 over its standard input and output under `--stdio`, over a Unix socket, or over TCP. The current protocol version is `0.18`, and the daemon accepts clients from `0.15` to `0.18`.
 
 - Your client calls methods.
 - The daemon calls the host back to run tools, gates and hooks.
@@ -31,7 +31,7 @@ block-beta
 - Once the first byte of a header arrives, the rest of the frame must arrive within 30 seconds.
 - A frame whose body is not valid JSON gets an error response with `id: null` and code `-32700`. A message with neither `method` nor `id` gets `-32600`. The connection stays open in both cases.
 - `"jsonrpc": "2.0"` may be left out of incoming messages. `params` defaults to `{}`.
-- When a response the daemon writes would exceed 16 MiB, it sends error `-32003` instead. An oversized notification is replaced by one with the same method that carries only `instance_id`, `turn_id`, `event_seq` and `stream_seq` (where present), `"truncated": true`, `original_bytes` and an `error` text. Fetch the data with `instance.events_since` or `artifact.get`. A request to the host over the limit, such as a `host.invoke_tool` with huge arguments, is not sent: the call fails at once.
+- When a response the daemon writes would exceed 16 MiB, it sends error `-32003` instead. An oversized notification is replaced by one with the same method that carries only `instance_id`, `turn_id`, `event_seq`, `stream_seq` and `durable` (where present), `"truncated": true`, `original_bytes` and an `error` text. Fetch the data with `instance.events_since` or `artifact.get`. A request to the host over the limit, such as a `host.invoke_tool` with huge arguments, is not sent: the call fails at once.
 
 Test your framing against a daemon with this program, which uses no SDK:
 
@@ -202,7 +202,7 @@ Send `host.hello` as the first request on a connection:
 | `event_log` | string | — | For a host: the `event_log` from a previous handshake. Cursors are honoured only when it matches. |
 | `auth_token` | string | — | Required on a [TCP connection](/docs/reference/borrild#tcp): the daemon's token. The daemon checks and removes it before the hello is handled. Not needed on the socket or stdio. |
 
-- On a TCP connection, the first frame must be `host.hello` with the right `auth_token`. Anything else, including `daemon.health`, gets one `-32004` reply and the connection is closed. A refused hello can't be retried on that connection.
+- On a TCP connection, the first frame must be `host.hello` with the right `auth_token`. Any other request, including `daemon.health`, gets one `-32004` reply and the connection is closed. A first frame that is late, too large or not JSON closes it without a reply. A refused hello can't be retried on that connection.
 - Before `host.hello`, only `daemon.health` is allowed. Any other method gets `-32004` ("must complete 'host.hello' handshake before calling …").
 - A connection takes one hello. Once one succeeds, another fails with `-32600` and the connection keeps its role and scope. To change either, open a new connection.
 - A failed hello may be retried.
@@ -225,7 +225,8 @@ Send `host.hello` as the first request on a connection:
     "subscribe": true, "event_seq": true, "host_cancel": true, "ordered_requests": true,
     "opt_out_notifications": true, "template_upsert": true, "fail_closed_hooks": true,
     "ownership_routing": true, "stdio": true, "schedules": true, "proactive": true,
-    "subagents": true, "watch": true, "host_pool": true, "roles": ["host", "client", "observer"]
+    "subagents": true, "watch": true, "host_pool": true, "roles": ["host", "client", "observer"],
+    "principal": true, "scope": true
   }
 }
 ```
@@ -290,7 +291,7 @@ The daemon checks every request of a scoped connection against the session it na
 
 On every connection, scoped or not, a request whose `instance_id` disagrees with the `template_id` or `key` it also gives fails with `-32602`.
 
-A request outside the scope fails with `-32014` and `data` `{"method", "instance_id"}` or `{"method", "key"}`.
+A request outside the scope fails with `-32014`. Its `data` has `method` and usually the parameter that was refused, such as `instance_id`, `template_id` or `key`.
 
 ## Principal
 
@@ -319,7 +320,7 @@ The daemon handles a connection's requests concurrently, up to 64 at a time, so 
 
 - An **instance ID** names one session as `AGENT:KEY`, the agent's name and the session key, such as `support:user-42`. Methods take it as `instance_id`, or as separate `template_id` (the agent's name) and `key`.
 - `event_seq` numbers an instance's durable events. It only grows, even when the session is deleted and created again under the same id. Use it with `instance.events_since` and `instance.subscribe` to catch up.
-- `stream_seq` numbers the notifications sent on one connection.
+- `stream_seq` orders the live events of one instance. It can skip numbers, and is `0` on a replayed event.
 - `turn_id` names one turn.
 
 ## Methods
@@ -448,7 +449,7 @@ Registry writes from all connections run one at a time. Methods that return `cha
 | `kind` | string | required | `anthropic`, `openai` (or `openai_responses`), `openai_chat`, `gemini`, `deepseek`, `openrouter`, `llama_cpp`, `ollama`, `openai_compat` or `scripted`. |
 | `base_url` | string | the kind's own | The API's base URL. |
 | `api_key` | string | — | The key itself. |
-| `api_key_env` | string | — | A variable in the daemon's environment to read the key from. It must be on the daemon's allow-list (`--allow-api-key-env`), and `base_url`, when given, must be an allowed origin (`--allow-api-key-base-url`). `openai_compat` with `api_key_env` needs `base_url`. |
+| `api_key_env` | string | — | A variable in the daemon's environment to read the key from. It must be on the daemon's allow-list (`--allow-api-key-env`), and `base_url`, when given, must be an allowed origin (`--allow-api-key-base-url`). `openai_compat` always needs `base_url`. |
 | `max_tokens` | number | — | Output tokens to request. For `anthropic`, the model's [catalog limit](/docs/reference/model-catalog) applies when it is lower. |
 | `extra_headers` | list of `[name, value]` | `[]` | Headers on every request. |
 | `extra_body` | object | `{}` | Fields added to every request body. |
@@ -564,12 +565,12 @@ Strict. Registers an agent, or replaces it, from a flat description. This is wha
 | `idle_evict_ms` | number | — | Unload an idle session after this long. |
 | `version` | string | `"0.1.0"` | The agent's version. |
 | `plugins` | list | `[]` | Plugins to enable. |
-| `time` | object | — | Strict: `scheduling` (default `false`), `timestamps` (default `true`), `timezone`, `turn_budget_ms`, `proactive` (`every_ms`, `instructions` (required), `active_hours` `{"start", "end"}`, `max_per_day`). |
+| `time` | object | — | Strict: `scheduling` (default `false`), `timestamps` (default `true`), `timezone`, `turn_budget_ms`, `proactive` (`every_ms`, `instructions` (required unless `heartbeat_doc` is set), `heartbeat_doc`, `active_hours` `{"start", "end"}`, `max_per_day`). |
 | `subagents` | list | `[]` | Agents this one may start as subagents. |
 | `manage_subagents` | boolean | `false` | Give the agent tools to manage its subagents. |
 | `permission_mode` | string | — | `allow_all`, `auto`, `ask` or `plan`. |
 | `judge_model` | string | — | The model that reviews calls under `auto`. |
-| `commands` | list | `[]` | Commands: `name`, `description`, `kind` (`ui`, `session`, `prompt`, `skill` or `handler`), and `prompt`, `tool`, `skill`, `args_schema`, `arg_hint` as the kind needs. |
+| `commands` | list | `[]` | Commands: `name`, `description`, `kind` (`ui`, `prompt`, `skill` or `handler`), and `prompt`, `tool`, `skill`, `args_schema`, `arg_hint` as the kind needs. |
 | `disabled_commands` | list | `[]` | Built-in commands to turn off. |
 | `notebook` | boolean or object | `false` | From `0.18`: give each session a [notebook](#notebooks). `true` uses the defaults. A strict object changes them: `max_files`, `max_file_bytes`, `max_total_bytes`, `max_pinned_bytes`, `route_uploads_over_bytes`, `expand_macros` and `send_file`, with the [defaults of the config file](/docs/reference/configuration#agent). |
 | `base_prompt`, `purpose`, `project_instructions`, `environment`, `surface` |  | — | Prompt settings. `purpose` is one line on who the agent serves. |
@@ -635,17 +636,17 @@ A user over their daily spend cap gets `-32007` with `data` `{"key", "spent_micr
 
 ### `instance.steer`
 
-Params `instance_id` and `content` (string), and `stream_id` and `deliver` as for `instance.dispatch`. Adds the text to the running turn. Result: `{"action": "queued" | "not_applied", "applied"}`.
+Params `instance_id` and `content` (string). `stream_id` and `deliver` are accepted and have no effect. Adds the text to the running turn. Result: `{"action": "queued" | "not_applied", "applied"}`.
 
 ### `instance.cancel`
 
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
 | `instance_id` | string | required |  |
-| `scope` | string | `"turn"` | `"turn"` cancels the turn. `"tree"` also cancels its subagents. Any other value is refused with `-32602`. |
+| `scope` | string | `"turn"` | `"turn"` cancels the turn and the subagents it is waiting for. `"tree"` also cancels the session's other running subagents, such as ones the app resumed. Any other value is refused with `-32602`. |
 | `turn_id` | string | — | From `0.16`: cancel only that turn if it is running, suspended or queued. A queued one is removed before it starts. |
 
-Result: `{"cancelled", "turn_id"}`, with `turn_id` `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
+Result: `{"cancelled", "turn_id"}`. `turn_id` is the one you sent, else the cancelled turn, or `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
 
 ### `instance.resume`
 
@@ -910,7 +911,7 @@ Params `template_id`, `key`, `tool_name`, `args` and `interaction_id`. Result: `
 
 ### `instance.model`
 
-Params `template_id` and `key`. Result: `{"current", "definition", "overridden", "allowed"}`, where models are `{"provider", "model"}`.
+Params `template_id` and `key`. Result: `{"current", "definition", "overridden", "allowed"}`, where models are `{"provider", "model"}`. `current` and `definition` also have `reasoning_effort`, which can be `null`. Entries of `allowed` have `priced`, and `default_effort` and `reasoning_efforts` when known.
 
 ### `instance.switch_model`
 
@@ -956,7 +957,7 @@ Params `template_id` or `instance_id`. Result: `{"commands": […]}`.
 
 ### `command.invoke`
 
-Params `instance_id`, `name` and `args`, and `stream_id` and `deliver` as for `instance.dispatch`. Result: `{"name", "kind", "result", "switch_to", "is_error"}`.
+Params `instance_id`, `name` and `args`. `stream_id` and `deliver` are accepted and have no effect. Result: `{"name", "kind", "result", "switch_to", "is_error"}`.
 
 The built-in `/delete` and `/fork` follow the rule of [`instance.delete`](#instancedelete): a client runs them only on the attach socket, and a client of the daemon's own socket gets `-32013`. The same holds for `instance.dispatch` with `parse_commands: true`.
 
@@ -1024,10 +1025,10 @@ The daemon sends notifications (no `id`). Opt out of any with `capabilities.opt_
 
 - Every notification carries `instance_id`, and on live turn streams `stream_seq`.
 - Notifications of a stream opened with `stream_id` carry it too.
-- On 0.16 each carries `durable`. `true` marks an event the store keeps: it has its `event_seq` and reads the same as its [`instance.events_since`](#instanceevents_since) record. `false` marks a live-only one, with no `event_seq`.
+- On 0.16 each carries `durable`. `true` marks an event the store keeps: it has its `event_seq` and reads the same as its [`instance.events_since`](#instanceevents_since) record. `false` marks a live-only one, with no `event_seq`. `file.sent` can arrive both live and as the stored event: tell copies apart by `artifact_id`.
 - On 0.15 there is no `durable`, and live turn events carry `event_seq` too.
 
-Text deltas, reasoning deltas, `tool.args_delta` and `tool.progress` may be dropped when a connection falls behind. Everything else is delivered in order. A drop is reported with `stream.gap`.
+Text deltas, reasoning deltas, `tool.args_delta` and `tool.progress` may be dropped when a connection falls behind. Everything else is delivered in order. A drop is reported with `stream.gap`, except for `tool.progress`.
 
 ### Turn notifications
 
@@ -1040,7 +1041,7 @@ These follow `instance.dispatch`, `instance.resume`, `instance.edit` and `instan
 | `stream.reasoning_delta` | `turn_id`, `stream_gen`, `reasoning_delta` | 0.1 |
 | `stream.reset` | `turn_id`, `stream_gen`, `reason`. Discard text of earlier generations. | 0.1 |
 | `stream.flush_barrier` | `turn_id`, `stream_gen` | 0.1 |
-| `stream.gap` | `turn_id`, `kind`, `skipped`. Deltas were dropped. From 0.16, `kind: "events"` (with an empty `turn_id`) means the stored events after a subscription's `after_seq` were erased or pruned while it replayed them; the subscription ends, so resync from history. | 0.1 |
+| `stream.gap` | `turn_id`, `kind`, `skipped`. Deltas were dropped. `kind: "events"` (with an empty `turn_id`) means live events were missed, `skipped` of them, and the subscription goes on. From 0.16, with `skipped: 0` it means the stored events after a subscription's `after_seq` were erased or pruned while it replayed them; the subscription ends, so resync from history. | 0.1 |
 | `tool.started` | `turn_id`, `call_id`, `tool_name`, and from `0.17` `args`, the validated arguments with credentials masked | 0.1 |
 | `tool.args_delta` | `turn_id`, `call_id`, `tool_name`, `index`, `stream_gen`, `args_delta` | 0.8 |
 | `tool.progress` | `turn_id`, `call_id`, `tool_name`, `message`, `data` | 0.8 |
@@ -1065,7 +1066,7 @@ Notifications of a proactive turn carry `proactive: true`.
 
 ### Proactive and scheduled turns
 
-The host connection receives these for turns nobody dispatched. Each carries `instance_id`, `template_id`, `key`, `event_seq`, `cursor`, `proactive` and `source` (`"proactive"` or `"schedule"`). Send the last `cursor` you handled back in `host.hello` to replay what you missed.
+The host connection receives these for turns nobody dispatched. Each carries `instance_id`, `template_id`, `key`, `event_seq`, `cursor`, `proactive` and `source` (`"proactive"` or `"schedule"`). Send the last `cursor` you handled back in `host.hello` to replay what you missed. `proactive.turn_started`, and `proactive.check_failed` without a `check_id`, are live-only: they have no `event_seq`, `cursor` or `source`, and are not replayed.
 
 | Method | Fields |
 | --- | --- |
@@ -1158,7 +1159,7 @@ Reply `{"verdict": "pass", "normalized_output": …}` (`normalized_output` optio
 
 ### `host.invoke_hook`
 
-Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, "input": {…}}`. A `null` result means "no change".
+Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, "input": {…}}`. A `null` result means "no change", except for `before_tool`, which must answer `{"action": "allow"}` to let the call run.
 
 | Hook | `input` | Result |
 | --- | --- | --- |
@@ -1179,7 +1180,7 @@ When the host fails or doesn't answer within the hook's timeout, `on_error` deci
 
 When a callback is no longer wanted (the turn was cancelled or timed out), the daemon sends the notification `host.cancel` with `{"rpc_id"}`, and for a tool also `host.cancel_tool` with `{"call_id", "rpc_id"}`.
 
-Stop the work. A tool reply that arrives within a short grace period is still used.
+Stop the work. When the turn was cancelled, a tool reply that arrives within a short grace period is still used. After a timeout the call has already failed.
 
 If the host connection closes while callbacks are pending, they fail with `-32001`.
 
@@ -1205,7 +1206,7 @@ If the host connection closes while callbacks are pending, they fail with `-3200
 | `-32011` | Already answered | From `0.16`: the interaction was answered first by someone else. `data` holds the winning answer. |
 | `-32012` | Interaction not pending | From `0.16`: the session is not waiting on that interaction. `data`: `{"interaction_id", "pending_interaction_id"}`. |
 | `-32013` | Role forbidden | From `0.16`: the connection's role may not call the method. `data`: `{"method", "role"}`. |
-| `-32014` | Out of scope | From `0.16`: the request names a session outside the connection's [scope](#scope). `data`: `{"method", "instance_id"}` or `{"method", "key"}`. |
+| `-32014` | Out of scope | From `0.16`: the request names a session outside the connection's [scope](#scope). `data`: `method`, and usually the parameter that was refused, such as `instance_id`, `template_id` or `key`. |
 | `-32015` | Cursor invalid | From `0.16`: `after_seq` is past `latest_seq`. `data`: `{"after_seq", "latest_seq", "oldest_seq"}`. |
 | `-32016` | Cursor expired | From `0.16`: `after_seq` points into events that are gone. `data` as for `-32015`; resync from history. |
 

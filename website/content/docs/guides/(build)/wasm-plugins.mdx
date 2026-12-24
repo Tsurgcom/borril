@@ -76,7 +76,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-borril-plugin-guest = "1.0"
+borril-plugin-guest = { git = "https://github.com/Tsurgcom/borril.git", tag = "v0.3.1" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 ```
@@ -390,6 +390,6 @@ These are the load errors you are most likely to see. They arrive as <Language o
 | `invalid WASM plugin manifest: plugin name 'Text Stats' must be 1-64 lowercase letters, digits, '-' or '_'` | Rename the plugin in `PluginDef::new`. Tool names follow the same rule, except that capitals are allowed. |
 | `invalid WASM plugin manifest: tool 'text_stats' is declared twice` | Two tools share a name. |
 | `WASM plugin failed while loading: ran out of fuel after 10 units ...` | The limits are too small for the module to start. Raise `fuel` or `memory`. |
-| `... bytes is more than the 67108864 byte limit for a WASM plugin` | Modules are capped at 64 MiB. Build in release mode, and strip debug information if it is still too large. |
+| `invalid WASM plugin: ... is more than the 67108864 byte limit` | Modules are capped at 64 MiB. Build in release mode, and strip debug information if it is still too large. |
 
 If your plugin's log lines don't show, turn on info lines as shown in [Logs](#logs).

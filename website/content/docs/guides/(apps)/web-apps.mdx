@@ -307,7 +307,7 @@ Aborting the signal ends the loop with an `AbortError`, which the example ignore
 
 </Language>
 
-To start a turn without reading it at all, use `agent.client.dispatch`, which returns its turn ID. <Language only="python">`agent.client.wait_turn`</Language><Language only="typescript">`agent.client.waitTurn`</Language> waits for that turn to finish or suspend.
+To start a turn without reading it at all, use `agent.client.dispatch`, which returns its turn ID. <Language only="python">`agent.client.wait_turn`</Language><Language only="typescript">`agent.client.waitTurn`</Language> waits for that turn to finish or suspend, for up to 120 seconds unless you set <Language only="python">`timeout`</Language><Language only="typescript">`timeoutMs`</Language>.
 
 </Language>
 
@@ -573,7 +573,7 @@ const client = BorrilClient.connectUds("/run/borril/borril.sock", { pool: "web",
 const agent = new Agent({ name: "support", model: "openai/gpt-6.3-astra", tools: [orderStatus], client });
 ```
 
-A pool and a host outside it never share a daemon: one fails with `-32005` while the other is connected.
+Without `takeover`, a pool and a host outside it can't share a daemon: one fails with `-32005` while the other is connected.
 
 </Language>
 
@@ -665,7 +665,7 @@ const agent = new Agent({
 
 With `socket`, the `db`, `sandbox` and `profile` settings belong to the daemon's command line instead. When the daemon runs in another container or on another machine, pass `address` and the token instead of `socket`; see [Connecting over TCP](/docs/guides/deployment#connecting-over-tcp).
 
-If the socket drops while a turn stream is open or <Language only="python">an `on_reply` or `on_proactive`</Language><Language only="typescript">an `onReply` or `onProactive`</Language> callback is registered, the client reconnects, registers the agent again and resubscribes.
+If the socket drops, the agent's client reconnects, registers the agent again and resubscribes.
 
 [Deploy borrild](/docs/guides/deployment) covers the service files, socket permissions and Docker image.
 

@@ -128,7 +128,7 @@ Borril assembles the system prompt in this fixed order:
 
 Don't waste tokens repeating Borril's default base rules in your instructions; save that space for your domain, policies, and users. The base rules already instruct the model to:
 
-- evaluate every request against its stated purpose and briefly decline out-of-scope asks;
+- evaluate every request against its stated purpose, and say so briefly when one falls outside it while helping where it can;
 - keep working through multi-step tasks after each tool result and verify its work before replying;
 - never invent tool output or claim results it hasn't observed;
 - read tool errors, adjust its arguments or strategy, and explain what blocked it if it still can't proceed;
@@ -154,7 +154,7 @@ Write `instructions` like clear operating rules for a new team member:
 - **Put tool-usage rules in tool descriptions.** The model reads tool descriptions right when choosing tools. Reserve `instructions` for cross-tool policies like `"look up the order before issuing a refund"`.
 - **Specify the audience and output format:** language, length limits, tone, and rendering constraints (`"plain text, no markdown"`).
 - **Send per-user facts via [host truth](/docs/concepts/prompts-and-context).** Dynamic fields like a customer's name, plan, or open ticket count change per user and per turn, so pass them with each message instead of baking them into the prompt.
-- **Leave out the current date.** Every turn's opening message is stamped with the date, local time, and time zone. Hardcoding a date in `instructions` would go stale tomorrow and bust the prompt cache.
+- **Leave out the current date.** Every turn's opening message is stamped with the local time, and with the date and time zone when they are new or changed. Hardcoding a date in `instructions` would go stale tomorrow and bust the prompt cache.
 
 Keeping the system prompt static for a given agent version lets providers cache it across turns and users.
 

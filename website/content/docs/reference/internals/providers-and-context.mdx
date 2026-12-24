@@ -228,7 +228,7 @@ Every rule about the log serves the prompt cache. The request is projected in th
 
 Adapters place cache markers where the provider supports them:
 
-- The Anthropic adapter marks the system blocks, the last tool definition and the last block of the conversation with `cache_control`. It uses a one-hour TTL when extended retention is configured.
+- The Anthropic adapter marks the system blocks, or the last tool definition when there are none, and the last block of the two newest cacheable messages with `cache_control`. It uses a one-hour TTL when extended retention is configured.
 - The OpenAI Responses adapter sends a `prompt_cache_key` per conversation.
 
 Reasoning blocks from another provider are dropped; an adapter replays only its own.

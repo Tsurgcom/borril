@@ -120,16 +120,33 @@ When the follow-up fires, no request is waiting for its reply. Borril never cont
 In the web app, register it below `INBOX`<Language only="python rust">, and add `Reply` to the `from borril import (...)` list</Language>:
 
 ```python tab="Python" title="app.py"
+DELIVERED: set[str] = set()
+
+
+def put_in_inbox(customer_id: str, turn_id: str, text: str) -> None:
+    if turn_id not in DELIVERED:
+        DELIVERED.add(turn_id)
+        INBOX[customer_id].append(text)
+
+
 @agent.on_reply
 def deliver(reply: Reply) -> None:
     if reply.outcome == "completed" and reply.text:
-        INBOX[reply.key].append(reply.text)
+        put_in_inbox(reply.key, reply.turn_id, reply.text)
 ```
 
 ```ts tab="TypeScript" title="app.ts"
+const DELIVERED = new Set<string>();
+
+function putInInbox(customerId: string, turnId: string, text: string) {
+  if (DELIVERED.has(turnId)) return;
+  DELIVERED.add(turnId);
+  INBOX.get(customerId)?.push(text);
+}
+
 agent.onReply((reply) => {
   if (reply.outcome === "completed" && reply.text) {
-    INBOX.get(reply.key)?.push(reply.text);
+    putInInbox(reply.key, reply.turnId, reply.text);
   }
 });
 ```
@@ -137,6 +154,17 @@ agent.onReply((reply) => {
 - The callback gets every turn a schedule or a proactive check started, but not turns your code started with `stream` or `run`.
 - `reply.key` is the session key, which is the customer's ID.
 - `reply.outcome` is `"suspended"` when the turn stopped for an approval, for example a refund for a late order. That refund appears in `GET /approvals` like any other.
+- When staff decide that refund, the callback gets the end of the turn, and so does the decision endpoint that resumed it. `put_in_inbox` delivers each turn once. Call it in the endpoint too, in place of the line that adds to `INBOX`:
+
+```python tab="Python" title="app.py"
+    put_in_inbox(customer_id, reply.turn_id, reply.text)
+```
+
+```ts tab="TypeScript" title="app.ts"
+    putInInbox(customerId, reply.turnId, reply.text);
+```
+
+
 - The daemon reads replies from its store, so a reply for a turn that finished while the app was busy still arrives, once.
 
 ## Trying it
@@ -658,6 +686,7 @@ from pydantic import BaseModel
 
 from borril import (
     BorrilRpcError,
+    BorrilSuspendedError,
     Reply,
     ResumeDecision,
     Suspended,
@@ -679,10 +708,19 @@ app = FastAPI(lifespan=lifespan)
 INBOX: dict[str, list[str]] = {customer_id: [] for customer_id in CUSTOMERS}
 
 
+DELIVERED: set[str] = set()
+
+
+def put_in_inbox(customer_id: str, turn_id: str, text: str) -> None:
+    if turn_id not in DELIVERED:
+        DELIVERED.add(turn_id)
+        INBOX[customer_id].append(text)
+
+
 @agent.on_reply
 def deliver(reply: Reply) -> None:
     if reply.outcome == "completed" and reply.text:
-        INBOX[reply.key].append(reply.text)
+        put_in_inbox(reply.key, reply.turn_id, reply.text)
 
 
 class Message(BaseModel):
@@ -749,9 +787,11 @@ async def decide(customer_id: str, interaction_id: str, decision: Decision) -> d
         choice = ResumeDecision.reject("A member of staff declined the refund.")
     try:
         reply = await session.resume(interaction_id, choice)
+    except BorrilSuspendedError:
+        return {"reply": None}
     except BorrilRpcError as err:
         raise HTTPException(status_code=409, detail=err.message)
-    INBOX[customer_id].append(reply.text)
+    put_in_inbox(customer_id, reply.turn_id, reply.text)
     return {"reply": reply.text}
 
 
@@ -763,7 +803,12 @@ async def read_inbox(customer_id: str) -> list[str]:
 ```
 
 ```ts tab="TypeScript" title="app.ts"
-import { BorrilRpcError, ResumeDecision, type TurnStream } from "borril";
+import {
+  BorrilRpcError,
+  BorrilSuspendedError,
+  ResumeDecision,
+  type TurnStream,
+} from "borril";
 import express from "express";
 
 import { agent, CUSTOMERS, waitingApproval } from "./support.ts";
@@ -774,9 +819,17 @@ app.use(express.json());
 const INBOX = new Map<string, string[]>();
 for (const customerId of Object.keys(CUSTOMERS)) INBOX.set(customerId, []);
 
+const DELIVERED = new Set<string>();
+
+function putInInbox(customerId: string, turnId: string, text: string) {
+  if (DELIVERED.has(turnId)) return;
+  DELIVERED.add(turnId);
+  INBOX.get(customerId)?.push(text);
+}
+
 agent.onReply((reply) => {
   if (reply.outcome === "completed" && reply.text) {
-    INBOX.get(reply.key)?.push(reply.text);
+    putInInbox(reply.key, reply.turnId, reply.text);
   }
 });
 
@@ -845,9 +898,13 @@ app.post("/customers/:customerId/approvals/:interactionId", async (request, resp
     : ResumeDecision.reject("A member of staff declined the refund.");
   try {
     const reply = await agent.session(customerId).resume(interactionId, decision);
-    INBOX.get(customerId)?.push(reply.text);
+    putInInbox(customerId, reply.turnId, reply.text);
     response.json({ reply: reply.text });
   } catch (error) {
+    if (error instanceof BorrilSuspendedError) {
+      response.json({ reply: null });
+      return;
+    }
     if (!(error instanceof BorrilRpcError)) throw error;
     response.status(409).json({ error: error.message });
   }

@@ -217,7 +217,8 @@ let builder = BorrilRuntime::builder()
 - **Project root.** Writes outside the project root ask a person, and paths through symbolic links that leave the root are refused.
 - **Untrusted output.** File contents and command output are untrusted.
 - **Sandbox.** <Language only="python typescript">`--coding-sandbox`</Language><Language only="rust">`OsSandbox`</Language> runs `bash` in bubblewrap as a second layer behind the permission rules.
-- **Instructions and checkpoints.** The plugin loads `AGENTS.md` files and keeps checkpoints so files can be restored after an undo.
+- **Instructions.** The plugin loads `AGENTS.md` files.
+- **Checkpoints.** <Language only="python typescript">The plugin keeps checkpoints, so files can be restored after an undo. With PostgreSQL it does so only when you pass `--coding-checkpoints DIR`.</Language><Language only="rust">With `CodingPlugin::checkpoints(...)`, files can be restored after an undo.</Language>
 
 [Build a coding agent](/docs/guides/coding-agents) covers all of it.
 

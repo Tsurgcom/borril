@@ -67,7 +67,7 @@ Each limit is unset, unlimited, or a value. An agent that leaves a limit unset g
 | Spend per customer per day, rolling 24 hours | none | $5 |
 
 - A support reply should cost cents, so this agent caps each turn at $0.50, well below the default.
-- When a turn reaches its cap, Borril tells the model to wrap up and gives it a small allowance to finish, so the turn usually ends with an answer instead of an error.
+- When a turn reaches its cap, Borril tells the model to wrap up and gives it an allowance on top of the cap, $2.50 by default in production, so the turn usually ends with an answer instead of an error.
 - `UNLIMITED` lifts a limit explicitly.
 
 [Run Borril in production](/docs/guides/production) covers the other limits and how they combine.
@@ -655,6 +655,7 @@ from pydantic import BaseModel
 from borril import (
     BorrilDailyLimitError,
     BorrilRpcError,
+    BorrilSuspendedError,
     Reply,
     ResumeDecision,
     Suspended,
@@ -676,10 +677,19 @@ app = FastAPI(lifespan=lifespan)
 INBOX: dict[str, list[str]] = {customer_id: [] for customer_id in CUSTOMERS}
 
 
+DELIVERED: set[str] = set()
+
+
+def put_in_inbox(customer_id: str, turn_id: str, text: str) -> None:
+    if turn_id not in DELIVERED:
+        DELIVERED.add(turn_id)
+        INBOX[customer_id].append(text)
+
+
 @agent.on_reply
 def deliver(reply: Reply) -> None:
     if reply.outcome == "completed" and reply.text:
-        INBOX[reply.key].append(reply.text)
+        put_in_inbox(reply.key, reply.turn_id, reply.text)
 
 
 class Message(BaseModel):
@@ -754,9 +764,11 @@ async def decide(customer_id: str, interaction_id: str, decision: Decision) -> d
         choice = ResumeDecision.reject("A member of staff declined the refund.")
     try:
         reply = await session.resume(interaction_id, choice)
+    except BorrilSuspendedError:
+        return {"reply": None}
     except BorrilRpcError as err:
         raise HTTPException(status_code=409, detail=err.message)
-    INBOX[customer_id].append(reply.text)
+    put_in_inbox(customer_id, reply.turn_id, reply.text)
     return {"reply": reply.text}
 
 
@@ -771,6 +783,7 @@ async def read_inbox(customer_id: str) -> list[str]:
 import {
   BorrilDailyLimitError,
   BorrilRpcError,
+  BorrilSuspendedError,
   ResumeDecision,
   type TurnStream,
 } from "borril";
@@ -784,9 +797,17 @@ app.use(express.json());
 const INBOX = new Map<string, string[]>();
 for (const customerId of Object.keys(CUSTOMERS)) INBOX.set(customerId, []);
 
+const DELIVERED = new Set<string>();
+
+function putInInbox(customerId: string, turnId: string, text: string) {
+  if (DELIVERED.has(turnId)) return;
+  DELIVERED.add(turnId);
+  INBOX.get(customerId)?.push(text);
+}
+
 agent.onReply((reply) => {
   if (reply.outcome === "completed" && reply.text) {
-    INBOX.get(reply.key)?.push(reply.text);
+    putInInbox(reply.key, reply.turnId, reply.text);
   }
 });
 
@@ -863,9 +884,13 @@ app.post("/customers/:customerId/approvals/:interactionId", async (request, resp
     : ResumeDecision.reject("A member of staff declined the refund.");
   try {
     const reply = await agent.session(customerId).resume(interactionId, decision);
-    INBOX.get(customerId)?.push(reply.text);
+    putInInbox(customerId, reply.turnId, reply.text);
     response.json({ reply: reply.text });
   } catch (error) {
+    if (error instanceof BorrilSuspendedError) {
+      response.json({ reply: null });
+      return;
+    }
     if (!(error instanceof BorrilRpcError)) throw error;
     response.status(409).json({ error: error.message });
   }

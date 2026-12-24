@@ -45,7 +45,7 @@ The first request on a connection is `host.hello`. It names a protocol version, 
 
 The daemon supports versions `0.15` to `0.18`. It picks the highest version both sides support and refuses a version outside its range.
 
-Features from later protocol versions, such as richer live events, are sent only to peers that negotiated those versions. An older SDK never receives events it cannot parse.
+Changes that would break an older peer, such as `interaction.answered` and the `durable` flag of 0.16, are sent only to peers that negotiated those versions. A new notification or field that an older SDK can ignore may reach it.
 
 ### Roles
 
@@ -57,7 +57,7 @@ A connection takes one of three roles (`PeerRole` in `borrild/src/server.rs`):
 | `client` | Send and steer messages, cancel, answer approvals and dialogs, undo and redo, restore files, switch the model and permission mode, add conversation-scoped rules, run commands, read history. |
 | `observer` | Read state, history and events. Change nothing. |
 
-Every request is checked against the connection's role before it is dispatched. A request above the role, such as a client adding a developer rule or an observer sending a message, gets a validation error that names the role.
+Every request is checked against the connection's role before it is dispatched. A request above the role, such as a client adding a developer rule or an observer sending a message, fails with `-32013` and names the role (a validation error before protocol 0.16).
 
 Each listener also has a ceiling, and a role above it is refused in the handshake:
 
@@ -100,7 +100,7 @@ Two deadlines bound the wait:
 When the turn is cancelled or a deadline passes:
 
 1. The daemon sends `host.cancel` and `host.cancel_tool` notifications.
-2. It waits a 250 ms grace window for a result that may already be in flight.
+2. After a cancellation it waits a 250 ms grace window for a result that may already be in flight. After a deadline it doesn't wait.
 3. It settles the call as an error.
 
 If the host connection closes, every pending callback for it fails at once with a host-disconnected error.
@@ -113,11 +113,11 @@ A host tool is a proxy for whatever the host currently runs under that name, so 
 
 ## Sockets
 
-All `unsafe` code and libc calls in Borril live in `borrild/src/sys.rs`.
+All `unsafe` code and libc calls in Borril live in `borrild/src/sys.rs`, apart from the ABI declarations of the Wasm guest crate.
 
 ### Peer credentials
 
-- **Binding.** The daemon creates its socket under a `umask` of `0o077` and makes sure the parent directory exists with mode `0700`, so only the owning user can connect.
+- **Binding.** The daemon creates its socket under a `umask` of `0o077`, so only the owning user can connect. A missing parent directory is created with mode `0700`. An existing one must belong to the user, or be a root-owned directory with the sticky bit, such as `/tmp`.
 - **Default path.** `$BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` when that directory exists and belongs to the user, else `/tmp/borril-UID/borril.sock` on macOS.
 - **Peer check.** On every accepted connection the daemon reads the peer's UID with `SO_PEERCRED`. By default only its own effective UID is accepted. `--allow-uid` adds UIDs for the main socket only.
 - **Single owner.** An exclusive file lock (`<db>.lock` beside the database, and one beside the socket) stops two daemons from serving the same database or socket.
@@ -150,6 +150,6 @@ Postgres databases have no attach socket. Their lock can be contended from sever
 
 ## Guarantees and limits
 
-- The socket's permissions and the peer UID check are the only authentication. Attaching is for one user's own terminals. Sharing an agent between users goes through the host.
+- On a Unix socket, its permissions and the peer UID check are the only authentication. A TCP connection needs the daemon's token. Attaching is for one user's own terminals. Sharing an agent between users goes through the host.
 - Masking credentials in messages and history keeps them off screens and out of the model's context. It is not access control, since only the same user can attach.
-- Live events such as tool progress and argument pieces may be dropped under back-pressure, with a gap notice. Turn endings, suspensions and undo and redo are stored and replay after a reconnect.
+- Live events such as tool progress and argument pieces may be dropped under back-pressure, with a gap notice for all but tool progress. Turn endings, suspensions and undo and redo are stored and replay after a reconnect.

@@ -122,7 +122,7 @@ The stream ends after its terminal event: a completed or failed turn, or a suspe
 
 <Language only="python">
 
-- The turn starts when you begin iterating, and `async with` closes the stream when you leave the block.
+- The turn starts when you enter `async with`, or begin iterating without it. Leaving the block closes the stream.
 - `agent.stream(message, session="user-42")` is a shortcut for `agent.session("user-42").stream(message)`.
 - `session.resume_stream(...)` streams a resumed turn, and `session.submit_stream(...)` a typed line that may hold slash commands.
 
@@ -139,7 +139,7 @@ The stream ends after its terminal event: a completed or failed turn, or a suspe
 
 <Language only="rust">
 
-`Session::send` starts the turn and returns a `TurnStream`, a `futures::Stream` of `AgentEvent`. `TurnStream::collect_result()` drains it and returns the `TurnResult`, which is what `Session::run` does.
+`Session::send` starts the turn and returns a `TurnStream`, a `futures::Stream` of `AgentEvent`. `TurnStream::collect_result()` drains it and returns the `TurnResult`, also for a turn that failed. `Session::run` does the same, but returns an error for a failed turn.
 
 </Language>
 
@@ -216,14 +216,14 @@ while let Some(event) = stream.next().await {
 }
 ```
 
+<Language only="python typescript">
+
 ```text title="Output"
 → search_products(query="blue mug")
   ← Harbour mug, 14 EUR, in stock in blue
 The Harbour mug is 14 EUR and comes in blue.
 1,204 in · 38 out · $0.0042
 ```
-
-<Language only="python typescript">
 
 To print a turn in one call, use `await session.print(message)`, which returns the reply too. <Language only="python">`agent.ask(message, stream=True)` does it from synchronous code.</Language><Language only="typescript">`await agent.ask(message, { stream: true })` also starts the agent if needed, and lets the script exit when it is done.</Language>
 
@@ -500,20 +500,20 @@ Send the text as a normal message then. A message never interrupts, and always b
 ## Cancelling
 
 ```python tab="Python"
-await stream.cancel()                 # this turn and the subagents it spawned
-await stream.cancel(scope="turn")     # this turn only
+await stream.cancel()                 # this turn and all its subagents
+await stream.cancel(scope="turn")     # this turn and the subagents it is waiting for
 await session.cancel()                # the session's running turn, from anywhere
 ```
 
 ```ts tab="TypeScript"
-await stream.cancel(); // this turn and the subagents it spawned
-await stream.cancel({ scope: "turn" }); // this turn only
+await stream.cancel(); // this turn and all its subagents
+await stream.cancel({ scope: "turn" }); // this turn and the subagents it is waiting for
 await session.cancel(); // the session's running turn, from anywhere
 ```
 
 ```rust tab="Rust"
-session.cancel().await;                                // the turn and its subagents
-session.cancel_with_scope(CancelScope::Turn).await;    // the turn only
+session.cancel().await;                                // the turn and all its subagents
+session.cancel_with_scope(CancelScope::Turn).await;    // the turn and the subagents it is waiting for
 ```
 
 When a turn is cancelled, a tool that is running sees <Language only="python">its task cancelled</Language><Language only="typescript">its `ctx.signal` abort</Language><Language only="rust">its `cx.cancel` token fire</Language>. The turn's history up to the cancellation stays, so the next message continues from it.

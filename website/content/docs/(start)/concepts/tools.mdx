@@ -189,7 +189,7 @@ A tool's permission combines with the session's permission mode and rules to dec
 | --- | --- |
 | `allow` | Runs without review (plan mode still blocks mutating calls). |
 | `ask_if_mutating` (default) | Routes mutating calls to the judge in `auto`, to a human in `ask`, and straight through in `allow_all`. |
-| `ask` | Always requires human approval, except in `allow_all`. Never sent to the judge. |
+| `ask` | Requires human approval, except in `allow_all` or when a permission rule or an earlier approval for the session allows the call. Never sent to the judge. |
 
 See [Permissions](/docs/concepts/permissions) for modes, rules, the judge, and mandatory safety checks, and [Approvals](/docs/guides/approvals) for responding to approval requests in code.
 

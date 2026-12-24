@@ -73,7 +73,7 @@ The default store. It uses WAL mode and keeps one database file.
 | `with_max_attempts(n)` | How many times a queued message is tried before it is set aside. 5 by default. |
 | `schema_version().await` | The open database's schema. |
 
-All return `Result<_, StoreError>`.
+All but `with_max_attempts` return `Result<_, StoreError>`.
 
 ### `SqliteOptions`
 
@@ -155,7 +155,7 @@ The URL accepts `sslmode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-
 
 | Field | Type | Default | Does |
 | --- | --- | --- | --- |
-| `schema` | `Option<String>` | `None` | The schema for Borril's tables, created when missing. `None` uses the first schema on the `search_path`. ASCII letters, digits and underscores only. |
+| `schema` | `Option<String>` | `None` | The schema for Borril's tables, created when missing. `None` uses the first schema on the `search_path`. Up to 63 lowercase letters, digits and underscores, starting with a letter or underscore and not with `pg_`. |
 | `max_connections` | `usize` | `8` | Most connections kept open at once. |
 | `upgrade` | `UpgradePolicy` | `Automatic` | What connecting to an older schema does. |
 
@@ -167,7 +167,10 @@ See [Postgres](/docs/guides/postgres).
 | --- | --- |
 | `FenceLost { instance_id, expected, observed }` | Another process took over the instance. The runtime stops writing to it. |
 | `AlreadyLeased { instance_id }` | Another live process holds the instance or the store. |
-| `IdempotencyConflict { instance_id }` | An idempotency key was reused for a different message. |
+| `IdempotencyConflict { instance_id, idempotency_key, turn_id }` | An idempotency key was reused for a different message. `turn_id` is the turn it already started. |
+| `InstanceNotFound { instance_id }` | The instance has nothing stored. |
+| `InstanceExists { instance_id }` | The instance already exists. |
+| `InvalidId(String)` | An ID is not valid. The message says why. |
 | `ScheduleLimit { instance_id, limit }` | The instance has too many active schedules. |
 | `MailboxBusy { instance_id, pending }` | Too many messages are waiting. |
 | `Busy(String)` | The database is busy or locked. `is_transient()` returns `true` for this one only. |

@@ -211,18 +211,18 @@ Accepted steers are persisted before `steer()` returns, so a crash can't lose th
 ## Cancelling
 
 ```python tab="Python"
-await session.cancel()              # this turn and the subagents it started
-await session.cancel(scope="turn")  # this turn only
+await session.cancel()              # this turn and all its subagents
+await session.cancel(scope="turn")  # this turn and the subagents it is waiting for
 ```
 
 ```ts tab="TypeScript"
-await session.cancel(); // this turn and the subagents it started
-await session.cancel({ scope: "turn" }); // this turn only
+await session.cancel(); // this turn and all its subagents
+await session.cancel({ scope: "turn" }); // this turn and the subagents it is waiting for
 ```
 
 ```rust tab="Rust"
-session.cancel_with_scope(CancelScope::Turn).await; // this turn
-session.cancel().await;                              // this turn and its subagents
+session.cancel().await;                             // this turn and all its subagents
+session.cancel_with_scope(CancelScope::Turn).await; // this turn and the subagents it is waiting for
 ```
 
 Cancelling ends the turn (including suspended turns) with the `Cancelled` code. Any running tool calls receive a cancellation error result so the conversation history stays well-formed for the next turn.

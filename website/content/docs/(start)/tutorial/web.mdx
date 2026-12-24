@@ -34,6 +34,7 @@ from pydantic import BaseModel
 
 from borril import (
     BorrilRpcError,
+    BorrilSuspendedError,
     ResumeDecision,
     Suspended,
     TextDelta,
@@ -54,7 +55,12 @@ app = FastAPI(lifespan=lifespan)
 ```
 
 ```ts tab="TypeScript" title="app.ts"
-import { BorrilRpcError, ResumeDecision, type TurnStream } from "borril";
+import {
+  BorrilRpcError,
+  BorrilSuspendedError,
+  ResumeDecision,
+  type TurnStream,
+} from "borril";
 import express from "express";
 
 import { agent, CUSTOMERS, waitingApproval } from "./support.ts";
@@ -254,6 +260,8 @@ async def decide(customer_id: str, interaction_id: str, decision: Decision) -> d
         choice = ResumeDecision.reject("A member of staff declined the refund.")
     try:
         reply = await session.resume(interaction_id, choice)
+    except BorrilSuspendedError:
+        return {"reply": None}
     except BorrilRpcError as err:
         raise HTTPException(status_code=409, detail=err.message)
     INBOX[customer_id].append(reply.text)
@@ -283,6 +291,10 @@ app.post("/customers/:customerId/approvals/:interactionId", async (request, resp
     INBOX.get(customerId)?.push(reply.text);
     response.json({ reply: reply.text });
   } catch (error) {
+    if (error instanceof BorrilSuspendedError) {
+      response.json({ reply: null });
+      return;
+    }
     if (!(error instanceof BorrilRpcError)) throw error;
     response.status(409).json({ error: error.message });
   }
@@ -294,6 +306,8 @@ app.get("/customers/:customerId/inbox", (request, response) => {
 ```
 
 When two members of staff answer the same refund, the first answer wins. `session.resume` <Language only="python rust">raises</Language><Language only="typescript">rejects with</Language> `BorrilRpcError` when the turn isn't waiting on that interaction, and the endpoint returns 409 Conflict to the second.
+
+A resumed turn can suspend again, for example on a second refund. Then there is no reply yet: the endpoint returns `null` for it, and the next refund appears in `GET /approvals`.
 
 A real shop keeps the inbox in its database or sends an email. The variable keeps the tutorial self-contained.
 
@@ -383,6 +397,7 @@ from pydantic import BaseModel
 
 from borril import (
     BorrilRpcError,
+    BorrilSuspendedError,
     ResumeDecision,
     Suspended,
     TextDelta,
@@ -467,6 +482,8 @@ async def decide(customer_id: str, interaction_id: str, decision: Decision) -> d
         choice = ResumeDecision.reject("A member of staff declined the refund.")
     try:
         reply = await session.resume(interaction_id, choice)
+    except BorrilSuspendedError:
+        return {"reply": None}
     except BorrilRpcError as err:
         raise HTTPException(status_code=409, detail=err.message)
     INBOX[customer_id].append(reply.text)
@@ -481,7 +498,12 @@ async def read_inbox(customer_id: str) -> list[str]:
 ```
 
 ```ts tab="TypeScript" title="app.ts"
-import { BorrilRpcError, ResumeDecision, type TurnStream } from "borril";
+import {
+  BorrilRpcError,
+  BorrilSuspendedError,
+  ResumeDecision,
+  type TurnStream,
+} from "borril";
 import express from "express";
 
 import { agent, CUSTOMERS, waitingApproval } from "./support.ts";
@@ -560,6 +582,10 @@ app.post("/customers/:customerId/approvals/:interactionId", async (request, resp
     INBOX.get(customerId)?.push(reply.text);
     response.json({ reply: reply.text });
   } catch (error) {
+    if (error instanceof BorrilSuspendedError) {
+      response.json({ reply: null });
+      return;
+    }
     if (!(error instanceof BorrilRpcError)) throw error;
     response.status(409).json({ error: error.message });
   }

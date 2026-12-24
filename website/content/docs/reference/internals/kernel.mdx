@@ -193,9 +193,11 @@ What happens to a steer depends on where the turn is:
 
 ### Ending with an answer
 
-When a turn reaches its last allowed model call, through its step limit or its spend cap, the model keeps its tools but is told to answer now.
+When a turn reaches its last allowed model call, through its limit on steps, model calls or time, the model keeps its tools but is told to answer now.
 
 Any tool call it makes anyway gets an error result, and the turn ends with the text it wrote.
+
+At the spend cap the model is told to wrap up, and may still use tools within the wrap-up allowance. Without an allowance the turn ends with a fixed closing message. A subagent is stopped instead.
 
 Removing the tools instead would change the start of the request and lose the prompt cache.
 
@@ -232,7 +234,7 @@ The kernel's tests in `borril-kernel/tests/it/` pin the rules that recovery and 
 | 10 | The last allowed step is a final answer that keeps its tools and refuses calls. |
 | 12 | Projection is typed and append-only. |
 | 13 | A compaction cut never separates a tool call from its result. |
-| 14 | A turn fails over to the fallback model once retries are exhausted, or when the reply is filtered with no tool calls. Authentication and invalid-request errors fail the turn instead. |
+| 14 | A turn fails over to the fallback model once retries are exhausted, or when the reply is filtered. Authentication and invalid-request errors fail the turn instead. |
 | 20 | Stage 1 mechanical pruning prioritizes superseded reads, skips `load_skill` and the recent verbatim tail, and proceeds to `CallModel` with zero LLM summary calls. |
 | 21 | Stage 1 pruning failure or a second `ContextOverflow` after Stage 1 pruning escalates cleanly to Stage 2 `CompactContext`. |
 | 22 | Identical read-only observations in the same unpruned epoch deduplicate append-only without mutating earlier messages in the prompt prefix. |

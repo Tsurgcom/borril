@@ -32,7 +32,7 @@ The session has one of four modes: `ask`, `auto` (the default), `allow_all` or `
 | 1 | Deny rule matches | Deny |
 | 2 | A shell read hits a deny rule | Deny |
 | 3 | A recorded secret would leave the machine | Ask in every mode |
-| 4 | Mutating call in plan mode | `PlanRefused` unless plan-safe. For plan-safe calls, ask if an ask or read rule requires it, otherwise run. |
+| 4 | Mutating call in plan mode | `PlanRefused` unless plan-safe. For plan-safe calls, ask if an ask or read rule requires it, or if the tool is set to `ask` and no allow rule or grant covers it. Otherwise run. |
 | 5 | A person already approved | Run |
 | 6 | A shell read hits an ask rule | Ask |
 | 7 | Shell floor applies without `allow_all` or a developer allow rule | Ask |
@@ -49,7 +49,7 @@ From this order:
 - An `ask` rule asks even in `allow_all`, because the person who wrote it wanted to be asked.
 - A tool marked `ask` is never decided by the judge. The developer said a person must decide.
 - Plan mode refuses a mutating call with an error result instead of asking. The model keeps planning, and the person is not trained to approve edits one by one.
-- In plan mode, allow rules and grants do not apply. A tool may declare that it keeps plan mode's promise itself, as the coding plugin's `bash` does by running read-only in the sandbox.
+- In plan mode, allow rules and grants can't make a refused mutating call run. A tool may declare that it keeps plan mode's promise itself, as the coding plugin's `bash` does by running read-only in the sandbox.
 - No model output, tool result, steer or scheduled wake can change the mode or add a rule.
 - Rules change only through the host API and the wire methods built on it. They are held in the runtime's memory, never in the store.
 
@@ -172,7 +172,7 @@ Builds and tests run code the agent may have written. They are safe only where t
 
 ### `floor`
 
-A floor command always asks a person in every mode but `allow_all`, whatever the judge or a grant says. The floor covers:
+Outside plan mode, a floor command asks a person in every mode but `allow_all`, whatever the judge or a grant says. Only a developer's allow rule lets it run without asking. The floor covers:
 
 - privilege changes (`sudo`, `su`)
 - `git push` and history rewrites

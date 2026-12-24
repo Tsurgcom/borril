@@ -150,7 +150,7 @@ Each tool:
 | `parameters` | object | No | A JSON schema for the arguments. Its `type`, if present, must be `"object"`. Defaults to `{"type": "object", "properties": {}}`. |
 | `effect` | string | No | `"read_only"` (the default) or `"mutating"`. |
 
-A field set to `null` counts as absent. An unknown field, in the manifest or in a tool, fails the load, so a later ABI version can add fields without an older host misreading them.
+A field set to `null` counts as absent, except `tools`, which must be a list when given. An unknown field, in the manifest or in a tool, fails the load, so a later ABI version can add fields without an older host misreading them.
 
 Every manifest error starts with `invalid WASM plugin manifest:`.
 
@@ -230,7 +230,7 @@ Each call runs under the plugin's [limits](/docs/guides/wasm-plugins#limits). Th
 | Concurrency | A call waits in the host until a slot is free. The guest sees nothing. | None |
 | Cancellation | Cancelling the turn stops the call at the next slice boundary. | `was cancelled` |
 
-A trap, a panic, an exhausted limit or an `{"error": ...}` reply always becomes a tool error the model sees, never a failed turn. The full tool error is `WASM plugin '<plugin>' tool '<tool>' <suffix>`.
+A trap, a panic, an exhausted limit or an `{"error": ...}` reply always becomes a tool error the model sees, never a failed turn. An `{"error": ...}` reply is passed on as it is. The other errors read `WASM plugin '<plugin>' tool '<tool>' <suffix>`.
 
 An instance has one memory and at most 100,000 table elements.
 

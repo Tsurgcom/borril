@@ -174,7 +174,7 @@ Compacting removes `$schema`, `title`, the top-level `description`, redundant in
 
 ### `ToolCx`
 
-What a call knows about itself. All fields are public.
+What a call knows about itself. These fields are public:
 
 | Field | Type | Holds |
 | --- | --- | --- |
@@ -406,6 +406,6 @@ Controls how the runtime masks credentials and spills large results. Pass it to 
 | `OutputHygiene::from_env()` | The default the builder uses: masks credentials found in the process environment. |
 | `with_env(vars)` | Adds the credentials among `(name, value)` pairs. |
 | `mask_str`, `mask_value` | Mask tool output: known values plus every credential pattern Borril recognizes. |
-| `redact_str`, `redact_value` | Mask text the model or a person wrote: known values only. |
+| `redact_str`, `redact_value` | Mask text the model or a person wrote: only the values in `secret_values`. |
 
 Masked values appear as `***`. See [Secrets](/docs/guides/secrets).

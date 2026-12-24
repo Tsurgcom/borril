@@ -53,7 +53,7 @@ const refundOrder = tool({
 
 When the model calls `refund_order`, Borril stores the call, suspends the turn and reports what it is waiting for. The function body, which marks the order refunded and reports the amount, runs only after someone approves.
 
-- `Permission.ASK` applies in every permission mode except `allow_all`, which this tutorial doesn't use.
+- `Permission.ASK` asks a person in every permission mode except `allow_all`, which runs the call, and `plan`, which refuses calls that change something. This tutorial uses neither.
 - `Concurrency.EXCLUSIVE` says that the tool changes something, so Borril runs it alone and never next to another call. Set it on every tool that isn't read-only.
 - The read-only tools from the earlier pages keep the default permission and run without asking.
 
