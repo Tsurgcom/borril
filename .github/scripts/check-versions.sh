@@ -350,6 +350,18 @@ check_prerelease_tag_pattern() {
 
 check_prerelease_tag_pattern
 
+python3 -IB - <<'EOF' ||
+import runpy
+
+prices = runpy.run_path("scripts/update-models.py")["tier_prices"]
+tier = lambda size, input: {"tier": {"type": "context", "size": size}, "input": input}
+last = {"tiers": [tier(256, 4), tier(32, 2), tier(128, 3)]}
+assert prices(last) == {"above_input_tokens": 32, "input": 4}, prices(last)
+assert prices({"tiers": [tier(200, 2)]}) == {"above_input_tokens": 200, "input": 2}
+assert prices({}) is None
+EOF
+	fail "scripts/update-models.py doesn't take the first size and the last prices of long prompts"
+
 python3 -I scripts/update-models.py --check ||
 	fail "the model table in the docs does not match the built-in catalog"
 

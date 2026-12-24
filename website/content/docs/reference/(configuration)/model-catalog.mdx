@@ -227,6 +227,8 @@ Some models charge more for the whole request once its prompt passes a size. `lo
 
 `above_input_tokens`, `input` and `output` are required. The cache prices are optional and work as they do above.
 
+A model has one `long_prompt`. When models.dev or OpenRouter lists prices for several sizes, Borril takes the first size and the prices of the last. Between the two it counts more than the provider charges, never less.
+
 The prompt includes cached tokens. A `long_prompt` in your own catalog replaces the built-in one as a whole. An `input` price that differs from the built-in one drops the built-in `long_prompt` and `cache_write_1h`, so state yours if you have them.
 
 Borril doesn't ask OpenAI for its 12-hour cache lifetime. If you set it in `extra_body`, also set `cache_write` to 2.5 times the `input` price, which is what OpenAI charges for it. Otherwise spend limits count those writes at half their cost.

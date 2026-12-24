@@ -59,11 +59,20 @@ def usable(model_id: str, model: dict) -> bool:
 
 
 def tier_prices(cost: dict) -> dict | None:
-    for tier in cost.get("tiers") or []:
-        if tier.get("tier", {}).get("type") == "context":
-            prices = {key: tier[key] for key in PRICES if tier.get(key) is not None}
-            return {"above_input_tokens": tier["tier"]["size"], **prices}
-    return None
+    """Returns where the first long-prompt tier starts, with the prices of the last.
+
+    A model with more than one is then counted too high between them, never too low.
+    """
+    tiers = [
+        tier
+        for tier in cost.get("tiers") or []
+        if tier.get("tier", {}).get("type") == "context"
+    ]
+    if not tiers:
+        return None
+    tiers.sort(key=lambda tier: tier["tier"]["size"])
+    prices = {key: tiers[-1][key] for key in PRICES if tiers[-1].get(key) is not None}
+    return {"above_input_tokens": tiers[0]["tier"]["size"], **prices}
 
 
 def state_one_hour_writes(provider_id: str, pricing: dict) -> None:

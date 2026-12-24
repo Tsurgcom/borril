@@ -291,7 +291,17 @@ mod tests {
         assert_eq!(long.cache_write_1h_per_mtok_usd, Some(4.0));
         assert_eq!(long.output_per_mtok_usd, 7.5);
 
-        tiered["cost"]["tiers"][0]["input"] = json!(-1.0);
+        tiered["cost"]["tiers"].as_array_mut().unwrap().push(json!({
+            "input": 3.0, "output": 9.0, "cache_read": 0.3,
+            "tier": {"type": "context", "size": 500_000},
+        }));
+        let new = updated(&[tiered.clone()]).resolve_model(Some("anthropic"), "claude-opus-9");
+        let long = new.pricing.unwrap().long_prompt.unwrap();
+        assert_eq!(long.above_input_tokens, 200_000);
+        assert_eq!(long.input_per_mtok_usd, 3.0);
+        assert_eq!(long.output_per_mtok_usd, 9.0);
+
+        tiered["cost"]["tiers"][1]["input"] = json!(-1.0);
         let provider = updated(&[tiered]).provider("anthropic").unwrap();
         assert!(!provider.models.contains_key("claude-opus-9"));
     }

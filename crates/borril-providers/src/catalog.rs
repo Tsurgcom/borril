@@ -320,15 +320,26 @@ impl From<LongPromptPatch> for LongPromptPricing {
     }
 }
 
+/// Returns the size where the first tier starts and the prices of the last. A model with more
+/// than one is then counted too high between them, never too low.
+fn first_size_and_last_prices<'a>(
+    tiers: impl Iterator<Item = (u64, &'a Value)> + Clone,
+) -> Option<(u64, &'a Value)> {
+    let (size, _) = tiers.clone().min_by_key(|(size, _)| *size)?;
+    let (_, prices) = tiers.max_by_key(|(size, _)| *size)?;
+    Some((size, prices))
+}
+
 fn long_prompt_tier(cost: &Map<String, Value>) -> Option<LongPromptPatch> {
-    let tier = cost
-        .get("tiers")?
-        .as_array()?
-        .iter()
-        .find(|tier| tier.pointer("/tier/type").and_then(Value::as_str) == Some("context"))?;
+    let tiers = cost.get("tiers")?.as_array()?;
+    let (size, tier) = first_size_and_last_prices(tiers.iter().filter_map(|tier| {
+        let is_context = tier.pointer("/tier/type")?.as_str()? == "context";
+        let size = tier.pointer("/tier/size")?.as_u64()?;
+        is_context.then_some((size, tier))
+    }))?;
     let usd = |key: &str| tier.get(key).and_then(Value::as_f64);
     Some(LongPromptPatch {
-        above_input_tokens: tier.pointer("/tier/size")?.as_u64()?.try_into().ok()?,
+        above_input_tokens: size.try_into().ok()?,
         input: usd("input")?,
         output: usd("output")?,
         cache_read: usd("cache_read"),
@@ -1675,12 +1686,12 @@ fn openrouter_long_prompt(
     input: f64,
     output: f64,
 ) -> Option<LongPromptPatch> {
-    let (min_tokens, long) = pricing
-        .get("overrides")?
-        .as_array()?
-        .iter()
-        .filter_map(|o| Some((o.get("min_prompt_tokens")?.as_u64()?, o)))
-        .min_by_key(|(min_tokens, _)| *min_tokens)?;
+    let overrides = pricing.get("overrides")?.as_array()?;
+    let (min_tokens, long) = first_size_and_last_prices(
+        overrides
+            .iter()
+            .filter_map(|o| Some((o.get("min_prompt_tokens")?.as_u64()?, o))),
+    )?;
     let usd = |key: &str| parse_per_token_to_mtok(long.get(key));
     Some(LongPromptPatch {
         above_input_tokens: min_tokens.saturating_sub(1).try_into().ok()?,
@@ -2255,10 +2266,15 @@ mod tests {
                         "input_cache_read": "0.0000003",
                         "input_cache_write_1h": "0.000006",
                         "overrides": [{
-                            "min_prompt_tokens": 100000,
+                            "min_prompt_tokens": 150000,
                             "prompt": "0.000006",
                             "completion": "0.00003",
                             "input_cache_read": "0.0000006"
+                        }, {
+                            "min_prompt_tokens": 100000,
+                            "prompt": "0.000004",
+                            "completion": "0.00002",
+                            "input_cache_read": "0.0000004"
                         }]
                     }
                 }]
