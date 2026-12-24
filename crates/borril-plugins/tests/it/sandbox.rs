@@ -303,7 +303,7 @@ async fn bash_runs_isolated_in_the_workspace() {
                 json!({"command": format!("touch /usr/evil; echo hi > {}; touch /evil; echo made > made.txt", host_file.display())}),
             )],
             vec![("env", "bash", json!({"command": "env | sort; id -u"}))],
-            vec![("big", "bash", json!({"command": "yes | head -c 100000"}))],
+            vec![("big", "bash", json!({"command": "seq 1 100000"}))],
         ],
     )
     .await;

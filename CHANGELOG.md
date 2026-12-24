@@ -21,6 +21,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - What `read` and `grep` return from a notebook, and `read_file` from a sandbox, is marked untrusted, as project files already were.
 - `BorrilStore` in Rust has a new required method, `notebook_delete_if_rev`, and refuses notebook writes for a session that is being deleted. The conformance suite checks both.
 - Starting or resuming a subagent may take 30 minutes (`max_tool_timeout` in Rust) instead of the 30 seconds of an ordinary tool. A `tool_timeout` above `max_tool_timeout` now raises it.
+- A line that a command prints many times in a row is shown to the model once, followed by `[repeated N more times]`, in `bash` and `bash_output`.
 
 ### Fixed
 

@@ -941,6 +941,50 @@ async fn background_commands_report_output_finish_and_stop() {
 }
 
 #[tokio::test]
+async fn bash_output_keeps_a_long_line_and_collapses_repeated_ones() {
+    let dir = TempDir::new();
+    dir.put("min.json", &format!("{}end\n", "word ".repeat(20_000)));
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "s1",
+                "bash",
+                json!({ "command": "cat min.json", "run_in_background": true }),
+            )],
+            vec![(
+                "long",
+                "bash_output",
+                json!({ "background_id": "bg_1", "wait": 10 }),
+            )],
+            vec![(
+                "s2",
+                "bash",
+                json!({
+                    "command": "echo 'error: first'; for i in $(seq 5000); do echo retrying; done",
+                    "run_in_background": true
+                }),
+            )],
+            vec![(
+                "loop",
+                "bash_output",
+                json!({ "background_id": "bg_2", "wait": 10 }),
+            )],
+        ],
+    )
+    .await;
+    let long = ok(&run.requests, "long")["output"].to_string();
+    assert!(long.contains("word word end"), "{}", long.len());
+    assert!(long.len() > 15_000, "{}", long.len());
+    assert_eq!(
+        ok(&run.requests, "loop")["output"],
+        "error: first\nretrying\n[repeated 4999 more times]\n"
+    );
+}
+
+#[tokio::test]
 async fn children_of_a_finished_background_command_are_stopped() {
     let dir = TempDir::new();
     let run = run(

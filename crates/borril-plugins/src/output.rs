@@ -311,6 +311,66 @@ impl TerminalNoiseFilter {
     }
 }
 
+#[derive(Default)]
+struct RepeatCollapser {
+    line: Vec<u8>,
+    repeats: usize,
+    continued: bool,
+}
+
+impl RepeatCollapser {
+    fn push(&mut self, piece: &[u8], emit: &mut impl FnMut(&[u8])) {
+        let ends = piece.ends_with(b"\n");
+        let whole = ends && !self.continued;
+        if whole && piece == self.line {
+            self.repeats += 1;
+            return;
+        }
+        self.finish(emit);
+        self.continued = !ends;
+        self.line.clear();
+        if whole && !key_body_line(piece) {
+            self.line.extend_from_slice(piece);
+        }
+        emit(piece);
+    }
+
+    fn finish(&mut self, emit: &mut impl FnMut(&[u8])) {
+        let repeats = std::mem::take(&mut self.repeats);
+        if repeats == 0 {
+            return;
+        }
+        let plural = if repeats == 1 { "" } else { "s" };
+        let marker = format!("[repeated {repeats} more time{plural}]\n");
+        if marker.len() < repeats * self.line.len() {
+            emit(marker.as_bytes());
+        } else {
+            for _ in 0..repeats {
+                emit(&self.line);
+            }
+        }
+    }
+}
+
+fn key_body_line(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    line.len() >= 40
+        && line
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+pub(crate) fn collapse_repeats(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut emit = |piece: &[u8]| out.extend_from_slice(piece);
+    let mut collapser = RepeatCollapser::default();
+    for line in text.split_inclusive('\n') {
+        collapser.push(line.as_bytes(), &mut emit);
+    }
+    collapser.finish(&mut emit);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub(crate) fn collect_output(
     mut reader: impl Read,
     max: usize,
@@ -323,6 +383,7 @@ pub(crate) fn collect_output(
     let mut tail: VecDeque<u8> = VecDeque::new();
     let mut total = 0usize;
     let mut filter = TerminalNoiseFilter::new();
+    let mut collapser = RepeatCollapser::default();
     let mut push_clean = |mut chunk: &[u8]| {
         total += chunk.len();
         if head.len() < head_cap {
@@ -345,9 +406,10 @@ pub(crate) fn collect_output(
             Err(_) => break,
         };
         on_chunk(&buf[..n]);
-        filter.push(&buf[..n], &mut push_clean);
+        filter.push(&buf[..n], |piece| collapser.push(piece, &mut push_clean));
     }
-    filter.finish(&mut push_clean);
+    filter.finish(|piece| collapser.push(piece, &mut push_clean));
+    collapser.finish(&mut push_clean);
     let tail: Vec<u8> = tail.into();
     if total <= max {
         head.extend_from_slice(&tail);
@@ -508,6 +570,65 @@ mod tests {
         let (text, _) = collect_output(raw.as_bytes(), 1 << 20, true, |_| {});
         assert!(text.ends_with("xb"), "{}", text.len());
         assert!(text.len() <= MAX_ESCAPE_STRING + 3, "{}", text.len());
+    }
+
+    #[test]
+    fn a_runaway_loop_leaves_room_for_the_error_before_it() {
+        let input = format!(
+            "building\nerror: disk full\n{}done\n",
+            "retrying\n".repeat(100_000)
+        );
+        let (text, total) = collect_output(input.as_bytes(), 1024, true, |_| {});
+        assert_eq!(
+            text,
+            "building\nerror: disk full\nretrying\n[repeated 99999 more times]\ndone\n"
+        );
+        assert_eq!(total, text.len());
+    }
+
+    #[test]
+    fn repeats_are_collapsed_only_when_that_is_shorter() {
+        for kept in [
+            "a\n\n\nb\n",
+            "x\nx\nx\n",
+            "one\ntwo\none\ntwo\n",
+            "tail\ntail",
+        ] {
+            let (text, _) = collect_output(kept.as_bytes(), 1024, true, |_| {});
+            assert_eq!(text, kept);
+        }
+        let line = "a line of ordinary output\n";
+        let input = format!("{}a line of ordinary output", line.repeat(3));
+        let (text, _) = collect_output(input.as_bytes(), 1024, true, |_| {});
+        assert_eq!(
+            text,
+            format!("{line}[repeated 2 more times]\na line of ordinary output")
+        );
+    }
+
+    #[test]
+    fn pieces_of_a_long_line_are_never_taken_for_repeats() {
+        let input = format!(
+            "{}\n{}\n{}",
+            "x".repeat(3 * MAX_PARTIAL_LINE),
+            "x".repeat(3 * MAX_PARTIAL_LINE),
+            "\n".repeat(3)
+        );
+        let (text, total) = collect_output(input.as_bytes(), 1 << 20, true, |_| {});
+        assert!(text == input, "{total} of {}", input.len());
+    }
+
+    #[test]
+    fn identical_key_lines_without_a_begin_line_stay_masked() {
+        let body = "Ab3dEf9hQz7+Wx1/".repeat(4);
+        let input = format!(
+            "note\n{}-----END RSA PRIVATE KEY-----\n",
+            format!("{body}\n").repeat(12)
+        );
+        let (text, _) = collect_output(input.as_bytes(), 4096, true, |_| {});
+        assert_eq!(text, input);
+        let masked = borril_kernel::mask_text(&text);
+        assert!(!masked.contains(&body), "{masked}");
     }
 
     #[test]

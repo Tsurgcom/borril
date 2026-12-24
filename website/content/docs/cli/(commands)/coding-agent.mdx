@@ -129,6 +129,8 @@ A `bash` command stops after two minutes unless the model asks for a longer time
 
 Long-running jobs, such as a dev server, run in the background, and the model reads their output with `bash_output`.
 
+When a command prints the same line many times in a row, the model sees it once, followed by `[repeated 4999 more times]`. Lines that could be part of a private key are never shortened.
+
 The output of the last 16 finished background commands is kept. Older ones are dropped once the model has been told they finished.
 
 ### Context

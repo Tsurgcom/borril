@@ -1,7 +1,7 @@
 use crate::bwrap::{self, ProbeError};
 use crate::output::{
     self, MAX_PARTIAL_LINE, ProgressMasker, StreamMasker, after_newline, clean_start,
-    progress_chunk, tail,
+    collapse_repeats, progress_chunk, tail,
 };
 use crate::process::kill_group;
 use crate::seatbelt;
@@ -1255,6 +1255,7 @@ impl Shell {
             }
         }
         let (text, missed) = job.take_new_output();
+        let text = collapse_repeats(&text);
         let mut result = job.summary();
         if job.state() != JobState::Running {
             *job.reported.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1823,7 +1824,9 @@ mod tests {
         let mut big = String::from("DB_PASSWORD=");
         big.push_str(&"x".repeat(40));
         big.push('\n');
-        big.push_str(&"line\n".repeat(50));
+        for n in 0..50 {
+            big.push_str(&format!("line {n}\n"));
+        }
         big.push_str("TOKEN=");
         big.push_str(&"y".repeat(40));
         let (out, total) =
@@ -1832,7 +1835,7 @@ mod tests {
         assert!(!out.contains("xxxx"), "{out}");
         assert!(
             out.lines().all(|l| l.is_empty()
-                || l == "line"
+                || l.starts_with("line ")
                 || l.starts_with('[')
                 || l.starts_with("TOKEN=")),
             "{out}"
