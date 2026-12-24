@@ -45,6 +45,16 @@ examples/        Wasm plugin example (a workspace member)
 5. **Update everything the change spans** (see below), including the user docs for anything users can see.
 6. **Check what you touched**, and nothing more (see below).
 
+## Command output
+
+Everything a command prints stays in your context for the rest of the session, so print only what you need.
+
+- **Find, then read.** Locate the lines with `grep -n`, then read that range. Don't `cat` a whole source file, log or lockfile.
+- **Cap what you can't predict.** End searches, logs and listings with `head` or `tail`, and cut long lines with `cut -c1-200`. Start a diff with `git diff --stat`, then open the files that matter.
+- **Send builds and tests to a file** outside the repository, then print the exit code, the totals and the failures. Take the exit code from the command itself: after a pipe, `$?` is that of `head` or `tail`, which hides a failure.
+- **Ask APIs for fields**, not whole replies: `gh ... --json name,conclusion --jq ...`.
+- **Don't cut a failure short.** Read the whole error and its context, and never report a result from output you truncated.
+
 ## Checking a change
 
 Memory is limited. Limit build concurrency (for example `CARGO_BUILD_JOBS=2` or `cargo ... -j 2`) and avoid running multiple heavy `cargo` builds at once so RAM stays bounded. Build incrementally when only one crate or test target changed. `cargo fmt --all` and the ruff commands are cheap; run them anytime.
