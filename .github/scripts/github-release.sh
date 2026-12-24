@@ -53,12 +53,22 @@ status_of() {
 	request GET "$1" -o /dev/null | tail -n 1
 }
 
+exists() {
+	local code
+	code="$(status_of "$1")" || true
+	case "$code" in
+	200) return 0 ;;
+	404) return 1 ;;
+	*) echo "::error::GET $1 returned HTTP $code" >&2; exit 1 ;;
+	esac
+}
+
 tag_exists() {
-	[ "$(status_of "$api/repos/$repo/git/ref/tags/$1")" = 200 ]
+	exists "$api/repos/$repo/git/ref/tags/$1"
 }
 
 release_exists() {
-	[ "$(status_of "$api/repos/$repo/releases/tags/$1")" = 200 ]
+	exists "$api/repos/$repo/releases/tags/$1"
 }
 
 call() {
@@ -95,13 +105,7 @@ passed() {
 }
 
 published() {
-	local code
-	code="$(status_of "$api/repos/$repo/releases/tags/$1")"
-	case "$code" in
-	200) echo true ;;
-	404) echo false ;;
-	*) echo "::error::looking up release $1 returned HTTP $code" >&2; return 1 ;;
-	esac
+	if release_exists "$1"; then echo true; else echo false; fi
 }
 
 visibility() {
