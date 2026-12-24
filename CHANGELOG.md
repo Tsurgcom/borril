@@ -4,6 +4,10 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `provider-soup completions SHELL` prints a completion script, and provider-soup's installer sets up Tab completion for bash and fish.
+
 ### Changed
 
 - provider-soup keeps your providers' keys in the operating system's keychain, and in a file only you can read when there is no keychain. The new version moves the keys you already saved when it starts. Update provider-soup to get this.
