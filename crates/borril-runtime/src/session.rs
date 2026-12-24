@@ -12,6 +12,7 @@ use borril_kernel::{
     CancelScope, ContentPart, DenialSource, HostEvent, InstanceId, ResumeDecision, TokenUsage,
     TurnOutcome,
 };
+use borril_providers::CostBreakdown;
 use futures::stream::{self, BoxStream, Stream, StreamExt};
 use serde_json::{Value, json};
 use std::pin::Pin;
@@ -77,7 +78,11 @@ pub struct TurnResult {
     pub text: String,
     pub output: Value,
     pub outcome: TurnOutcome,
+    /// The tokens of the turn's own model calls and of the permission judge.
     pub usage: TokenUsage,
+    /// What the turn cost, in US dollars: its model calls, each at its own price, and those of
+    /// its subagents, the permission judge, compaction and web search. For a suspended turn,
+    /// what its own model calls cost since it started or was resumed.
     pub cost: f64,
 }
 
@@ -367,7 +372,10 @@ impl TurnStream {
                         usage: last_usage,
                     });
                 }
-                AgentEvent::TurnFinished { outcome, .. } => {
+                AgentEvent::TurnFinished { outcome, cost, .. } => {
+                    if let Some(cost) = cost {
+                        total_cost = CostBreakdown::from(cost).total_usd;
+                    }
                     final_outcome = Some(outcome);
                 }
                 _ => {}

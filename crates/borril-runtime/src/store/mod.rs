@@ -15,7 +15,7 @@ use crate::client_token::{ClientGrant, StoredClientToken};
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, Limit, ModelRef,
-    PendingInteraction, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, ToolReceipt,
+    PendingInteraction, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, ToolReceipt, TurnCost,
     TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
@@ -1119,6 +1119,7 @@ pub trait BorrilStore: Send + Sync {
         expected_fence: u64,
         turn_id: &str,
         outcome: &TurnOutcome,
+        cost: &TurnCost,
         core_profile: &CoreProfile,
         core_profile_baseline: Option<&CoreProfile>,
         lease_ms: u64,

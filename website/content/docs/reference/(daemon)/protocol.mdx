@@ -1098,7 +1098,7 @@ These follow `instance.dispatch`, `instance.resume`, `instance.edit` and `instan
 | `gate.retrying` | `turn_id`, `attempt`, `diagnostics` | 0.1 |
 | `turns.undone`, `turns.redone` | the undo report, with `turn_id` set to its `op_id` | 0.1 |
 | `turn.suspended` | `turn_id`, `interaction`, and `usage`, `cost` when the turn ended on it | 0.1 |
-| `turn.completed` | `turn_id`, `output`, `usage`, `cost`, and `stop: "budget_exhausted"` when a limit ended it | 0.1 |
+| `turn.completed` | `turn_id`, `output`, `usage`, `cost` (every call of the turn and of its subagents, each at its own price), and `stop: "budget_exhausted"` when a limit ended it | 0.1 |
 | `turn.gate_failed` | `turn_id`, `last_draft`, `diagnostics`, `usage`, `cost` | 0.1 |
 | `turn.failed` | `turn_id`, `code`, `detail`, `usage`, `cost`. With `code: "stream_lost"` and `resume_from_seq`, the stream closed early: catch up with `instance.subscribe`. | 0.1 |
 | `proactive_check.failed` | `check_id`, `error` | 0.1 |

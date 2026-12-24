@@ -435,7 +435,7 @@ class TurnCompleted:
         text: The answer as text.
         output: The answer as the model gave it.
         usage: Tokens the turn used.
-        cost: What the turn cost.
+        cost: What the turn cost, its subagents included.
         budget_exhausted: Whether the turn ran out of its spending, step or
             time limit, so Borril ended it with a short closing message
             instead of the model's answer. The user can continue in the next message.
@@ -578,7 +578,7 @@ class TurnReply:
         text: The answer as text.
         output: The answer as the model gave it.
         usage: Tokens the turn used.
-        cost: What the turn cost.
+        cost: What the turn cost, its subagents included.
         turn_id: The turn.
         instance_id: The agent instance.
         event_seq: Position in the instance's event log; 0 for a live event.

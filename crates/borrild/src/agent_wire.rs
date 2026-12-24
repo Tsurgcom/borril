@@ -29,6 +29,13 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
             },
             ..
         } if is_judge_wait(interaction) => None,
+        AgentEvent::TurnFinished {
+            turn_id, outcome, ..
+        } => Some(AgentEvent::TurnFinished {
+            turn_id,
+            outcome,
+            cost: None,
+        }),
         AgentEvent::InteractionAnswered {
             turn_id,
             interaction_id,
@@ -127,7 +134,6 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
         | AgentEvent::StreamReset { .. }
         | AgentEvent::Suspended { .. }
         | AgentEvent::ToolJudged { .. }
-        | AgentEvent::TurnFinished { .. }
         | AgentEvent::Gap { .. }
         | AgentEvent::TurnsUndone { .. }
         | AgentEvent::TurnsRedone { .. }
@@ -614,6 +620,7 @@ mod tests {
                         output: json!("Hello"),
                         usage: usage(),
                     },
+                    cost: None,
                 },
             ),
             (
@@ -658,6 +665,7 @@ mod tests {
                         detail: "key revoked".into(),
                         usage: usage(),
                     },
+                    cost: None,
                 },
             ),
             (
@@ -668,6 +676,7 @@ mod tests {
                         interaction: interaction("approval"),
                         usage: usage(),
                     },
+                    cost: None,
                 },
             ),
             (
@@ -679,6 +688,7 @@ mod tests {
                         diagnostics: "not JSON".into(),
                         usage: usage(),
                     },
+                    cost: None,
                 },
             ),
             (
@@ -689,6 +699,7 @@ mod tests {
                         output: json!("Out of budget."),
                         usage: usage(),
                     },
+                    cost: None,
                 },
             ),
             (
@@ -899,6 +910,7 @@ mod tests {
                     interaction: interaction(JUDGE_INTERACTION_KIND),
                     usage: usage(),
                 },
+                cost: None
             })
             .is_none()
         );

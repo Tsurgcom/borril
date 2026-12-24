@@ -353,7 +353,9 @@ impl Link {
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(match records.into_iter().next().map(|r| r.event) {
-                    Some(HostEvent::TurnFinished { turn_id, outcome }) => {
+                    Some(HostEvent::TurnFinished {
+                        turn_id, outcome, ..
+                    }) => {
                         Latest::Finished(turn_id, outcome)
                     }
                     Some(HostEvent::ProactiveCheckFailed { .. }) => Latest::CheckFailed,

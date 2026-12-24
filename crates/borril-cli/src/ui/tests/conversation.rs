@@ -853,6 +853,7 @@ async fn an_interrupted_turn_says_so_and_plain_output_keeps_the_detail() {
                 detail: detail.into(),
                 usage: borril_kernel::TokenUsage::default(),
             },
+            cost: None,
         })
         .await;
         ui.screen.frame().unwrap();
@@ -877,6 +878,7 @@ async fn gate_failed_shows_diagnostics_and_the_last_draft() {
             diagnostics: "missing citation".into(),
             usage: borril_kernel::TokenUsage::default(),
         },
+        cost: None,
     })
     .await;
     ui.screen.frame().unwrap();
@@ -950,6 +952,7 @@ async fn a_joined_turn_that_ends_unseen_still_shows_its_reply_once() {
             detail: "stand-in".into(),
             usage: borril_kernel::TokenUsage::default(),
         },
+        cost: None,
     };
     for announced in [false, true] {
         let (mut ui, writer) = test_ui(Output::Plain, 24);

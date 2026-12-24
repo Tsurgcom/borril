@@ -29,6 +29,7 @@ use borril_cli::terminal::{self, RawTerminal};
 use borril_cli::theme::{self, Theme};
 use borril_cli::ui::{self, HostLink, Ready, UiOptions};
 use borril_kernel::{DenialSource, DialogAnswer, ResumeDecision, TurnOutcome};
+use borril_providers::CostBreakdown;
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
 use borrild::launch::{DaemonOptions, Launched};
 use clap::{CommandFactory, FromArgMatches};
@@ -2111,7 +2112,16 @@ async fn turn(
             }
             AgentEvent::Usage { cost_usd, .. } => cost += cost_usd,
             AgentEvent::Suspended { interaction, .. } => outcome = Some(Err(interaction)),
-            AgentEvent::TurnFinished { outcome: o, .. } => outcome = Some(Ok(o)),
+            AgentEvent::TurnFinished {
+                outcome: o,
+                cost: whole_turn,
+                ..
+            } => {
+                if let Some(whole_turn) = whole_turn {
+                    cost = CostBreakdown::from(whole_turn).total_usd;
+                }
+                outcome = Some(Ok(o));
+            }
             _ => {}
         }
         if let Some(line) = line.and_then(jsonl::event_line) {

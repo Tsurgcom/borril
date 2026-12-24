@@ -223,6 +223,7 @@ async fn run_turn<S: BorrilStore + ?Sized>(
             fence,
             turn_id,
             &completed(turn_id),
+            &borril_kernel::TurnCost::default(),
             &CoreProfile::default(),
             None,
             60_000,
@@ -271,6 +272,7 @@ fn approval(turn_id: &str, call_id: &str) -> (SuspendedSnapshot, PendingInteract
         pending_steers: Vec::new(),
         time_used_ms: 0,
         tree_spent_microdollars: 0,
+        cost: None,
         judge: None,
     };
     (snapshot, interaction)
@@ -517,8 +519,7 @@ async fn a_decided_tool_call_is_durable_before_it_runs<B: ConformanceBackend>(
     assert_eq!(events.len(), 1);
     assert!(matches!(&events[0].event, HostEvent::TurnFinished {
         turn_id: ended,
-        outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
-    } if ended == turn_id));
+        outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. }, .. } if ended == turn_id));
     let rehydrated = store
         .claim_and_hydrate(&id, "second-boot", 30_000, 35_000)
         .await
@@ -588,6 +589,7 @@ async fn a_live_lease_excludes_others_and_a_stale_fence_cannot_write<B: Conforma
                 stale,
                 "t1",
                 &completed("late"),
+                &borril_kernel::TurnCost::default(),
                 &CoreProfile::default(),
                 None,
                 1_000,
@@ -1928,6 +1930,7 @@ async fn an_interaction_answer_is_found_however_old_it_is<B: ConformanceBackend>
             claimed.fence,
             turn_id,
             &completed(turn_id),
+            &borril_kernel::TurnCost::default(),
             &CoreProfile::default(),
             None,
             60_000,
@@ -3198,8 +3201,7 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
     assert_eq!(events.len(), 1);
     assert!(matches!(&events[0].event, HostEvent::TurnFinished {
         turn_id: ended,
-        outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
-    } if ended == turn_id));
+        outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. }, .. } if ended == turn_id));
 }
 
 async fn a_clean_stop_never_counts_toward_poison_but_a_crash_does<B: ConformanceBackend>(
@@ -3787,7 +3789,9 @@ async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBacke
     assert_eq!(events[0].turn_id, "turn-poison");
     assert_eq!(events[0].event_seq, 1);
     match &events[0].event {
-        HostEvent::TurnFinished { turn_id, outcome } => {
+        HostEvent::TurnFinished {
+            turn_id, outcome, ..
+        } => {
             assert_eq!(turn_id, "turn-poison");
             match outcome {
                 TurnOutcome::Failed { code, detail, .. } => {
@@ -3887,6 +3891,7 @@ async fn advance_checkpoint_fenced_persists_summary_and_enforces_fence<B: Confor
                     ..TokenUsage::default()
                 },
             },
+            &borril_kernel::TurnCost::default(),
             &CoreProfile::default(),
             None,
             30_000,
@@ -4020,6 +4025,7 @@ async fn proactive_events_list_by_template_in_cursor_order_and_cursors_survive_g
             output: json!({"text": "hi"}),
             usage: TokenUsage::default(),
         },
+        cost: None,
     };
     let failed_check = HostEvent::ProactiveCheckFailed {
         check_id: "proactive_check_1".into(),

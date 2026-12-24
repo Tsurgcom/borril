@@ -18,12 +18,12 @@ use borril_kernel::{
     CoreProfileSchema, DenialSource, DialogAnswer, HostEvent, InstanceId, Limit, ModelPolicy,
     ModelRef, PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, Recovery,
     ResumeDecision, RuleScope, SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec,
-    TrustLevel, TurnOutcome,
+    TrustLevel, TurnCost, TurnOutcome,
 };
 use borril_providers::{
-    AnthropicConfig, AnthropicMessagesProvider, ModelCatalog, ModelPricing, ModelProvider,
-    OpenAiCompatConfig, OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    ScriptedProvider, ScriptedTurn,
+    AnthropicConfig, AnthropicMessagesProvider, CostBreakdown, ModelCatalog, ModelPricing,
+    ModelProvider, OpenAiCompatConfig, OpenAiCompatProvider, OpenAiResponsesConfig,
+    OpenAiResponsesProvider, ScriptedProvider, ScriptedTurn,
 };
 pub use borril_providers::{DEFAULT_ALLOWED_API_KEY_BASE_URLS, DEFAULT_ALLOWED_API_KEY_ENVS};
 use borril_runtime::event_channel;
@@ -764,7 +764,6 @@ enum PostReplyForward {
         conn_id: u64,
         stream_id: Option<String>,
         instance_id: String,
-        template_id: String,
         filter_turn_id: Option<String>,
         subscribe_deltas: bool,
         fanout_rx: event_channel::Receiver<FanoutEvent>,
@@ -774,7 +773,6 @@ enum PostReplyForward {
         conn_id: u64,
         stream_id: Option<String>,
         instance_id: String,
-        template_id: String,
         event_seq: u64,
         event: HostEvent,
     },
@@ -783,7 +781,6 @@ enum PostReplyForward {
         stream_id: Option<String>,
         subscription_id: String,
         instance_id: String,
-        template_id: String,
         after_seq: u64,
         filter_turn_id: Option<String>,
         subscribe_deltas: bool,
@@ -808,7 +805,6 @@ impl PostReplyForward {
             conn_id,
             stream_id,
             instance_id: id.canonical(),
-            template_id: id.template_id.clone(),
             filter_turn_id,
             subscribe_deltas,
             fanout_rx,
@@ -4211,7 +4207,6 @@ async fn handle_dispatch(
                 conn_id,
                 stream_id: p.stream_id,
                 instance_id: id.canonical(),
-                template_id: id.template_id,
                 event_seq: ev_seq,
                 event: terminal_ev,
             }),
@@ -5414,7 +5409,6 @@ async fn handle_subscribe(
         stream_id: p.stream_id,
         subscription_id,
         instance_id: id.canonical(),
-        template_id: id.template_id,
         after_seq: p.after_seq.min(MAX_STORED_SEQ),
         filter_turn_id: p.turn_id,
         subscribe_deltas: p.subscribe_deltas,
@@ -5629,11 +5623,7 @@ async fn handle_events_since(
     };
     let page_end = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
     let events: Vec<Value> = if bounds.is_some() {
-        let model_info = state.runtime.template_primary_model(&id.template_id).await;
-        events
-            .into_iter()
-            .map(|record| durable_record(record, model_info.as_ref(), state.runtime.pricing()))
-            .collect()
+        events.into_iter().map(durable_record).collect()
     } else {
         events
             .into_iter()
@@ -6532,27 +6522,17 @@ fn spawn_event_forwarder(
                 conn_id,
                 stream_id,
                 instance_id,
-                template_id,
                 event_seq,
                 event,
             } => {
                 let peer = StreamPeer { conn_id, stream_id };
-                let model_info = state.runtime.template_primary_model(&template_id).await;
-                let (method, payload) = format_host_event(
-                    &instance_id,
-                    event,
-                    event_seq,
-                    0,
-                    model_info.as_ref(),
-                    state.runtime.pricing(),
-                );
+                let (method, payload) = format_host_event(&instance_id, event, event_seq, 0);
                 peer.reliable(&state, method, payload, true).await;
             }
             PostReplyForward::Live {
                 conn_id,
                 stream_id,
                 instance_id,
-                template_id,
                 filter_turn_id,
                 subscribe_deltas,
                 fanout_rx,
@@ -6562,7 +6542,6 @@ fn spawn_event_forwarder(
                     state,
                     StreamPeer { conn_id, stream_id },
                     instance_id,
-                    template_id,
                     filter_turn_id,
                     subscribe_deltas,
                     true,
@@ -6580,7 +6559,6 @@ fn spawn_event_forwarder(
                 stream_id,
                 subscription_id,
                 instance_id,
-                template_id,
                 after_seq,
                 filter_turn_id,
                 subscribe_deltas,
@@ -6593,7 +6571,6 @@ fn spawn_event_forwarder(
                     state.clone(),
                     StreamPeer { conn_id, stream_id },
                     instance_id,
-                    template_id,
                     filter_turn_id,
                     subscribe_deltas,
                     until_terminal,
@@ -6705,7 +6682,6 @@ async fn forward_fanout_to_peer(
     state: Arc<DaemonState>,
     peer: StreamPeer,
     instance_id: String,
-    template_id: String,
     filter_turn_id: Option<String>,
     subscribe_deltas: bool,
     stop_on_terminal: bool,
@@ -6716,7 +6692,6 @@ async fn forward_fanout_to_peer(
     sub_cancel: Option<CancellationToken>,
     check_cursor: bool,
 ) {
-    let model_info = state.runtime.template_primary_model(&template_id).await;
     let parsed_id = parse_instance_id(&instance_id).ok();
     let explicit_subscription = sub_cancel.is_some();
     let mut outbox_cursor = initial_durable_seq;
@@ -6734,7 +6709,6 @@ async fn forward_fanout_to_peer(
         parsed_id: parsed_id.as_ref(),
         filter_turn_id: filter_turn_id.as_deref(),
         until_terminal: stop_on_terminal,
-        model_info: model_info.as_ref(),
         check_cursor,
     };
 
@@ -6909,8 +6883,6 @@ async fn forward_fanout_to_peer(
                         last_durable_seq
                     },
                     stream_seq,
-                    model_info.as_ref(),
-                    state.runtime.pricing(),
                 );
                 peer.reliable(&state, method, payload, is_durable).await;
                 if is_terminal {
@@ -7187,7 +7159,6 @@ struct OutboxReplay<'a> {
     parsed_id: Option<&'a InstanceId>,
     filter_turn_id: Option<&'a str>,
     until_terminal: bool,
-    model_info: Option<&'a (String, String)>,
     check_cursor: bool,
 }
 
@@ -7262,8 +7233,6 @@ impl OutboxReplay<'_> {
                 record.event,
                 record.event_seq,
                 0,
-                self.model_info,
-                self.state.runtime.pricing(),
             );
             self.peer.reliable(self.state, method, payload, true).await;
             if ends {
@@ -7279,19 +7248,9 @@ impl OutboxReplay<'_> {
     }
 }
 
-fn durable_record(
-    record: borril_runtime::DurableEventRecord,
-    model_info: Option<&(String, String)>,
-    pricing: &borril_providers::PricingRegistry,
-) -> Value {
-    let (kind, mut data) = format_host_event(
-        &record.instance_id,
-        record.event,
-        record.event_seq,
-        0,
-        model_info,
-        pricing,
-    );
+fn durable_record(record: borril_runtime::DurableEventRecord) -> Value {
+    let (kind, mut data) =
+        format_host_event(&record.instance_id, record.event, record.event_seq, 0);
     if let Some(fields) = data.as_object_mut() {
         for envelope in ["instance_id", "event_seq", "stream_seq"] {
             fields.remove(envelope);
@@ -7394,12 +7353,9 @@ fn format_host_event(
     ev: HostEvent,
     event_seq: u64,
     stream_seq: u64,
-    model_info: Option<&(String, String)>,
-    pricing: &borril_providers::PricingRegistry,
 ) -> (&'static str, Value) {
     let proactive = is_proactive_host_event(&ev);
-    let (method, mut payload) =
-        format_host_event_fields(instance_id, ev, event_seq, stream_seq, model_info, pricing);
+    let (method, mut payload) = format_host_event_fields(instance_id, ev, event_seq, stream_seq);
     if proactive {
         payload["proactive"] = json!(true);
     }
@@ -7440,16 +7396,11 @@ fn format_turn_finished_fields(
     instance_id: &str,
     turn_id: &str,
     outcome: &TurnOutcome,
+    cost: Option<TurnCost>,
     event_seq: u64,
     stream_seq: u64,
-    model_info: Option<&(String, String)>,
-    pricing: &borril_providers::PricingRegistry,
 ) -> (Notification, &'static str, Value) {
-    let compute_cost = |usage: &borril_kernel::TokenUsage| {
-        model_info
-            .map(|(prov, model)| pricing.calculate_sum(prov, model, usage))
-            .unwrap_or_default()
-    };
+    let cost = cost.map(CostBreakdown::from).unwrap_or_default();
     match outcome {
         TurnOutcome::BudgetExhausted { output, usage } => (
             Notification::TurnCompleted,
@@ -7459,7 +7410,7 @@ fn format_turn_finished_fields(
                 "turn_id": turn_id,
                 "output": output,
                 "usage": usage,
-                "cost": compute_cost(usage),
+                "cost": cost,
                 "stop": "budget_exhausted",
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
@@ -7473,7 +7424,7 @@ fn format_turn_finished_fields(
                 "turn_id": turn_id,
                 "output": output,
                 "usage": usage,
-                "cost": compute_cost(usage),
+                "cost": cost,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),
@@ -7491,7 +7442,7 @@ fn format_turn_finished_fields(
                 "last_draft": last_draft,
                 "diagnostics": diagnostics,
                 "usage": usage,
-                "cost": compute_cost(usage),
+                "cost": cost,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),
@@ -7509,7 +7460,7 @@ fn format_turn_finished_fields(
                 "code": code,
                 "detail": detail,
                 "usage": usage,
-                "cost": compute_cost(usage),
+                "cost": cost,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),
@@ -7522,7 +7473,7 @@ fn format_turn_finished_fields(
                 "turn_id": turn_id,
                 "interaction": interaction,
                 "usage": usage,
-                "cost": compute_cost(usage),
+                "cost": cost,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),
@@ -7535,8 +7486,6 @@ fn format_host_event_fields(
     ev: HostEvent,
     event_seq: u64,
     stream_seq: u64,
-    model_info: Option<&(String, String)>,
-    pricing: &borril_providers::PricingRegistry,
 ) -> (&'static str, Value) {
     match ev {
         HostEvent::TurnsUndone(report) => (
@@ -7771,15 +7720,18 @@ fn format_host_event_fields(
                 stream_seq,
             ),
         ),
-        HostEvent::TurnFinished { turn_id, outcome } => {
+        HostEvent::TurnFinished {
+            turn_id,
+            outcome,
+            cost,
+        } => {
             let (notification, _, payload) = format_turn_finished_fields(
                 instance_id,
                 &turn_id,
                 &outcome,
+                cost,
                 event_seq,
                 stream_seq,
-                model_info,
-                pricing,
             );
             (notification.name(), payload)
         }
@@ -8096,7 +8048,7 @@ async fn deliver_template_events(
                     continue 'pass;
                 }
                 let next = entry.cursor;
-                if let Some((method, mut payload)) = proactive_notification(state, entry).await {
+                if let Some((method, mut payload)) = proactive_notification(entry) {
                     payload["event_log"] = json!(event_log);
                     let sent = tokio::time::timeout(
                         PROACTIVE_SEND_TIMEOUT,
@@ -8120,10 +8072,7 @@ async fn deliver_template_events(
     *cursor = Some(position);
 }
 
-async fn proactive_notification(
-    state: &DaemonState,
-    entry: ProactiveEventRecord,
-) -> Option<(&'static str, Value)> {
+fn proactive_notification(entry: ProactiveEventRecord) -> Option<(&'static str, Value)> {
     let record = entry.record;
     let (template_id, key) = record.instance_id.split_once(':')?;
     let scheduled = is_scheduled_turn(&record.turn_id);
@@ -8157,16 +8106,18 @@ async fn proactive_notification(
                 fields,
             )
         }
-        HostEvent::TurnFinished { turn_id, outcome } => {
-            let model_info = state.runtime.template_primary_model(template_id).await;
+        HostEvent::TurnFinished {
+            turn_id,
+            outcome,
+            cost,
+        } => {
             let (_, outcome_label, mut fields) = format_turn_finished_fields(
                 &record.instance_id,
                 &turn_id,
                 &outcome,
+                cost,
                 record.event_seq,
                 0,
-                model_info.as_ref(),
-                state.runtime.pricing(),
             );
             if let Some(obj) = fields.as_object_mut() {
                 obj.remove("stream_seq");
@@ -8507,7 +8458,6 @@ mod tests {
             parsed_id: Some(&id),
             filter_turn_id: None,
             until_terminal: false,
-            model_info: None,
             check_cursor: true,
         };
         for catching_up in [false, true] {

@@ -10,7 +10,9 @@ import {
   Concurrency,
   ContentPart,
   GateResult,
+  LongPromptPricing,
   ModelPolicy,
+  ModelPricing,
   ModelRef,
   Permission,
   Port,
@@ -50,6 +52,22 @@ test("an Anthropic turn runs a heartbeating tool, a gate that retries, and the v
   const daemon = await spawnBorrild(t);
   const borril = tracked(t, new BorrilClient({ socket: daemon.socket, hostId: "example-fastapi" }));
   borril.addProvider(anthropicProvider("anthropic_local", server.url));
+  borril.addPricing(
+    "claude-sonnet-4-5",
+    new ModelPricing({
+      inputPerMtokUsd: 3,
+      cachedReadPerMtokUsd: 0.3,
+      cacheWritePerMtokUsd: 3.75,
+      outputPerMtokUsd: 15,
+      longPrompt: new LongPromptPricing({
+        aboveInputTokens: 170,
+        inputPerMtokUsd: 300,
+        cachedReadPerMtokUsd: 30,
+        cacheWritePerMtokUsd: 375,
+        outputPerMtokUsd: 1500,
+      }),
+    }),
+  );
   borril.addSkill(
     new Skill({
       name: "socratic_ladder",
@@ -123,7 +141,13 @@ test("an Anthropic turn runs a heartbeating tool, a gate that retries, and the v
   assert.equal(last?.type, "turn.completed");
   assert.deepEqual(last?.data.output, { valid: true, verified: "2x" });
   assert.equal(last?.cost?.pricing_known, true);
-  assert.ok(Number(last?.cost?.total_usd) > 0);
+  const costs = events
+    .filter((event) => event.type === "model.usage")
+    .map((event) => Number(event.cost?.total_usd));
+  assert.equal(costs.length, 3);
+  assert.ok(Number(costs[1]) > 10 * Number(costs[0]));
+  const sum = costs.reduce((total, cost) => total + cost, 0);
+  assert.ok(Math.abs(Number(last?.cost?.total_usd) - sum) < 1e-9);
   assert.deepEqual(calls, [["2*x", "x+x"]]);
   assert.deepEqual(attempts, [1, 2]);
 

@@ -187,8 +187,9 @@ let reply = runtime.session("support", "user-42").run("Where is order 1042?").aw
 println!("{:?} ${:.4}", reply.usage, reply.cost);
 ```
 
-- The cost covers the whole turn: its model calls, its subagents', the permission judge's and compaction's.
-- Borril prices calls from the model catalog. A model with no price is counted in tokens but not in dollars. [Models](/docs/concepts/models) covers pricing.
+- The cost covers the whole turn: its model calls, its subagents', the permission judge's, web searches and any compaction that ended before the turn did. Each call is priced on its own, at the prices of the model that answered it.
+- The usage counts the tokens of the turn's own model calls and of the permission judge. Subagents report theirs with their own turns.
+- Borril prices calls from the model catalog. A model with no price is counted in tokens but not in dollars, and the cost's `pricing_known` (`pricingKnown` in TypeScript) is then false. [Models](/docs/concepts/models) covers pricing.
 
 ### Per user
 

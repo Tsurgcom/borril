@@ -312,7 +312,7 @@ pub(crate) async fn judge_within_budget(
     )
     .await;
     let cost = pricing.calculate(&model.provider, &model.model, &usage);
-    held.settle(u64::try_from(cost.cost_microdollars).unwrap_or(0));
+    held.settle(cost);
     let trace = TraceRecord {
         latency_ms: started.elapsed().as_millis() as u64,
         payload: json!({

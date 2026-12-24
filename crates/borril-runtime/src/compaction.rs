@@ -9,7 +9,7 @@ use crate::time::now_epoch_ms;
 use borril_kernel::{
     CompactionReason, ContextEditReplacement, CoreProfile, FrameEntry, FrameEntryKind, InstanceId,
     InstanceState, ModelRef, PRUNE_MIN_BYTES, ProjectedBlock, ProjectedMessage, ProjectedRequest,
-    ProjectedRole, PruneCandidate, PruneReason, StreamMode, TokenUsage, TrustLevel,
+    ProjectedRole, PruneCandidate, PruneReason, StreamMode, TokenUsage, TrustLevel, TurnCost,
 };
 #[cfg(test)]
 use borril_providers::ProviderEvent;
@@ -1088,17 +1088,16 @@ pub(crate) async fn settle_compaction_cost(
     bill: CompactionBill,
     held: Option<HeldSpend>,
 ) -> f64 {
-    let mut cost_microdollars = 0u64;
+    let mut total = TurnCost::default();
     let mut cost_usd = 0.0;
     for call in bill.calls {
         let cost =
             record_compaction_call(store, pricing, instance_id, turn_id, root_turn_id, call).await;
-        cost_microdollars =
-            cost_microdollars.saturating_add(u64::try_from(cost.cost_microdollars).unwrap_or(0));
+        total.add(&cost.into());
         cost_usd += cost.total_usd;
     }
     if let Some(held) = held {
-        held.settle(cost_microdollars);
+        held.settle(total);
     }
     cost_usd
 }

@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
     InstanceId, Limit, ModelRef, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage,
-    ToolReceipt, TrustLevel, TurnOutcome,
+    ToolReceipt, TrustLevel, TurnCost, TurnOutcome,
 };
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params,
@@ -1533,6 +1533,7 @@ fn reconcile_queued_tool_intents(
         events.push(HostEvent::TurnFinished {
             turn_id,
             outcome: interrupted_tool_outcome(),
+            cost: None,
         });
     }
     if !events.is_empty() {
@@ -1674,7 +1675,11 @@ fn reconcile_claimed_mailbox_rows(
                 params![row_id, attempts as i64],
             )
             .map_err(map_sql_err)?;
-            let ev = HostEvent::TurnFinished { turn_id, outcome };
+            let ev = HostEvent::TurnFinished {
+                turn_id,
+                outcome,
+                cost: None,
+            };
             insert_outbox_events(tx, id_str, next_event_seq, &[ev], now_ms)?;
         } else {
             tx.execute(
@@ -2735,6 +2740,7 @@ impl BorrilStore for SqliteStore {
         expected_fence: u64,
         turn_id: &str,
         outcome: &TurnOutcome,
+        cost: &TurnCost,
         core_profile: &CoreProfile,
         core_profile_baseline: Option<&CoreProfile>,
         lease_ms: u64,
@@ -2743,6 +2749,7 @@ impl BorrilStore for SqliteStore {
         let id_str = instance_id.canonical();
         let turn_id = turn_id.to_string();
         let outcome = outcome.clone();
+        let cost = *cost;
         let profile_json = serde_json::to_string(core_profile)?;
         let baseline_json = core_profile_baseline
             .map(serde_json::to_string)
@@ -2756,6 +2763,7 @@ impl BorrilStore for SqliteStore {
             let ev = HostEvent::TurnFinished {
                 turn_id: turn_id.clone(),
                 outcome: outcome.clone(),
+                cost: Some(cost),
             };
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms)?;
 
@@ -3891,11 +3899,11 @@ impl BorrilStore for SqliteStore {
             if lifecycle != "suspended" {
                 return Ok(false);
             }
-            let (turn_id, usage) = susp_json
+            let (turn_id, usage, cost) = susp_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<SuspendedSnapshot>(raw).ok())
-                .map(|s| (s.turn_id, s.usage))
-                .unwrap_or_else(|| (String::new(), TokenUsage::default()));
+                .map(|s| (s.turn_id, s.usage, s.cost))
+                .unwrap_or_else(|| (String::new(), TokenUsage::default(), None));
 
             if !turn_id.is_empty() {
                 tx.execute_cached(
@@ -3921,6 +3929,7 @@ impl BorrilStore for SqliteStore {
                     detail,
                     usage,
                 },
+                cost,
             };
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms)?;
 
@@ -6066,8 +6075,7 @@ mod tests {
         let events = store.events_since(&id, 0, 10).await.unwrap();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0].event, HostEvent::TurnFinished {
-            turn_id, outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
-        } if turn_id == "legacy-turn"));
+            turn_id, outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. }, .. } if turn_id == "legacy-turn"));
     }
 
     #[tokio::test]
@@ -6508,6 +6516,7 @@ mod tests {
                 claimed.fence,
                 "sub_a.1",
                 &outcome,
+                &borril_kernel::TurnCost::default(),
                 &CoreProfile::default(),
                 None,
                 1_000,

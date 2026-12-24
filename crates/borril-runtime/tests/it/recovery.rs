@@ -182,8 +182,7 @@ async fn recovery_required_is_durable_and_the_protected_turn_is_not_replayed() {
         .unwrap();
     assert!(
         matches!(wait_for_terminal(&runtime, &id).await, HostEvent::TurnFinished {
-        turn_id: ended, outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. },
-    } if ended == turn_id)
+        turn_id: ended, outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, .. }, .. } if ended == turn_id)
     );
     assert_eq!(runtime.reap_and_wake().await.unwrap(), (Vec::new(), 0));
     assert_eq!(runtime.events_since(&id, 0, 20).await.unwrap().len(), 1);

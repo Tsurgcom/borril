@@ -336,8 +336,8 @@ Schedules carry a payload only: an input with attachments or host truth fails wi
 | `text` | `String` | The model's final text. |
 | `output` | `Value` | The output a port with an output schema produced. |
 | `outcome` | `TurnOutcome` | How the turn ended. |
-| `usage` | `TokenUsage` | Tokens used. |
-| `cost` | `f64` | Cost in US dollars, from the catalog's prices. |
+| `usage` | `TokenUsage` | Tokens of the turn's own model calls and of the permission judge. |
+| `cost` | `f64` | What the whole turn cost in US dollars, subagents and compaction included. For a suspended turn, only what its own model calls cost since it started or was resumed. |
 
 `TurnOutcome` has five variants. Each carries `usage`.
 

@@ -182,7 +182,9 @@ impl<W: Write> Ui<W> {
                 self.settle(&turn_id);
                 self.await_answer(interaction);
             }
-            AgentEvent::TurnFinished { turn_id, outcome } => {
+            AgentEvent::TurnFinished {
+                turn_id, outcome, ..
+            } => {
                 self.finished.insert(turn_id.clone());
                 self.last_finished = Some(turn_id.clone());
                 self.settle(&turn_id);

@@ -196,14 +196,14 @@ Prices are US dollars per million tokens.
 | `reasoning` | `reasoning_per_mtok_usd` | — | Reasoning tokens, when they cost more than output. Only the difference from `output` is added. |
 | `long_prompt` |  | — | The prices of a request with a long prompt. See [Long prompts](#long-prompts). |
 
-A turn's cost is:
+A model call costs:
 
 ```text
 uncached input × input + cache reads × cache_read + cache writes × cache_write + output × output
   + reasoning tokens × (reasoning − output)    when reasoning is set
 ```
 
-Spend limits count in micro-dollars.
+Each call is priced on its own, and a turn costs what its calls add up to. Spend limits count in micro-dollars.
 
 ### Long prompts
 
@@ -228,8 +228,6 @@ Some models charge more for the whole request once its prompt passes a size. `lo
 `above_input_tokens`, `input` and `output` are required. The cache prices are optional and work as they do above.
 
 The prompt includes cached tokens. A `long_prompt` in your own catalog replaces the built-in one as a whole. An `input` price that differs from the built-in one drops the built-in `long_prompt` and `cache_write_1h`, so state yours if you have them.
-
-The `cost` of a finished turn, which adds up several requests, is an estimate at the normal prices. Spend limits and traces price each request on its own.
 
 Borril doesn't ask OpenAI for its 12-hour cache lifetime. If you set it in `extra_body`, also set `cache_write` to 2.5 times the `input` price, which is what OpenAI charges for it. Otherwise spend limits count those writes at half their cost.
 

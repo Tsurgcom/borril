@@ -498,6 +498,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     KernelEvent::CancelRequested { reason }
                 }
                 14 if pending_commit_turn.is_some() => KernelEvent::TurnCommitted {
+                    cost: TurnCost::default(),
                     turn_id: pending_commit_turn.take().unwrap(),
                     now_ms,
                 },

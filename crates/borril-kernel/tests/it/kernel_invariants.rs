@@ -2259,6 +2259,7 @@ fn regression_c1_cancel_during_persisting_suspension_never_resurrects() {
     step(
         &mut s,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: "t1".into(),
             now_ms: 5,
         },
@@ -2719,6 +2720,7 @@ fn regression_h1_tree_budget_resets_per_root_turn() {
         step(
             &mut s,
             KernelEvent::TurnCommitted {
+                cost: TurnCost::default(),
                 turn_id: format!("t{t}"),
                 now_ms: (t as u64 + 1) * 100,
             },
@@ -2879,6 +2881,7 @@ fn regression_h4_host_truth_baseline_advances_no_duplicate_diffs() {
         step(
             &mut s,
             KernelEvent::TurnCommitted {
+                cost: TurnCost::default(),
                 turn_id: format!("t{t}"),
                 now_ms: 1,
             },
@@ -3858,6 +3861,7 @@ fn complete_turn(state: &mut InstanceState, turn_id: &str, answer: &str) -> Vec<
     step(
         state,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: turn_id.into(),
             now_ms: 10,
         },
@@ -3988,6 +3992,7 @@ fn invariant_15b_a_turn_during_background_compaction_runs_uncompacted_and_applie
     let e = step(
         &mut s,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: "t3".into(),
             now_ms: 20,
         },
@@ -4237,6 +4242,7 @@ fn invariant_16b_small_child_failed_disabled_and_background_commits_do_not_arm()
     let e = step(
         &mut failed,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: "t3".into(),
             now_ms: 20,
         },
@@ -4355,6 +4361,7 @@ fn invariant_16e_a_turn_during_an_idle_compaction_runs_uncompacted_and_applies_i
     let e = step(
         &mut s,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: "t3".into(),
             now_ms: 20,
         },
@@ -4544,7 +4551,14 @@ fn finish_turn(state: &mut InstanceState, request_id: u64, now_ms: u64) {
             .iter()
             .any(|e| matches!(e, Effect::CommitTurn { .. }))
     );
-    step(state, KernelEvent::TurnCommitted { turn_id, now_ms });
+    step(
+        state,
+        KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
+            turn_id,
+            now_ms,
+        },
+    );
 }
 
 #[test]
@@ -6385,6 +6399,7 @@ fn invariant_19c_a_notice_in_a_running_turn_reaches_its_next_model_call_as_a_sys
     let e = step(
         &mut s,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: "t1".into(),
             now_ms: 3_000,
         },
@@ -6471,6 +6486,7 @@ fn invariant_19e_notebook_diff_respects_epoch_boundary_tool_order_and_size_cap()
     step(
         &mut s,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: "t1".into(),
             now_ms: 300,
         },
@@ -6654,6 +6670,7 @@ fn run_turn(
     step(
         state,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: turn_id.into(),
             now_ms,
         },
@@ -6915,6 +6932,7 @@ fn idle_time_runs_from_the_last_reply_when_a_turn_ends_without_one() {
         step(
             &mut state,
             KernelEvent::TurnCommitted {
+                cost: TurnCost::default(),
                 turn_id: "t2".into(),
                 now_ms: MONDAY_9AM + 600_000,
             },
@@ -7932,6 +7950,7 @@ fn a_refused_message_fails_its_turn_without_a_model_call_or_a_history_entry() {
     step(
         &mut state,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: "t1".into(),
             now_ms: 2_000,
         },

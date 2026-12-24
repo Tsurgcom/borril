@@ -1,4 +1,4 @@
-use crate::budget::ExecutionTreeBudget;
+use crate::budget::{ExecutionTreeBudget, TurnCost};
 use crate::frame::{FrameEntryKind, FrameLog};
 use crate::guardrails::GuardrailState;
 use crate::permissions::{JudgeDecision, PermissionSettings};
@@ -309,6 +309,9 @@ pub struct SuspendedSnapshot {
     pub time_used_ms: u64,
     #[serde(default)]
     pub tree_spent_microdollars: u64,
+    /// What the turn cost so far. Absent in snapshots stored before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<TurnCost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeDecision>,
 }
@@ -321,7 +324,7 @@ impl SuspendedSnapshot {
         resume_point: ResumePoint,
         batch_slots: Vec<ToolCallSlot>,
         pending_steers: Vec<SteerMessage>,
-        tree_spent_microdollars: u64,
+        budget: &ExecutionTreeBudget,
     ) -> Self {
         Self {
             turn_id: turn.turn_id.clone(),
@@ -345,7 +348,8 @@ impl SuspendedSnapshot {
             stream_gen: turn.stream_gen,
             pending_steers,
             time_used_ms: turn.time_used_ms(),
-            tree_spent_microdollars,
+            tree_spent_microdollars: budget.spent_microdollars(),
+            cost: Some(budget.cost()),
             judge: None,
         }
     }
@@ -827,7 +831,9 @@ impl InstanceState {
     }
 
     pub fn reset_turn_budget(&mut self) {
-        if !self.is_child_subagent {
+        if self.is_child_subagent {
+            self.tree_budget.reset_cost();
+        } else {
             self.tree_budget.reset();
         }
     }

@@ -46,6 +46,7 @@ async fn run_turn(store: &PostgresStore, fence: u64, n: u64, baseline: &Value) {
                 output: json!({"text": "ok"}),
                 usage: TokenUsage::default(),
             },
+            &borril_kernel::TurnCost::default(),
             &profile,
             Some(&profile),
             LEASE_MS,

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
     InstanceId, Limit, ModelRef, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage,
-    ToolReceipt, TrustLevel, TurnOutcome,
+    ToolReceipt, TrustLevel, TurnCost, TurnOutcome,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -842,6 +842,7 @@ async fn reconcile_queued_tool_intents(
         events.push(HostEvent::TurnFinished {
             turn_id,
             outcome: interrupted_tool_outcome(),
+            cost: None,
         });
     }
     if events.is_empty() {
@@ -991,7 +992,11 @@ async fn reconcile_claimed_mailbox_rows(
             )
             .await
             .map_err(map_pg_err)?;
-            let ev = HostEvent::TurnFinished { turn_id, outcome };
+            let ev = HostEvent::TurnFinished {
+                turn_id,
+                outcome,
+                cost: None,
+            };
             insert_outbox_events(tx, id_str, next_event_seq, &[ev], now_ms).await?;
         } else {
             tx.execute(
@@ -1826,6 +1831,7 @@ impl BorrilStore for PostgresStore {
         expected_fence: u64,
         turn_id: &str,
         outcome: &TurnOutcome,
+        cost: &TurnCost,
         core_profile: &CoreProfile,
         core_profile_baseline: Option<&CoreProfile>,
         lease_ms: u64,
@@ -1843,6 +1849,7 @@ impl BorrilStore for PostgresStore {
         let ev = HostEvent::TurnFinished {
             turn_id: turn_id.to_string(),
             outcome: outcome.clone(),
+            cost: Some(*cost),
         };
         insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms).await?;
         record_subagent_outcome(&tx, &id_str, outcome, now_ms).await?;
@@ -2691,11 +2698,11 @@ impl BorrilStore for PostgresStore {
         if row.get::<_, &str>(0) != "suspended" {
             return Ok(false);
         }
-        let (turn_id, usage) = row
+        let (turn_id, usage, cost) = row
             .get::<_, Option<&str>>(1)
             .and_then(|raw| serde_json::from_str::<SuspendedSnapshot>(raw).ok())
-            .map(|s| (s.turn_id, s.usage))
-            .unwrap_or_else(|| (String::new(), TokenUsage::default()));
+            .map(|s| (s.turn_id, s.usage, s.cost))
+            .unwrap_or_else(|| (String::new(), TokenUsage::default(), None));
         tx.execute(
             "UPDATE mailbox SET status = 'failed'
              WHERE instance_id = $1 AND status = 'claimed' AND ($2 = '' OR turn_id = $2)",
@@ -2711,6 +2718,7 @@ impl BorrilStore for PostgresStore {
                 detail: detail.to_string(),
                 usage,
             },
+            cost,
         };
         insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms).await?;
         tx.execute(

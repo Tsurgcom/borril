@@ -240,13 +240,13 @@ pub(crate) fn proactive_event_for_host_event(
             turn_id: turn_id.clone(),
             interaction: interaction.clone(),
         }),
-        HostEvent::TurnFinished { turn_id, outcome } if is_proactive_turn(turn_id) => {
-            Some(ProactiveEvent::TurnFinished {
-                instance_id,
-                turn_id: turn_id.clone(),
-                outcome: outcome.clone(),
-            })
-        }
+        HostEvent::TurnFinished {
+            turn_id, outcome, ..
+        } if is_proactive_turn(turn_id) => Some(ProactiveEvent::TurnFinished {
+            instance_id,
+            turn_id: turn_id.clone(),
+            outcome: outcome.clone(),
+        }),
         _ => None,
     }
 }
@@ -433,7 +433,10 @@ impl RuntimeInner {
                 let Some((template_id, key)) = entry.record.instance_id.split_once(':') else {
                     continue;
                 };
-                if let HostEvent::TurnFinished { turn_id, outcome } = entry.record.event {
+                if let HostEvent::TurnFinished {
+                    turn_id, outcome, ..
+                } = entry.record.event
+                {
                     self.publish_proactive(ProactiveEvent::TurnFinished {
                         instance_id: InstanceId::new(template_id, key),
                         turn_id,

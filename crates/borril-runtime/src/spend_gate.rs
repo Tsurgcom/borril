@@ -1,4 +1,4 @@
-use borril_kernel::{CallPrice, ExecutionTreeBudget, SpendLimit, SpendReservation};
+use borril_kernel::{CallPrice, ExecutionTreeBudget, SpendLimit, SpendReservation, TurnCost};
 use borril_providers::{CacheRetention, PricingRegistry, ProviderRequestOverrides};
 use std::sync::Arc;
 use std::time::Duration;
@@ -140,8 +140,16 @@ impl HeldSpend {
         self.max_output_tokens
     }
 
-    pub(crate) fn settle(mut self, actual_microdollars: u64) {
+    /// Adds what a call that broke off is known to have used to the turn's cost. The limits
+    /// still count its whole reservation, since it may have been billed for more.
+    pub(crate) fn broke_off(self, cost: impl Into<TurnCost>) {
+        self.budget.add_cost_for(self.generation, &cost.into());
+    }
+
+    pub(crate) fn settle(mut self, cost: impl Into<TurnCost>) {
         self.settled = true;
+        let cost = cost.into();
+        let actual_microdollars = cost.total_microdollars;
         if actual_microdollars > self.reserved && self.reserved > 0 {
             tracing::warn!(
                 reserved = self.reserved,
@@ -151,10 +159,11 @@ impl HeldSpend {
         }
         self.budget
             .settle_for(self.generation, self.reserved, actual_microdollars);
+        self.budget.add_cost_for(self.generation, &cost);
     }
 
     pub(crate) fn release(self) {
-        self.settle(0);
+        self.settle(TurnCost::default());
     }
 }
 

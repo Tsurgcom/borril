@@ -86,7 +86,9 @@ async fn finished_turns(rt: &BorrilRuntime, id: &InstanceId) -> Vec<(String, Tur
         .unwrap()
         .into_iter()
         .filter_map(|record| match record.event {
-            HostEvent::TurnFinished { turn_id, outcome } => Some((turn_id, outcome)),
+            HostEvent::TurnFinished {
+                turn_id, outcome, ..
+            } => Some((turn_id, outcome)),
             _ => None,
         })
         .collect()

@@ -10,7 +10,7 @@ use crate::time::now_epoch_ms;
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
-    ConcurrencyClass, ModelRef, SpendLimit, ToolExecutionOutcome, ToolSpec, TrustLevel,
+    ConcurrencyClass, ModelRef, SpendLimit, ToolExecutionOutcome, ToolSpec, TrustLevel, TurnCost,
 };
 use borril_providers::{CacheRetention, ModelProvider, NativeSearchRequest, SearchSource};
 use serde::{Deserialize, Serialize};
@@ -307,9 +307,8 @@ impl ToolHandler for WebSearchHandler {
             Ok(found) => {
                 let tokens = pricing.calculate(&model.provider, &model.model, &found.usage);
                 let fee = u64::from(found.searches) * NATIVE_SEARCH_MICRODOLLARS;
-                let cost = u64::try_from(tokens.cost_microdollars)
-                    .unwrap_or(0)
-                    .saturating_add(fee);
+                let mut cost = TurnCost::from(tokens);
+                cost.total_microdollars = cost.total_microdollars.saturating_add(fee);
                 held.settle(cost);
                 let trace = TraceRecord {
                     latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -329,7 +328,7 @@ impl ToolHandler for WebSearchHandler {
                         model.provider.clone(),
                         model.model.clone(),
                         &found.usage,
-                        i64::try_from(cost).unwrap_or(i64::MAX),
+                        i64::try_from(cost.total_microdollars).unwrap_or(i64::MAX),
                     )
                 };
                 if let Err(err) = rt.store.append_instance_trace(&trace).await {

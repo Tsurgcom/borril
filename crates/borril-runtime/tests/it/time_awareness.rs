@@ -605,6 +605,7 @@ impl BorrilStore for CountingStore {
         expected_fence: u64,
         turn_id: &str,
         outcome: &TurnOutcome,
+        cost: &borril_kernel::TurnCost,
         core_profile: &CoreProfile,
         core_profile_baseline: Option<&CoreProfile>,
         lease_ms: u64,
@@ -616,6 +617,7 @@ impl BorrilStore for CountingStore {
                 expected_fence,
                 turn_id,
                 outcome,
+                cost,
                 core_profile,
                 core_profile_baseline,
                 lease_ms,
@@ -1450,9 +1452,9 @@ async fn a_redelivered_turn_continues_its_time_budget() {
         .unwrap()
         .into_iter()
         .find_map(|r| match r.event {
-            HostEvent::TurnFinished { turn_id, outcome } if turn_id == "turn_crashed" => {
-                Some(outcome)
-            }
+            HostEvent::TurnFinished {
+                turn_id, outcome, ..
+            } if turn_id == "turn_crashed" => Some(outcome),
             _ => None,
         })
         .unwrap();

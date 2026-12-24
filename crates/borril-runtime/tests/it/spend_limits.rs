@@ -1064,6 +1064,23 @@ fn a_turn_redelivered_after_a_crash_keeps_what_it_spent() {
             first.contains(borril_kernel::WRAP_UP_NOTICE),
             "the $1.40 spent before the crash still counts: {first}"
         );
+        let mut finished = None;
+        for _ in 0..500 {
+            finished = rt
+                .events_since(&id, 0, 1_000)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|record| match record.event {
+                    borril_kernel::HostEvent::TurnFinished { cost, .. } => cost,
+                    _ => None,
+                });
+            if finished.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(finished.unwrap().total_microdollars, 1_400_110);
         rt.shutdown().await;
     });
     let _ = std::fs::remove_file(&path);

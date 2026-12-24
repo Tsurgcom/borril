@@ -1,4 +1,4 @@
-use crate::budget::SpendLimit;
+use crate::budget::{SpendLimit, TurnCost};
 use crate::frame::{ContextEditReplacement, FrameEntry, ProjectedRequest, PruneCandidate};
 use crate::permissions::{JudgeDecision, JudgeRequest};
 use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
@@ -183,6 +183,10 @@ pub enum HostEvent {
     TurnFinished {
         turn_id: String,
         outcome: TurnOutcome,
+        /// What the turn cost, its subagents included. Absent in events stored before it was
+        /// recorded, and when a crashed turn is given up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<TurnCost>,
     },
     ProactiveCheckFailed {
         check_id: String,
@@ -309,6 +313,7 @@ pub enum KernelEvent {
     },
     TurnCommitted {
         turn_id: String,
+        cost: TurnCost,
         now_ms: u64,
     },
     FenceLost {

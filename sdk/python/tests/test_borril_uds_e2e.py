@@ -15,7 +15,9 @@ from borril import (
     ContentPart,
     GateContext,
     GateResult,
+    LongPromptPricing,
     ModelPolicy,
+    ModelPricing,
     ModelRef,
     Permission,
     Port,
@@ -185,6 +187,22 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
                     api_key="sk-ant-mock",
                 )
             )
+            borril.add_pricing(
+                "claude-sonnet-4-5",
+                ModelPricing(
+                    input_per_mtok_usd=3.0,
+                    cached_read_per_mtok_usd=0.3,
+                    cache_write_per_mtok_usd=3.75,
+                    output_per_mtok_usd=15.0,
+                    long_prompt=LongPromptPricing(
+                        above_input_tokens=170,
+                        input_per_mtok_usd=300.0,
+                        cached_read_per_mtok_usd=30.0,
+                        cache_write_per_mtok_usd=375.0,
+                        output_per_mtok_usd=1500.0,
+                    ),
+                ),
+            )
             borril.add_skill(
                 Skill(
                     name="socratic_ladder",
@@ -268,7 +286,10 @@ class TestBorrilPythonSdkE2E(unittest.IsolatedAsyncioTestCase):
 
                 self.assertIsNotNone(events[-1].cost)
                 self.assertTrue(events[-1].cost["pricing_known"])
-                self.assertGreater(events[-1].cost["total_usd"], 0.0)
+                calls = [e.cost["total_usd"] for e in events if e.type == "model.usage"]
+                self.assertEqual(len(calls), 3)
+                self.assertGreater(calls[1], 10 * calls[0])
+                self.assertAlmostEqual(events[-1].cost["total_usd"], sum(calls), 9)
                 self.assertEqual(tool_calls_seen, [("2*x", "x+x")])
                 self.assertEqual(gate_attempts, [1, 2])
 

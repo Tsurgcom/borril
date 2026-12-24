@@ -1,4 +1,4 @@
-use crate::budget::{BudgetReservation, SpendLimit, TreeRole};
+use crate::budget::{BudgetReservation, SpendLimit, TreeRole, TurnCost};
 use crate::dialog::JUDGE_INTERACTION_KIND;
 use crate::dialog::TOOL_APPROVAL_KIND;
 use crate::events::{
@@ -61,6 +61,10 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         } => {
             if !state.is_child_subagent {
                 state.tree_budget.seed_spent(turn_spent_before_microdollars);
+                state.tree_budget.seed_cost(TurnCost {
+                    total_microdollars: turn_spent_before_microdollars,
+                    ..TurnCost::default()
+                });
             }
             handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms, epoch)
         }
@@ -161,9 +165,11 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             generation,
             verdict,
         } => handle_port_gate_result(state, turn_id, generation, verdict),
-        KernelEvent::TurnCommitted { turn_id, now_ms } => {
-            handle_turn_committed(state, turn_id, now_ms)
-        }
+        KernelEvent::TurnCommitted {
+            turn_id,
+            cost,
+            now_ms,
+        } => handle_turn_committed(state, turn_id, cost, now_ms),
         KernelEvent::ContextPruned {
             edits,
             thinking_floor_seq,
@@ -223,6 +229,13 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
                 snapshot.tree_spent_microdollars = snapshot
                     .tree_spent_microdollars
                     .max(state.tree_budget.spent_microdollars());
+                let cost = state.tree_budget.cost();
+                if snapshot
+                    .cost
+                    .is_none_or(|c| c.total_microdollars <= cost.total_microdollars)
+                {
+                    snapshot.cost = Some(cost);
+                }
             }
             handle_judge_verdict(state, interaction_id, decision, usage, now_ms)
         }
@@ -3345,7 +3358,7 @@ fn try_settle_tool_batch(state: &mut InstanceState, batch_id: u64) -> Vec<Effect
             resume_point,
             batch_slots,
             pending_steers,
-            state.tree_budget.spent_microdollars(),
+            &state.tree_budget,
         );
         turn.activity_generation += 1;
         turn.phase = TurnPhase::PersistingSuspension {
@@ -3923,9 +3936,7 @@ fn resume_suspended(
         state.pending_steers.push_front(steer);
     }
 
-    state
-        .tree_budget
-        .seed_spent(snapshot.tree_spent_microdollars);
+    seed_tree_budget(state, &snapshot);
     let mut turn = TurnState::from_snapshot(&snapshot);
     turn.start_clock(now_ms);
     turn.earlier_receipts = std::mem::take(&mut state.suspended_receipts);
@@ -5028,6 +5039,17 @@ fn handle_backoff_elapsed(
     advance_from_preparing(state)
 }
 
+fn seed_tree_budget(state: &InstanceState, snapshot: &SuspendedSnapshot) {
+    let spent = snapshot.tree_spent_microdollars;
+    state.tree_budget.seed_spent(spent);
+    state
+        .tree_budget
+        .seed_cost(snapshot.cost.unwrap_or(TurnCost {
+            total_microdollars: spent,
+            ..TurnCost::default()
+        }));
+}
+
 fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -> Vec<Effect> {
     let Some(snapshot) = state.suspended.take() else {
         return Vec::new();
@@ -5036,9 +5058,7 @@ fn cancel_suspended_turn(state: &mut InstanceState, detail: impl Into<String>) -
     state.idle_since_ms = None;
 
     let turn_id = snapshot.turn_id.clone();
-    state
-        .tree_budget
-        .seed_spent(snapshot.tree_spent_microdollars);
+    seed_tree_budget(state, &snapshot);
     state.active_turn = Some(TurnState::from_snapshot(&snapshot));
     state.pending_steers = snapshot.pending_steers.into_iter().collect();
 
@@ -5221,7 +5241,12 @@ fn handle_cancel(state: &mut InstanceState, reason: CancelReason) -> Vec<Effect>
     effects
 }
 
-fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64) -> Vec<Effect> {
+fn handle_turn_committed(
+    state: &mut InstanceState,
+    turn_id: String,
+    cost: TurnCost,
+    now_ms: u64,
+) -> Vec<Effect> {
     let (outcome, using_fallback, port_id) = match state.active_turn.as_ref() {
         Some(t) if t.turn_id == turn_id => match &t.phase {
             TurnPhase::CommittingTurn { outcome } => {
@@ -5250,6 +5275,7 @@ fn handle_turn_committed(state: &mut InstanceState, turn_id: String, now_ms: u64
     effects.push(Effect::EmitHostEvent(HostEvent::TurnFinished {
         turn_id,
         outcome,
+        cost: Some(cost),
     }));
     if state
         .background_compaction

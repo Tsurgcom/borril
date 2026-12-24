@@ -819,6 +819,7 @@ async fn p0_4_subscriber_lag_emits_gap_and_delivers_terminal_via_outbox() {
                     output: json!("recovered"),
                     usage: TokenUsage::default(),
                 },
+                cost: None,
             }],
             None,
             60_000,
@@ -982,6 +983,7 @@ async fn subscription_catches_new_outbox_records_without_a_turn_pump() {
             output: json!("committed autonomously"),
             usage: TokenUsage::default(),
         },
+        cost: None,
     };
     store
         .append_frame_fenced(

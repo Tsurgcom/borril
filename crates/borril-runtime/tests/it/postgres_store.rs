@@ -73,6 +73,7 @@ fn finished(turn_id: &str) -> HostEvent {
             output: json!({"text": "ok"}),
             usage: TokenUsage::default(),
         },
+        cost: None,
     }
 }
 

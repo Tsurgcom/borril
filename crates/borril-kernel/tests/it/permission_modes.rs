@@ -912,6 +912,7 @@ fn the_judge_sees_only_what_the_host_sent_as_the_users_request() {
     step(
         &mut state,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id,
             now_ms: 1_500,
         },

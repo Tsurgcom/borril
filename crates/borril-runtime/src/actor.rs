@@ -628,7 +628,9 @@ pub(crate) fn turn_observer(
         if let Some(proactive) = proactive_event_for_host_event(&instance_id, event) {
             rt.publish_proactive(proactive);
         }
-        if let HostEvent::TurnFinished { turn_id, outcome } = event
+        if let HostEvent::TurnFinished {
+            turn_id, outcome, ..
+        } = event
             && let Some(retry) =
                 crate::schedules::retry_for_failed_turn(turn_id, outcome, now_epoch_ms())
         {
@@ -3150,6 +3152,7 @@ impl<'a> ActorDriver<'a> {
                 ..
             } => {
                 let now = now_epoch_ms();
+                let cost = state.tree_budget.cost();
                 let turn_port_id = state
                     .active_turn
                     .as_ref()
@@ -3166,6 +3169,7 @@ impl<'a> ActorDriver<'a> {
                         fence,
                         &turn_id,
                         &outcome,
+                        &cost,
                         &state.core_profile,
                         state.core_profile_baseline.as_ref(),
                         self.handles.lease_ms,
@@ -3205,6 +3209,7 @@ impl<'a> ActorDriver<'a> {
                         run_after_turn_hook(self.handles, &state.id, &turn_id, &outcome).await;
                         KernelEvent::TurnCommitted {
                             turn_id,
+                            cost,
                             now_ms: now,
                         }
                     }
@@ -4878,7 +4883,11 @@ async fn fail_turn_on_store_error(
     cleanup.remove_now().await;
     sync_live_turn(state, &handles.live_turn, None);
     let ending = match (stored, turn_id) {
-        (Ok(Some(outcome)), Some(turn_id)) => Some(HostEvent::TurnFinished { turn_id, outcome }),
+        (Ok(Some((outcome, cost))), Some(turn_id)) => Some(HostEvent::TurnFinished {
+            turn_id,
+            outcome,
+            cost: Some(cost),
+        }),
         (Err(_), Some(turn_id)) => stored_ending(handles, &state.id, &turn_id).await,
         _ => None,
     };
@@ -4888,14 +4897,15 @@ async fn fail_turn_on_store_error(
     true
 }
 
-/// Ends the running turn as failed in the store, and returns the outcome once it is there.
+/// Ends the running turn as failed in the store, and returns its outcome and cost once they
+/// are there.
 ///
 /// A turn whose end can't be stored has not ended: crash recovery decides what becomes of it.
 async fn store_failed_turn(
     state: &mut InstanceState,
     handles: &ActorHandles,
     detail: &str,
-) -> Result<Option<TurnOutcome>, StoreError> {
+) -> Result<Option<(TurnOutcome, TurnCost)>, StoreError> {
     let Some(turn) = state.active_turn.take() else {
         return Ok(None);
     };
@@ -4904,12 +4914,14 @@ async fn store_failed_turn(
         detail: detail.to_string(),
         usage: turn.usage,
     };
+    let cost = state.tree_budget.cost();
     retry_store_op(|| {
         handles.store.commit_turn_fenced(
             &state.id,
             state.fence,
             &turn.turn_id,
             &outcome,
+            &cost,
             &state.core_profile,
             state.core_profile_baseline.as_ref(),
             handles.lease_ms,
@@ -4925,7 +4937,7 @@ async fn store_failed_turn(
             "could not store the end of a failed turn; recovery decides what becomes of it"
         );
     })?;
-    Ok(Some(outcome))
+    Ok(Some((outcome, cost)))
 }
 
 /// The event that ended or suspended a turn, when that is the last thing stored about it.
@@ -4997,11 +5009,15 @@ async fn fail_turn_on_fatal_error(
         sync_live_turn(state, &handles.live_turn, None);
         return true;
     };
-    if let Some((turn_id, outcome)) = turn_id.zip(stored) {
+    if let Some((turn_id, (outcome, cost))) = turn_id.zip(stored) {
         run_after_turn_hook(handles, &state.id, &turn_id, &outcome).await;
         handles
             .events
-            .emit_host(HostEvent::TurnFinished { turn_id, outcome });
+            .emit_host(HostEvent::TurnFinished {
+                turn_id,
+                outcome,
+                cost: Some(cost),
+            });
         exec.active_mailbox_row = None;
         exec.turn_started_ms = None;
         state.mark_idle(now_epoch_ms());
@@ -5698,7 +5714,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 biased;
                 () = cancel.cancelled() => {
                     drop(stream);
-                    interrupted.record(&usage, "Cancelled");
+                    interrupted.record(&usage, "Cancelled", held);
                     session.reset_continuation("cancelled").await;
                     *session_slot.lock().await = Some(session);
                     return;
@@ -5715,7 +5731,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         drop(stream);
                         session.reset_continuation("runaway_repetition").await;
                         *session_slot.lock().await = Some(session);
-                        interrupted.record(&usage, "RunawayRepetition");
+                        interrupted.record(&usage, "RunawayRepetition", held);
                         report_interrupted_usage(&internal_tx, request_id, usage).await;
                         telemetry.emit(GenAiSpan {
                             provider_name: Some(provider_id.clone()),
@@ -6030,7 +6046,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     if !matches!(err, ProviderError::AuthFatal { .. }) {
                         *session_slot.lock().await = Some(session);
                     }
-                    interrupted.record(&usage, "ProviderError");
+                    interrupted.record(&usage, "ProviderError", held);
                     report_interrupted_usage(&internal_tx, request_id, usage).await;
                     let _ = internal_tx
                         .send(KernelEvent::ModelFailed {
@@ -6050,7 +6066,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             let detail = "model stream closed before Completed event".to_string();
             session.reset_continuation("premature_eof").await;
             *session_slot.lock().await = Some(session);
-            interrupted.record(&usage, "PrematureEof");
+            interrupted.record(&usage, "PrematureEof", held);
             report_interrupted_usage(&internal_tx, request_id, usage).await;
             telemetry.emit(GenAiSpan {
                 provider_name: Some(provider_id.clone()),
@@ -6132,7 +6148,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         }
 
         let cost = pricing.calculate(&provider_id, &model_name, &usage);
-        held.settle(u64::try_from(cost.cost_microdollars).unwrap_or(0));
+        held.settle(cost);
         if let Some(ref bus) = events {
             bus.emit_agent_event(AgentEvent::Usage {
                 turn_id: turn_id.clone(),
@@ -6281,13 +6297,14 @@ struct InterruptedCallTrace {
 }
 
 impl InterruptedCallTrace {
-    fn record(&self, usage: &TokenUsage, outcome: &str) {
+    fn record(&self, usage: &TokenUsage, outcome: &str, held: crate::spend_gate::HeldSpend) {
         if *usage == TokenUsage::default() {
             return;
         }
         let cost = self
             .pricing
             .calculate(&self.provider_id, &self.model_name, usage);
+        held.broke_off(cost);
         let record = TraceRecord {
             step_index: self.step_index,
             latency_ms: self.started.elapsed().as_millis() as u64,
@@ -6683,7 +6700,7 @@ async fn spawn_background_review(
     let user_requests = borril_kernel::host_requests(state);
     let parent_requests = borril_kernel::parent_requests(state);
     let judge_gate = crate::spend_gate::SpendGate {
-        budget: state.tree_budget.clone(),
+        budget: fresh_turn_tree_budget(&state.template),
         pricing: handles.pricing.clone(),
         limit: SpendLimit::Cap,
     };

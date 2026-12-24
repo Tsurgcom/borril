@@ -1,7 +1,7 @@
 use borril_kernel::state::ContextUsage;
 use borril_kernel::{
     CompactionReason, HeadMoveReport, HostEvent, JudgeDecision, PendingInteraction, PermissionMode,
-    TokenUsage, TurnOutcome,
+    TokenUsage, TurnCost, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -287,6 +287,10 @@ pub enum AgentEvent {
     TurnFinished {
         turn_id: String,
         outcome: TurnOutcome,
+        /// What the turn cost, its subagents included. Absent for turns that ended before it was
+        /// recorded and for a crashed turn that was given up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<TurnCost>,
     },
     Gap {
         missed: u64,
@@ -438,9 +442,14 @@ impl AgentEvent {
                 turn_id: turn_id.clone(),
                 interaction: interaction.clone(),
             }),
-            HostEvent::TurnFinished { turn_id, outcome } => Some(Self::TurnFinished {
+            HostEvent::TurnFinished {
+                turn_id,
+                outcome,
+                cost,
+            } => Some(Self::TurnFinished {
                 turn_id: turn_id.clone(),
                 outcome: outcome.clone(),
+                cost: *cost,
             }),
             HostEvent::TurnsUndone(report) => Some(Self::TurnsUndone {
                 report: report.clone(),

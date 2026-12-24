@@ -45,6 +45,7 @@ mod store_outage;
 mod suspended_turns;
 mod time_awareness;
 mod tool_bridge;
+mod turn_cost;
 mod turn_integrity;
 mod undo_redo;
 mod web_search;

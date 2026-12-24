@@ -1,5 +1,5 @@
 use crate::catalog::ModelCatalog;
-use borril_kernel::TokenUsage;
+use borril_kernel::{TokenUsage, TurnCost};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
@@ -192,6 +192,39 @@ pub struct CostBreakdown {
     pub pricing_known: bool,
 }
 
+impl From<CostBreakdown> for TurnCost {
+    fn from(cost: CostBreakdown) -> Self {
+        let nanos = |usd: f64| (usd * 1e9).round().max(0.0) as u64;
+        Self {
+            total_microdollars: u64::try_from(cost.cost_microdollars).unwrap_or(0),
+            input_nanodollars: nanos(cost.input_usd),
+            cached_read_nanodollars: nanos(cost.cached_read_usd),
+            cache_write_nanodollars: nanos(cost.cache_write_usd),
+            output_nanodollars: nanos(cost.output_usd),
+            reasoning_nanodollars: nanos(cost.reasoning_usd),
+            cache_savings_nanodollars: nanos(cost.cache_savings_usd),
+            pricing_known: cost.pricing_known,
+        }
+    }
+}
+
+impl From<TurnCost> for CostBreakdown {
+    fn from(cost: TurnCost) -> Self {
+        let usd = |nanos: u64| nanos as f64 / 1e9;
+        Self {
+            input_usd: usd(cost.input_nanodollars),
+            cached_read_usd: usd(cost.cached_read_nanodollars),
+            cache_write_usd: usd(cost.cache_write_nanodollars),
+            output_usd: usd(cost.output_nanodollars),
+            reasoning_usd: usd(cost.reasoning_nanodollars),
+            total_usd: cost.total_microdollars as f64 / 1e6,
+            cache_savings_usd: usd(cost.cache_savings_nanodollars),
+            cost_microdollars: i64::try_from(cost.total_microdollars).unwrap_or(i64::MAX),
+            pricing_known: cost.pricing_known,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PricingEntry {
     pub model_pattern: String,
@@ -288,20 +321,6 @@ impl PricingRegistry {
     pub fn calculate(&self, provider_id: &str, model: &str, usage: &TokenUsage) -> CostBreakdown {
         match self.lookup(provider_id, model) {
             Some(pricing) => pricing.calculate(usage),
-            None => CostBreakdown::default(),
-        }
-    }
-
-    /// Returns what several requests cost from the sum of their usage. The sum doesn't say
-    /// which of them had a long prompt, so all count at the normal price.
-    pub fn calculate_sum(
-        &self,
-        provider_id: &str,
-        model: &str,
-        usage: &TokenUsage,
-    ) -> CostBreakdown {
-        match self.lookup(provider_id, model) {
-            Some(pricing) => pricing.for_prompt(0).cost(usage),
             None => CostBreakdown::default(),
         }
     }
@@ -486,8 +505,6 @@ mod tests {
             14_000 + 200_000 + 20_000,
             "a model with one price keeps it"
         );
-        let sum = reg.calculate_sum("anthropic", "claude-haiku-5-5", &longer);
-        assert_eq!(sum.cost_microdollars, 700 + 5_000 + 500);
     }
 
     #[test]

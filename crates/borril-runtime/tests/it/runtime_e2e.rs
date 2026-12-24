@@ -1642,6 +1642,7 @@ async fn e2e_sqlite_additive_migration_from_v01_schema_and_lossless_event_subscr
             output: json!("Hello world!"),
             usage: TokenUsage::default(),
         },
+        cost: None,
     });
 
     let mut deltas = String::new();

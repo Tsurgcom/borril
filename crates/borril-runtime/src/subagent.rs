@@ -1745,7 +1745,8 @@ impl ChildLoop {
         facts
     }
 
-    fn new(rt: Arc<RuntimeInner>, run: ChildRun, progress: Progress) -> Self {
+    fn new(rt: Arc<RuntimeInner>, mut run: ChildRun, progress: Progress) -> Self {
+        run.driver.tree_budget = Arc::new(ExecutionTreeBudget::for_child(run.driver.tree_budget));
         let (internal_tx, internal_rx) = mpsc::channel::<KernelEvent>(64);
         let config = rt.config_snapshot();
         let speculative_cancel = run.driver.cancel.child_token();
@@ -2603,12 +2604,14 @@ impl ChildLoop {
                     ..
                 } => {
                     let now = now_epoch_ms();
+                    let cost = state.tree_budget.cost();
                     let res = retry_store_op(|| {
                         self.rt.store.commit_turn_fenced(
                             &self.instance_id,
                             fence,
                             &turn_id,
                             &outcome,
+                            &cost,
                             &state.core_profile,
                             state.core_profile_baseline.as_ref(),
                             lease_ms,
@@ -2638,6 +2641,7 @@ impl ChildLoop {
                             .await;
                             KernelEvent::TurnCommitted {
                                 turn_id,
+                                cost,
                                 now_ms: now,
                             }
                         }

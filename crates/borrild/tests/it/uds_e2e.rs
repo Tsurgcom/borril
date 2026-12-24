@@ -848,7 +848,14 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
                 "input_per_mtok_usd": 3.0,
                 "cached_read_per_mtok_usd": 0.30,
                 "cache_write_per_mtok_usd": 3.75,
-                "output_per_mtok_usd": 15.0
+                "output_per_mtok_usd": 15.0,
+                "long_prompt": {
+                    "above_input_tokens": 1_500,
+                    "input_per_mtok_usd": 30.0,
+                    "cached_read_per_mtok_usd": 3.0,
+                    "cache_write_per_mtok_usd": 37.5,
+                    "output_per_mtok_usd": 150.0
+                }
             }
         }),
         &mut h_notes,
@@ -929,6 +936,7 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
     let turn_id = disp["turn_id"].as_str().unwrap().to_string();
 
     let mut final_cost: Option<Value> = None;
+    let mut call_costs: Vec<i64> = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match read_frame(&mut h_reader).await.unwrap() {
@@ -951,6 +959,9 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
                     .await
                     .unwrap();
                 }
+                WireFrame::Notification { method, params } if method == "model.usage" => {
+                    call_costs.push(params["cost"]["cost_microdollars"].as_i64().unwrap());
+                }
                 WireFrame::Notification { method, params } if method == "turn.completed" => {
                     assert_eq!(params["turn_id"], turn_id);
                     final_cost = Some(params["cost"].clone());
@@ -967,6 +978,25 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
     assert_eq!(cost["pricing_known"], true);
     assert!(cost["total_usd"].as_f64().unwrap() > 0.0);
     assert!(cost["cache_savings_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(call_costs, [2_340, 46_800]);
+    assert_eq!(cost["cost_microdollars"], 49_140, "{cost}");
+    let page = send_rpc(
+        &mut o_writer,
+        &mut o_reader,
+        20,
+        "instance.events_since",
+        json!({ "instance_id": "tutor:obs_test", "after_seq": 0 }),
+        &mut o_notes,
+    )
+    .await
+    .unwrap();
+    let stored = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|e| e["event"].get("TurnFinished"))
+        .expect("the turn's ending is stored");
+    assert_eq!(stored["cost"]["total_microdollars"], 49_140, "{stored}");
 
     let stats = send_rpc(
         &mut o_writer,

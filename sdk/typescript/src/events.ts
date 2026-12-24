@@ -681,7 +681,7 @@ export class TurnCompleted extends PositionedEvent {
   readonly output: unknown;
   /** Tokens the turn used. */
   readonly usage: Usage;
-  /** What the turn cost. */
+  /** What the turn cost, its subagents included. */
   readonly cost: Cost;
   /**
    * Whether the turn ran out of its spending, step or time limit, so Borril ended it with a short
@@ -906,7 +906,7 @@ export class TurnReply {
   readonly output: unknown;
   /** Tokens the turn used. */
   readonly usage: Usage;
-  /** What the turn cost. */
+  /** What the turn cost, its subagents included. */
   readonly cost: Cost;
   /** The turn. */
   readonly turnId: string;

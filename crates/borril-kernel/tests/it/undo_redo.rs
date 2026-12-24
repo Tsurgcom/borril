@@ -182,6 +182,7 @@ fn commit(log: &mut Log, s: &mut InstanceState, turn_id: &str, effects: &[Effect
     log.step(
         s,
         KernelEvent::TurnCommitted {
+            cost: TurnCost::default(),
             turn_id: turn_id.into(),
             now_ms: 0,
         },
