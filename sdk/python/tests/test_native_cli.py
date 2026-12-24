@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import time
 import unittest
@@ -2250,6 +2251,7 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         await term.expect("Choose a model provider")
         term.send("\r")
         await term.expect("API key for anthropic")
+        self.assertFalse(termios.tcgetattr(term.fd)[3] & termios.ECHO)
         term.send("sk-mock-first-run-0123456789\r")
         await term.expect("(login name)")
         term.send("hello\r")

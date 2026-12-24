@@ -17,6 +17,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Storing a memory (`vault_insert`, `vaultInsert`, `vault.insert`) under an ID that another user's memory has is an error. It used to delete the other user's memory. The same ID for the same user still replaces the entry.
 - On SQLite, replacing a memory removes its old words from the search index. They stayed there even after the user was deleted. The first start after the upgrade rebuilds the index once.
 - TypeScript: two agents on one client whose tools share a name but are different instances of a class are refused, as in Python. All calls ran on the instance registered last, so one customer's agent could read with another's. Give the tools different names.
+- `borril connect`, `/connect` and the first run hide a provider key from the moment they ask for it. A key pasted at once could show on the screen and be lost.
 
 ### Added
 

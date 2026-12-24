@@ -79,10 +79,10 @@ pub fn read_secret(prompt: &str) -> std::io::Result<String> {
         return read_plain_line();
     }
     let mut err = std::io::stderr();
-    write!(err, "{prompt}")?;
-    err.flush()?;
     crossterm::terminal::enable_raw_mode()?;
-    let result = read_masked();
+    let result = write!(err, "{prompt}")
+        .and_then(|()| err.flush())
+        .and_then(|()| read_masked());
     let _ = crossterm::terminal::disable_raw_mode();
     writeln!(err)?;
     result
