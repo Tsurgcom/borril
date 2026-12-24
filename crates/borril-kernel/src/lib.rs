@@ -3,6 +3,7 @@ pub mod details;
 pub mod dialog;
 pub mod events;
 pub mod frame;
+mod git_read;
 pub mod guardrails;
 pub mod limit;
 pub mod permissions;

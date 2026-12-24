@@ -1,3 +1,4 @@
+use crate::git_read::config_reads;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const INTERPRETERS: &[&str] = &[
@@ -2017,26 +2018,7 @@ fn git_ok(args: &[String], sandboxed: bool) -> bool {
                 || matches!(rest[0].as_str(), "show" | "get-url")
         }
         "stash" => matches!(rest.first().map(String::as_str), Some("list" | "show")),
-        "config" => {
-            rest.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l" | "--get-urlmatch"
-                )
-            }) && !rest.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "--add"
-                        | "--unset"
-                        | "--unset-all"
-                        | "--replace-all"
-                        | "--rename-section"
-                        | "--remove-section"
-                        | "--edit"
-                        | "-e"
-                )
-            })
-        }
+        "config" => config_reads(rest),
         "reflog" => rest
             .first()
             .is_none_or(|a| a == "show" || a.starts_with('-')),
@@ -2645,6 +2627,50 @@ mod tests {
         ] {
             let found = class(command, sandboxed);
             assert!(!found.safe, "{command} (sandboxed={sandboxed}): {found:?}");
+        }
+    }
+
+    #[test]
+    fn git_config_is_safe_only_in_its_reading_forms() {
+        for command in [
+            "git config --comment --list core.fsmonitor ./evil.sh",
+            "git config set --comment --list core.fsmonitor ./evil.sh",
+            "git config core.fsmonitor --list",
+            "git config core.fsmonitor -l",
+            "git config core.fsmonitor --get",
+            "git config --global core.pager --get-all",
+            "git config --type --list core.pager evil",
+            "git config --default --get core.pager evil",
+            "git config --list --unset core.pager",
+            "git config --list --unset-al core.pager",
+            "git config --get user.name --list --add",
+            "git config --get --list",
+            "git config --list core.pager evil",
+            "git config --get",
+            "git config --file secrets.ini --list",
+            "git config -f secrets.ini --list",
+            "git config --blob HEAD:x --list",
+            "git config --edit --list",
+            "git config -le",
+        ] {
+            assert!(!class(command, true).safe, "{command}");
+        }
+        for command in [
+            "git config --get user.name",
+            "git config --get user.name '^A'",
+            "git config --global --get user.name",
+            "git config --get-all remote.origin.fetch",
+            "git config --get-regexp '^alias'",
+            "git config --type=bool --get core.bare",
+            "git config --type bool --get core.bare",
+            "git config --default=main --get init.defaultBranch",
+            "git config --list",
+            "git config -l",
+            "git config -lz",
+            "git config --local --list --show-origin",
+            "git --no-pager config --list",
+        ] {
+            assert!(class(command, false).safe, "{command}");
         }
     }
 
