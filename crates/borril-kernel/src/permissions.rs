@@ -1,8 +1,8 @@
 use crate::rules::{
     PermissionRule, RuleScope, RuleSubject, RuleVerdict, ScopedRule, evaluate_rules,
-    outside_root_asks,
+    outside_root_asks, restricts,
 };
-use crate::shell::{ShellClass, ShellPolicy, classify_shell};
+use crate::shell::{ShellClass, ShellPolicy, check_shell};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -157,6 +157,15 @@ impl PermissionSettings {
     /// Classifies a call of a shell tool whose rule subject carries a [`ShellPolicy`], or
     /// returns `None` for any other call.
     pub fn shell_class(&self, tool_name: &str, args: &Value) -> Option<(ShellClass, ShellPolicy)> {
+        let (class, _, policy) = self.shell_check(tool_name, args)?;
+        Some((class, policy.clone()))
+    }
+
+    fn shell_check(
+        &self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Option<(ShellClass, bool, &ShellPolicy)> {
         let Some(RuleSubject::Command {
             arg,
             shell: Some(policy),
@@ -165,10 +174,8 @@ impl PermissionSettings {
             return None;
         };
         let command = args.get(arg).and_then(Value::as_str).unwrap_or("");
-        Some((
-            classify_shell(command, policy, self.home.as_deref()),
-            policy.clone(),
-        ))
+        let (class, complete) = check_shell(command, policy, self.home.as_deref());
+        Some((class, complete, policy))
     }
 
     fn developer_allows(&self, tool_name: &str, args: &Value) -> bool {
@@ -322,11 +329,12 @@ pub fn decide(
     if let RuleVerdict::Deny(rule) = verdict {
         return Decision::Deny(rule);
     }
-    let shell = settings.shell_class(tool_name, args);
+    let shell = settings.shell_check(tool_name, args);
     let mut read_asks = false;
-    if let Some((class, policy)) = &shell
+    if let Some((class, complete, policy)) = &shell
         && let Some(read_tool) = &policy.read_tool
     {
+        read_asks = !complete && restricts(&settings.rules, read_tool);
         for path in &class.reads {
             match evaluate_rules(
                 &settings.rules,
@@ -372,7 +380,7 @@ pub fn decide(
     }
     let floored = shell
         .as_ref()
-        .is_some_and(|(class, _)| class.floor.is_some());
+        .is_some_and(|(class, ..)| class.floor.is_some());
     if floored
         && settings.effective_mode() != PermissionMode::AllowAll
         && !settings.developer_allows(tool_name, args)
@@ -385,7 +393,7 @@ pub fn decide(
         RuleVerdict::None | RuleVerdict::Deny(_) => {}
     }
     let policy = settings.tool(tool_name);
-    if policy != Permission::Ask && shell.as_ref().is_some_and(|(class, _)| class.safe) {
+    if policy != Permission::Ask && shell.as_ref().is_some_and(|(class, ..)| class.safe) {
         return Decision::Run;
     }
     if outside_root_asks(

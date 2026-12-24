@@ -26,7 +26,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 ### Changed
 
 - `cd src; cat ../README.md` asks, because the `cd` may fail. `cd src && cat ../README.md` still runs. `git config --file` and `--blob` ask too, because they can print a file your read rules protect.
-- A shell command over 64 KiB, or with more than 64 directory changes, always asks, and a rule such as `bash(cat *)` doesn't allow it.
+- A shell command over 64 KiB, or with more than 64 directory changes or very deep nesting, asks except in `allow_all` or where your rules allow the whole tool, and a rule such as `bash(cat *)` doesn't allow it. If part of a command couldn't be checked and you have a deny or ask rule for shell commands or file reads, it asks in every mode. The coding plugin refuses such a command when it has secret paths and nobody approved it.
 - `borril` refuses a Python file that leaves its agent running, and says so. Start the agent under `if __name__ == "__main__":`.
 - Rust: `BorrilStore` has a new method, `suspended_turn_id`, with a default body. A store of your own compiles unchanged; implement the method there to get the first fix below.
 - provider-soup keeps your providers' keys in the operating system's keychain, and in a file only you can read when there is no keychain. The new version moves the keys you already saved when it starts. Update provider-soup to get this.

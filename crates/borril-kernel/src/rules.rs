@@ -393,8 +393,11 @@ pub fn evaluate_rules(
                 }
             }
             if !vouched || !complete || command.len() > MAX_COMMAND {
+                let unread = !complete && restricts(rules, tool_name);
+                let asked = vouched && actions.contains(&Some(RuleAction::Ask));
                 return match first(&Subject::Bare) {
                     Some((RuleAction::Deny, rule)) => RuleVerdict::Deny(rule.clone()),
+                    _ if unread || asked => RuleVerdict::Ask,
                     Some((RuleAction::Allow, _)) => RuleVerdict::Allow,
                     Some((RuleAction::Ask, _)) => RuleVerdict::Ask,
                     None if actions.iter().any(Option::is_some) => RuleVerdict::Ask,
@@ -412,6 +415,12 @@ pub fn evaluate_rules(
             }
         }
     }
+}
+
+pub(crate) fn restricts(rules: &[ScopedRule], tool_name: &str) -> bool {
+    rules.iter().any(|scoped| {
+        scoped.rule.action != RuleAction::Allow && glob_match(&scoped.rule.tool, tool_name, false)
+    })
 }
 
 /// Returns whether a call's path lies outside the root its tool declares, and whether that

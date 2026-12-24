@@ -672,8 +672,9 @@ impl CodingPlugin {
     /// person first, whatever the mode and the rules. `write`, `edit`, `edit_lines`,
     /// `multi_edit` and `multi_edit_lines` refuse to put `***` where a masked value was. A `bash` command that names
     /// such a file to a program that prints or copies it is refused unless a person approved
-    /// it, because what a program prints from a file can't be masked reliably. Whether such a
-    /// file may be read at all is up to the permission rules.
+    /// it, because what a program prints from a file can't be masked reliably. So is a command
+    /// too long or too deeply nested to search for such a file. Whether such a file may be read
+    /// at all is up to the permission rules.
     pub fn secret_path(mut self, pattern: impl Into<String>) -> Self {
         self.secrets.push(pattern.into());
         self
@@ -1549,7 +1550,14 @@ impl Plugin for CodingPlugin {
                 let rules = rules.clone();
                 let subject = subject.clone();
                 async move {
-                    let reads = s.reads(&args.command);
+                    let (reads, complete) = s.all_reads(&args.command);
+                    if !complete && !rules.is_empty() && !cx.approved_by_person {
+                        return Err(ToolError::model(
+                            "Not run: the command is too long or too deeply nested, or changes \
+                             directory too often, so it can't be searched for files that hold \
+                             secrets. Split it into simpler commands.",
+                        ));
+                    }
                     let linked = guarded(&p, &cx, "read", subject.clone());
                     let (refused, shown, found) = spawn_blocking_tool(move || {
                         let reads: Vec<String> =

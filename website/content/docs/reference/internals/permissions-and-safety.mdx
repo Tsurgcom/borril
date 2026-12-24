@@ -204,6 +204,8 @@ This includes a file named in an option, such as `date -f`, `--files0-from`, `di
 
 A path with glob characters, such as `cat .en?`, meets every deny or ask rule that one of its expansions could match.
 
+When the check stops before the end of a command, because of its nesting, its directory changes or the work it takes, the command could read any file. It then asks in every mode if the read tool has a deny or ask rule. The same holds for the shell tool's own deny and ask rules.
+
 ## Credentials
 
 ### Credential masking

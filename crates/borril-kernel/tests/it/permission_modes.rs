@@ -1223,6 +1223,239 @@ fn a_tool_the_agent_does_not_have_is_never_reviewed_and_goes_to_the_runtime_to_f
     }
 }
 
+fn ruled_shell(rules: &[&str]) -> PermissionSettings {
+    let root = "/home/me/work/of/2026/proj";
+    PermissionSettings {
+        judge_available: true,
+        rules: rules
+            .iter()
+            .map(|r| ScopedRule {
+                scope: RuleScope::Developer,
+                rule: r.parse().unwrap(),
+            })
+            .collect(),
+        subjects: [
+            (
+                "bash".to_string(),
+                RuleSubject::Command {
+                    arg: "command".into(),
+                    shell: Some(ShellPolicy {
+                        root: root.into(),
+                        read_tool: Some("read".into()),
+                        sandboxed: true,
+                        guarded: Vec::new(),
+                    }),
+                },
+            ),
+            (
+                "read".to_string(),
+                RuleSubject::Path {
+                    arg: "path".into(),
+                    root: root.into(),
+                    write: false,
+                    ask_outside_root: false,
+                },
+            ),
+        ]
+        .into(),
+        home: Some("/home/me".into()),
+        plan_safe: ["bash".to_string()].into(),
+        ..Default::default()
+    }
+}
+
+const MODES: [PermissionMode; 4] = [
+    PermissionMode::Ask,
+    PermissionMode::Auto,
+    PermissionMode::AllowAll,
+    PermissionMode::Plan,
+];
+
+fn in_mode(settings: &PermissionSettings, mode: PermissionMode, command: &str) -> Decision {
+    let settings = PermissionSettings {
+        mode,
+        ..settings.clone()
+    };
+    decide(
+        &settings,
+        "bash",
+        &json!({ "command": command }),
+        true,
+        false,
+    )
+}
+
+fn large_shell_commands() -> Vec<(&'static str, String, &'static str)> {
+    let nested = |wrapper: &str, times: usize, inner: &str| {
+        (0..times).fold(inner.to_string(), |inner, _| {
+            format!("{wrapper}'{}'", inner.replace('\'', "'\\''"))
+        })
+    };
+    let publish = "bash(npm publish *)=deny";
+    let env = "read(**/.env*)=deny";
+    let keys = "read(keys/**)=deny";
+    let padding = format!("eval eval eval eval echo $x {}", "a ".repeat(25_000));
+    let folders = "cd a; cd b; cd c; cd d; cd e; cd f; cd g;";
+    vec![
+        (
+            "work, for the deny rules but not the floor",
+            format!("find . -exec find . -exec {padding}; bash -c 'npm publish x'"),
+            publish,
+        ),
+        ("work, for the reads", format!("{padding}; cat .env"), env),
+        (
+            "nesting, in a long command",
+            format!(
+                "echo {}; {}",
+                "a".repeat(70_000),
+                nested("bash -c ", 7, "npm publish x")
+            ),
+            publish,
+        ),
+        (
+            "number of reads",
+            format!(
+                "cd a; cat {} .env",
+                (0..9_000).map(|i| format!("f{i} ")).collect::<String>()
+            ),
+            env,
+        ),
+        (
+            "nesting, for the deny rules",
+            nested("bash -c ", 7, "npm publish x"),
+            publish,
+        ),
+        (
+            "nesting, for the reads",
+            nested("eval ", 7, "cat .env"),
+            env,
+        ),
+        (
+            "nesting, for a directory change",
+            format!("{}; cat k", nested("eval ", 7, "cd keys")),
+            keys,
+        ),
+        (
+            "number of directory changes",
+            format!("{}cd keys && cat k", "cd a && cd .. && ".repeat(40)),
+            keys,
+        ),
+        (
+            "number of directories",
+            format!("{folders} cd ~/work/of/2026/proj/keys; cat k"),
+            keys,
+        ),
+        (
+            "length of a directory",
+            format!("cd {} && cat k", "a/".repeat(2_500)),
+            "read(a/a/a/**)=deny",
+        ),
+        (
+            "length of a path",
+            format!("cat {}.env", "./".repeat(2_500)),
+            env,
+        ),
+        (
+            "length of a pattern",
+            format!("cat .en[{}]", "v".repeat(5_000)),
+            env,
+        ),
+        (
+            "turns of a loop",
+            "for i in 1 2 3 4 5 6 7 8; do cd ..; done; cat secrets/k".into(),
+            "read(/secrets/**)=deny",
+        ),
+    ]
+}
+
+#[test]
+fn a_shell_command_past_a_limit_never_runs_unasked_beside_a_deny_rule() {
+    let ran = |limit: &str, command: &str, deny: &str| -> Vec<String> {
+        let mut ran = Vec::new();
+        let mut rule_sets = vec![vec!["bash=allow", deny]];
+        if command.len() < 40_000 {
+            rule_sets.push(vec![deny]);
+        }
+        for rules in rule_sets {
+            let mut settings = ruled_shell(&rules);
+            settings.session_grants.insert("bash".into());
+            for mode in MODES {
+                let decision = in_mode(&settings, mode, command);
+                if !matches!(decision, Decision::Ask | Decision::Deny(_)) {
+                    ran.push(format!("{limit}, {rules:?}, {mode:?}: {decision:?}"));
+                }
+            }
+        }
+        ran
+    };
+    let commands = large_shell_commands();
+    let ran: Vec<String> = std::thread::scope(|scope| {
+        let checks: Vec<_> = commands
+            .iter()
+            .map(|(limit, command, deny)| scope.spawn(|| ran(limit, command, deny)))
+            .collect();
+        checks
+            .into_iter()
+            .flat_map(|check| check.join().unwrap())
+            .collect()
+    });
+    assert!(ran.is_empty(), "{}", ran.join("\n"));
+}
+
+#[test]
+fn a_person_can_still_approve_a_shell_command_past_a_limit() {
+    let settings = ruled_shell(&["bash(npm publish *)=deny", "read(**/.env*)=deny"]);
+    let args = json!({ "command": "for i in 1 2; do cd a; cat k; done" });
+    for (mode, expected) in [
+        (PermissionMode::Ask, Decision::RunApproved),
+        (PermissionMode::Auto, Decision::RunApproved),
+        (PermissionMode::AllowAll, Decision::RunApproved),
+        (PermissionMode::Plan, Decision::Run),
+    ] {
+        let settings = PermissionSettings {
+            mode,
+            ..settings.clone()
+        };
+        assert_eq!(
+            decide(&settings, "bash", &args, true, false),
+            Decision::Ask,
+            "{mode:?}"
+        );
+        assert_eq!(
+            decide(&settings, "bash", &args, true, true),
+            expected,
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_harmless_long_command_runs_where_the_whole_tool_is_allowed() {
+    let long = "echo a; ".repeat(10_000);
+    let deny = ["bash(npm publish *)=deny", "read(**/.env*)=deny"];
+    let settings = ruled_shell(&deny);
+    for (mode, expected) in [
+        (PermissionMode::Ask, Decision::Ask),
+        (PermissionMode::Auto, Decision::Ask),
+        (PermissionMode::AllowAll, Decision::RunApproved),
+        (PermissionMode::Plan, Decision::Run),
+    ] {
+        assert_eq!(in_mode(&settings, mode, &long), expected, "{mode:?}");
+    }
+    let settings = ruled_shell(&[deny[0], deny[1], "bash=allow"]);
+    for mode in MODES {
+        let decision = in_mode(&settings, mode, &long);
+        assert!(
+            matches!(decision, Decision::Run | Decision::RunApproved),
+            "{mode:?}: {decision:?}"
+        );
+    }
+    let settings = ruled_shell(&["bash(echo *)=ask", "bash=allow"]);
+    for mode in MODES {
+        assert_eq!(in_mode(&settings, mode, &long), Decision::Ask, "{mode:?}");
+    }
+}
+
 fn with_rules(state: &mut InstanceState, rules: &[&str]) {
     state.permissions.rules = rules
         .iter()

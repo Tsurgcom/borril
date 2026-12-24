@@ -702,6 +702,36 @@ async fn bash_refuses_to_hash_or_feed_a_secret_file_to_an_option() {
 }
 
 #[tokio::test]
+async fn bash_refuses_a_command_it_cannot_search_for_secret_files() {
+    let dir = TempDir::new();
+    dir.put("secrets/prod.conf", "correct-horse-battery-4242\n");
+    dir.put("README", "hi\n");
+    let command = |file: &str| json!({ "command": format!("{}cat {file}", "eval ".repeat(7)) });
+    let guarded = run(
+        CodingPlugin::new(dir.proj()).secret_path("secrets/**"),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", command("secrets/prod.conf"))]],
+    )
+    .await;
+    let refused = err(&guarded.requests, "c");
+    assert!(
+        refused.contains("can't be searched for files that hold secrets"),
+        "{refused}"
+    );
+    assert!(!refused.contains("correct-horse"), "{refused}");
+    let open = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", command("README"))]],
+    )
+    .await;
+    let output = ok(&open.requests, "c");
+    assert!(output.to_string().contains("hi"), "{output}");
+}
+
+#[tokio::test]
 async fn a_glob_in_a_bash_read_meets_deny_rules_and_the_secret_guard() {
     let dir = TempDir::new();
     dir.put(".env", "TOKEN_PLAIN=correct-horse-battery-4242\n");

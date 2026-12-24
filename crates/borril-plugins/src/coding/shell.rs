@@ -687,8 +687,12 @@ impl Shell {
     }
 
     pub(crate) fn reads(&self, command: &str) -> Vec<String> {
+        self.all_reads(command).0
+    }
+
+    pub(crate) fn all_reads(&self, command: &str) -> (Vec<String>, bool) {
         let home = super::paths::home().map(|h| h.display().to_string());
-        borril_kernel::classify_shell(command, &self.policy, home.as_deref()).reads
+        borril_kernel::shell_reads(command, &self.policy, home.as_deref())
     }
 
     async fn probe(&self, sandbox: &OsSandbox) -> Result<PathBuf, String> {

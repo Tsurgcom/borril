@@ -59,6 +59,8 @@ pub use secrets::{
     LineMasker, MASK, config_file, is_secret, mask_config_file, mask_file, mask_secret_config_file,
     mask_secret_file, mask_text, mask_value, secret_file_values, secret_name, secret_part,
 };
+#[doc(hidden)]
+pub use shell::shell_reads;
 pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
     BackgroundCompaction, HistorySnapshot, Hydration, InstanceState, LEGACY_TRUNCATED_ARGS_KEY,
