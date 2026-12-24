@@ -156,6 +156,8 @@ A shell tool may declare a `ShellPolicy`:
 
 `classify_shell` (`borril-kernel/src/shell.rs`) then parses each command into words, never matching text prefixes, and returns a `ShellClass`: `safe`, `floor` or `reads`.
 
+Relative paths are checked in every directory the command could be running in. After `cd src &&` that is `src` alone, because the next command runs only if the `cd` worked. After `cd src;`, `cd src ||`, `cd src |` or `cd src &` it is also the directory before the `cd`.
+
 ### `safe`
 
 Every part of the command is one of:
@@ -185,7 +187,7 @@ The patterns:
 
 - look through wrappers, `sh -c`, `env -S`, `flock -c`, `script -c`, `eval` and `find -exec`
 - match abbreviated long options, such as `git reset --ha`
-- follow `cd`, `pushd` and `popd`
+- follow `cd`, `pushd`, `popd` and `env -C`
 
 A relative path after a directory change they can't follow counts as outside the project.
 
