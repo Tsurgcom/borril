@@ -17,6 +17,15 @@ from borril.client import _SubscriberSlot, _WatchSlot
 from borril.types import BorrilEvent, BorrilRpcError
 
 
+def _delta(text: str, seq: int) -> BorrilEvent:
+    return BorrilEvent(
+        type="stream.delta",
+        instance_id="a:u",
+        turn_id="t1",
+        data={"text_delta": text, "stream_seq": seq},
+    )
+
+
 class TestReconnectState(unittest.IsolatedAsyncioTestCase):
     async def test_watch_only_client_attempts_reconnect(self) -> None:
         client = BorrilClient(auto_reconnect=True)
@@ -131,71 +140,103 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slot_a.subscription_id, "sub-1")
         self.assertEqual(slot_b.subscription_id, "sub-2")
 
-    async def test_a_snapshot_hides_no_text_streamed_after_a_reconnect(self) -> None:
+    async def test_a_reconnect_yields_a_fresh_snapshot_before_the_text_after_it(
+        self,
+    ) -> None:
         client = BorrilClient()
         client._writer = mock.Mock()
-        subscriptions = 0
-
-        def delta(text: str, seq: int) -> BorrilEvent:
-            return BorrilEvent(
-                type="stream.delta",
-                instance_id="a:u",
-                turn_id="t1",
-                data={"text_delta": text, "stream_seq": seq},
-            )
+        replies = [
+            {
+                "subscription_id": "sub-1",
+                "active_turn": {"turn_id": "t1", "text": "Hel", "stream_seq": 3},
+            },
+            {
+                "subscription_id": "sub-2",
+                "active_turn": {"turn_id": "t1", "text": "Hello, wo", "stream_seq": 2},
+            },
+        ]
+        sent: list[dict[str, Any]] = []
 
         async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
-            nonlocal subscriptions
             if method != "instance.subscribe":
                 return {}
-            subscriptions += 1
-            if subscriptions == 2:
+            sent.append(params)
+            if len(sent) == 2:
                 resumed = client._streams[params["stream_id"]]
-                client._enqueue_subscriber_event(resumed, delta("again", 1))
-                client._enqueue_subscriber_event(resumed, delta("later", 4))
-            return {
-                "subscription_id": "sub",
-                "active_turn": {"turn_id": "t1", "text": "Hel", "stream_seq": 3},
-            }
+                client._enqueue_subscriber_event(resumed, _delta("wo", 1))
+                client._enqueue_subscriber_event(resumed, _delta("rld", 4))
+            return replies[len(sent) - 1]
 
         client._rpc = fake_rpc  # type: ignore[method-assign]
-        stream = client.subscribe_stream("a:u", snapshot=True)
-        self.assertEqual((await stream.__anext__()).type, "instance.subscribed")
-        ((slot,),) = client._subscribers.values()
-        client._enqueue_subscriber_event(slot, delta("Hel", 3))
-        client._enqueue_subscriber_event(slot, delta("lo", 4))
-        self.assertEqual((await stream.__anext__()).text_delta, "lo")
-        await client._resubscribe()
-        self.assertEqual((await stream.__anext__()).text_delta, "again")
-        await stream.aclose()
+        for turn_id in (None, "t1", "t2"):
+            sent.clear()
+            stream = client.subscribe_stream("a:u", snapshot=True, turn_id=turn_id)
+            self.assertEqual((await stream.__anext__()).data, replies[0])
+            ((slot,),) = client._subscribers.values()
+            client._enqueue_subscriber_event(slot, _delta("Hel", 3))
+            await client._resubscribe()
+            again = await stream.__anext__()
+            self.assertEqual(again.type, "instance.subscribed")
+            self.assertEqual(again.turn_id, "t1")
+            self.assertEqual(again.data, replies[1])
+            if turn_id != "t2":
+                self.assertEqual((await stream.__anext__()).text_delta, "rld")
+            await stream.aclose()
 
-    async def test_text_queued_before_a_reconnect_is_not_shown_twice(self) -> None:
+    async def test_a_reconnect_during_a_turn_reports_a_gap(self) -> None:
         client = BorrilClient()
         client._writer = mock.Mock()
-
-        def delta(text: str, seq: int) -> BorrilEvent:
-            return BorrilEvent(
-                type="stream.delta",
-                instance_id="a:u",
-                turn_id="t1",
-                data={"text_delta": text, "stream_seq": seq},
-            )
+        running: Any = "t1"
 
         async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
-            return {
-                "subscription_id": "sub",
-                "active_turn": {"turn_id": "t1", "text": "Hel", "stream_seq": 3},
-            }
+            return {"subscription_id": "sub", "active_turn_id": running}
 
         client._rpc = fake_rpc  # type: ignore[method-assign]
-        stream = client.subscribe_stream("a:u", snapshot=True)
-        self.assertEqual((await stream.__anext__()).type, "instance.subscribed")
-        ((slot,),) = client._subscribers.values()
-        client._enqueue_subscriber_event(slot, delta("Hel", 3))
+
+        def slot(**options: Any) -> _SubscriberSlot:
+            made = _SubscriberSlot(queue=asyncio.Queue(), **options)
+            client._subscribe_slot("a:u", made)
+            return made
+
+        follows_all = slot()
+        follows_it = slot(turn_id="t1", until_terminal=True)
+        without_text = [slot(turn_id="t2"), slot(subscribe_deltas=False)]
         await client._resubscribe()
-        client._enqueue_subscriber_event(slot, delta("again", 1))
-        self.assertEqual((await stream.__anext__()).text_delta, "again")
-        await stream.aclose()
+        for hears in (follows_all, follows_it):
+            gap = hears.queue.get_nowait()
+            assert isinstance(gap, BorrilEvent)
+            self.assertEqual((gap.type, gap.turn_id), ("stream.gap", "t1"))
+            self.assertEqual(gap.data["kind"], "reconnected")
+        for other in without_text:
+            self.assertTrue(other.queue.empty())
+        running = None
+        await client._resubscribe()
+        self.assertTrue(follows_all.queue.empty())
+
+    async def test_events_of_a_failed_resubscribe_are_kept(self) -> None:
+        client = BorrilClient()
+        slot = _SubscriberSlot(queue=asyncio.Queue())
+        client._subscribe_slot("a:u", slot)
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            client._enqueue_subscriber_event(
+                slot,
+                BorrilEvent(
+                    type="turn.completed",
+                    instance_id="a:u",
+                    turn_id="t1",
+                    data={"event_seq": 4},
+                ),
+            )
+            raise ConnectionError("lost again")
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        with self.assertRaises(ConnectionError):
+            await client._resubscribe()
+        kept = slot.queue.get_nowait()
+        assert isinstance(kept, BorrilEvent)
+        self.assertEqual(kept.type, "turn.completed")
+        self.assertEqual(slot.after_seq, 4)
 
     async def test_an_edited_plugin_cannot_take_the_name_of_another_tool(self) -> None:
         source = (

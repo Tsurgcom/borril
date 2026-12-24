@@ -10,6 +10,7 @@ import {
   QueueReader,
   StreamClosed,
   SubscriberSlot,
+  snapshotEvent,
   WatchSlot,
 } from "./connection.ts";
 import type { Confirmation } from "./dialogs.ts";
@@ -1172,7 +1173,10 @@ export interface SubscribeStreamOptions extends Omit<SubscribeOptions, "streamId
   /**
    * First yield an `instance.subscribed` event whose `data` is the daemon's subscribe reply, with
    * `latest_seq`, `oldest_seq` and `active_turn`, as soon as the subscription is in place. Text
-   * deltas that `active_turn.text` already holds are not yielded again.
+   * deltas that `active_turn.text` already holds are not yielded again. After an automatic
+   * reconnect another `instance.subscribed` comes: replace the text you show with its
+   * `active_turn.text`. Without `snapshot`, a reconnect during a turn yields a `stream.gap` event
+   * whose `kind` is `reconnected` instead, because text written meanwhile is lost.
    */
   snapshot?: boolean;
 }
@@ -1745,6 +1749,17 @@ function subscription(raw: Wire): Subscription {
     activeTurn: isObject(active) ? runningTurn(active) : null,
     raw,
   };
+}
+
+function alreadyShown(event: BorrilEvent, snapshot: BorrilEvent): boolean {
+  const active = snapshot.data.active_turn;
+  const shownSeq = isObject(active) ? number(active, "stream_seq") : 0;
+  return (
+    shownSeq > 0 &&
+    event.type === "stream.delta" &&
+    event.turnId === snapshot.turnId &&
+    number(event.data, "stream_seq") <= shownSeq
+  );
 }
 
 function modelStatus(raw: Wire): ModelStatus {
@@ -2942,7 +2957,8 @@ export class BorrilClient extends BorrilConnection {
       subscribeDeltas: options.subscribeDeltas ?? true,
       untilTerminal,
     };
-    const slot = new SubscriberSlot({ ...filter, limit: this.streamQueueSize });
+    const snapshot = options.snapshot ?? false;
+    const slot = new SubscriberSlot({ ...filter, snapshot, limit: this.streamQueueSize });
     this._subscribeSlot(instanceId, slot);
     const waitsForTurns = turnId === null && !untilTerminal;
     const idleTimeoutMs =
@@ -2954,17 +2970,9 @@ export class BorrilClient extends BorrilConnection {
         throw error;
       });
       slot.subscriptionId ??= reply.subscriptionId;
-      let shownTurn = "";
-      let shownSeq = 0;
-      if (options.snapshot) {
-        shownTurn = reply.activeTurn?.turnId ?? "";
-        shownSeq = reply.activeTurn?.streamSeq ?? 0;
-        yield new BorrilEvent({
-          type: "instance.subscribed",
-          instanceId,
-          turnId: shownTurn,
-          data: { ...reply.raw },
-        });
+      let shown = snapshotEvent(instanceId, reply.raw);
+      if (snapshot) {
+        yield shown;
       }
       const events = this._consumeStream(slot, instanceId, {
         idleTimeoutMs,
@@ -2972,15 +2980,12 @@ export class BorrilClient extends BorrilConnection {
         signal: halt,
       });
       for await (const event of events) {
-        const alreadyShown =
-          shownSeq > 0 &&
-          (slot.resumedAt === null || slot.taken <= slot.resumedAt) &&
-          event.type === "stream.delta" &&
-          event.turnId === shownTurn &&
-          number(event.data, "stream_seq") <= shownSeq;
-        if (!alreadyShown) {
-          yield event;
+        if (event.type === "instance.subscribed") {
+          shown = event;
+        } else if (snapshot && alreadyShown(event, shown)) {
+          continue;
         }
+        yield event;
       }
     } finally {
       await this._teardownSlot(instanceId, slot);
@@ -3023,11 +3028,11 @@ export class BorrilClient extends BorrilConnection {
           }
           item = await this.#lateItem(slot, halt, options.idleTimeoutMs, error);
         }
-        slot.taken += 1;
         if (item instanceof StreamClosed) {
           throw item.error ?? new BorrilConnectionLost(options.closeMessage);
         }
-        if (slot.turnId && item.turnId && item.turnId !== slot.turnId) {
+        const otherTurn = slot.turnId && item.turnId && item.turnId !== slot.turnId;
+        if (otherTurn && item.type !== "instance.subscribed") {
           continue;
         }
         yield item;

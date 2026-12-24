@@ -97,7 +97,7 @@ A client reconnecting mid-turn doesn't replay missed token deltas; instead, it r
 
 ### Gaps
 
-If a subscriber falls behind, it receives a `Gap` event reporting how many events were dropped.
+If a subscriber falls behind, it receives a `Gap` event reporting how many events were dropped. <Language only="python typescript">It also gets one, with the kind `reconnected`, when the SDK reconnects to the daemon during a turn: text written meanwhile is lost, and the turn's outcome has all of it.</Language>
 
 <Language only="python typescript">
 

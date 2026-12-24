@@ -176,10 +176,9 @@ class _SubscriberSlot:
     after_seq: int = 0
     subscription_id: Optional[str] = None
     limit: int = 0
+    snapshot: bool = False
     dropped_ephemeral: int = 0
-    queued: int = 0
-    taken: int = 0
-    resumed_at: Optional[int] = None
+    held: Optional[list[BorrilEvent]] = None
     stream_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -192,6 +191,51 @@ class _WatchSlot:
 @dataclass(frozen=True)
 class _StreamClosed:
     error: Optional[BaseException] = None
+
+
+def _snapshot_event(instance_id: str, reply: dict[str, Any]) -> BorrilEvent:
+    active = reply.get("active_turn") or {}
+    return BorrilEvent(
+        type="instance.subscribed",
+        instance_id=instance_id,
+        turn_id=str(active.get("turn_id") or ""),
+        data=dict(reply),
+    )
+
+
+def _already_shown(event: BorrilEvent, snapshot: BorrilEvent) -> bool:
+    active = snapshot.data.get("active_turn") or {}
+    shown_seq = int(active.get("stream_seq") or 0)
+    return (
+        shown_seq > 0
+        and event.type == "stream.delta"
+        and event.turn_id == snapshot.turn_id
+        and int(event.data.get("stream_seq") or 0) <= shown_seq
+    )
+
+
+def _reconnect_gap(
+    instance_id: str, slot: _SubscriberSlot, reply: dict[str, Any]
+) -> Optional[BorrilEvent]:
+    running = str(reply.get("active_turn_id") or "")
+    if (
+        not running
+        or not slot.subscribe_deltas
+        or (slot.turn_id and slot.turn_id != running)
+    ):
+        return None
+    return BorrilEvent(
+        type="stream.gap",
+        instance_id=instance_id,
+        turn_id=running,
+        data={
+            "instance_id": instance_id,
+            "turn_id": running,
+            "kind": "reconnected",
+            "skipped": 0,
+            "durable": False,
+        },
+    )
 
 
 def _default_socket_path() -> str:
@@ -1998,8 +2042,7 @@ class BorrilClient:
                 for slot in list(slots):
                     if slot.stream_id in self._awaited_streams:
                         continue
-                    if slot.resumed_at is None:
-                        slot.resumed_at = slot.queued
+                    slot.held = []
                     try:
                         reply = await self.subscribe(
                             inst_id,
@@ -2009,6 +2052,10 @@ class BorrilClient:
                             until_terminal=slot.until_terminal,
                             stream_id=slot.stream_id,
                         )
+                        if slot.snapshot:
+                            slot.queue.put_nowait(_snapshot_event(inst_id, reply))
+                        elif gap := _reconnect_gap(inst_id, slot, reply):
+                            slot.queue.put_nowait(gap)
                     except BorrilRpcError as exc:
                         if exc.code not in (CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE):
                             raise
@@ -2016,6 +2063,10 @@ class BorrilClient:
                         slot.subscription_id = None
                         slot.queue.put_nowait(_StreamClosed(error=exc))
                         continue
+                    finally:
+                        held, slot.held = slot.held, None
+                        for event in held:
+                            self._enqueue_subscriber_event(slot, event)
                     sub_id = reply.get("subscription_id")
                     if slot not in self._subscribers.get(inst_id, []):
                         if (
@@ -3586,7 +3637,11 @@ class BorrilClient:
                 the daemon's subscribe reply, with `latest_seq`, `oldest_seq`
                 and `active_turn`, as soon as the subscription is in place.
                 Text deltas that `active_turn.text` already holds are not
-                yielded again.
+                yielded again. After an automatic reconnect another
+                `instance.subscribed` comes: replace the text you show with
+                its `active_turn.text`. Without `snapshot`, a reconnect during
+                a turn yields a `stream.gap` event whose `kind` is
+                `reconnected` instead, because text written meanwhile is lost.
 
         Yields:
             Each event.
@@ -3605,6 +3660,7 @@ class BorrilClient:
             subscribe_deltas=subscribe_deltas,
             until_terminal=until_terminal,
             after_seq=after_seq,
+            snapshot=snapshot,
         )
         self._subscribe_slot(instance_id, slot)
         waits_for_turns = turn_id is None and not until_terminal
@@ -3625,31 +3681,18 @@ class BorrilClient:
             sub_id = res.get("subscription_id")
             if sub_id is not None and slot.subscription_id is None:
                 slot.subscription_id = str(sub_id)
-            shown_turn = ""
-            shown_seq = 0
+            shown = _snapshot_event(instance_id, res)
             if snapshot:
-                active = res.get("active_turn") or {}
-                shown_turn = str(active.get("turn_id") or "")
-                shown_seq = int(active.get("stream_seq") or 0)
-                yield BorrilEvent(
-                    type="instance.subscribed",
-                    instance_id=instance_id,
-                    turn_id=shown_turn,
-                    data=dict(res),
-                )
+                yield shown
             async for item in self._consume_stream(
                 slot,
                 instance_id,
                 idle_timeout=effective_timeout,
                 close_message="connection closed before stream completed",
             ):
-                if (
-                    shown_seq
-                    and (slot.resumed_at is None or slot.taken <= slot.resumed_at)
-                    and item.type == "stream.delta"
-                    and item.turn_id == shown_turn
-                    and int(item.data.get("stream_seq") or 0) <= shown_seq
-                ):
+                if item.type == "instance.subscribed":
+                    shown = item
+                elif snapshot and _already_shown(item, shown):
                     continue
                 yield item
         finally:
@@ -3667,12 +3710,16 @@ class BorrilClient:
             item = await self._next_stream_item(
                 slot.queue, instance_id, idle_timeout, slot.turn_id
             )
-            slot.taken += 1
             if isinstance(item, _StreamClosed):
                 if item.error is not None:
                     raise item.error
                 raise ConnectionError(close_message)
-            if slot.turn_id and item.turn_id and item.turn_id != slot.turn_id:
+            if (
+                slot.turn_id
+                and item.turn_id
+                and item.turn_id != slot.turn_id
+                and item.type != "instance.subscribed"
+            ):
                 continue
             yield item
             if slot.until_terminal and item.is_terminal:
@@ -5324,6 +5371,9 @@ class BorrilClient:
                 pass
 
     def _enqueue_subscriber_event(self, slot: _SubscriberSlot, ev: BorrilEvent) -> None:
+        if slot.held is not None:
+            slot.held.append(ev)
+            return
         q = slot.queue
         if ev.type == "stream.gap" and ev.data.get("kind") == "events":
             self._unsubscribe_slot(ev.instance_id, slot)
@@ -5364,10 +5414,8 @@ class BorrilClient:
                     },
                 )
             )
-            slot.queued += 1
             slot.dropped_ephemeral = 0
         q.put_nowait(ev)
-        slot.queued += 1
 
     def _fail_pending(self, exc: BaseException) -> None:
         if self._disconnect_event is not None:

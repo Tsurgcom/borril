@@ -372,6 +372,41 @@ describe("subscriptions after a reconnect", () => {
     assert.equal(kept.subscriptionId, "sub-kept");
   });
 
+  test("a reconnect during a turn reports a gap", async () => {
+    let running: string | null = "t1";
+    const { client } = stub(() => ({ subscription_id: "sub", active_turn_id: running }));
+    const followsAll = new SubscriberSlot();
+    const followsIt = new SubscriberSlot({ turnId: "t1", untilTerminal: true });
+    const others = [
+      new SubscriberSlot({ turnId: "t2" }),
+      new SubscriberSlot({ subscribeDeltas: false }),
+    ];
+    for (const slot of [followsAll, followsIt, ...others]) client._subscribeSlot(INSTANCE, slot);
+    await client._resubscribe();
+    for (const slot of [followsAll, followsIt]) {
+      const [gap] = drain(slot);
+      assert.ok(gap instanceof BorrilEvent);
+      assert.deepEqual([gap.type, gap.turnId], ["stream.gap", "t1"]);
+      assert.equal(gap.data.kind, "reconnected");
+    }
+    for (const slot of others) assert.deepEqual(drain(slot), []);
+    running = null;
+    await client._resubscribe();
+    assert.deepEqual(drain(followsAll), []);
+  });
+
+  test("events of a failed resubscribe are kept", async () => {
+    const slot = new SubscriberSlot();
+    const { client } = stub(() => {
+      client._enqueueSubscriberEvent(slot, event("turn.completed", { event_seq: 4 }));
+      throw new BorrilConnectionLost("lost again");
+    });
+    client._subscribeSlot(INSTANCE, slot);
+    await assert.rejects(client._resubscribe(), BorrilConnectionLost);
+    assert.deepEqual(drain(slot).map(typeOf), ["turn.completed"]);
+    assert.equal(slot.afterSeq, 4);
+  });
+
   test("other errors fail the attempt and keep the slot", async () => {
     const { client } = stub(() => {
       throw new BorrilRpcError(-32603, "internal", null);

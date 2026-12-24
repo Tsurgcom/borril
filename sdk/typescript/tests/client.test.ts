@@ -1771,48 +1771,46 @@ describe("streams", () => {
     harness.assertReleased();
   });
 
-  test("a snapshot hides no text streamed after a reconnect", async () => {
-    let subscriptions = 0;
-    const delta = (text: string, seq: number) =>
-      event("stream.delta", "t1", { text_delta: text, stream_seq: seq });
-    const harness = streaming({
-      "instance.subscribe": () => {
-        subscriptions += 1;
-        if (subscriptions === 2) harness.push(delta("again", 1));
-        const active = { turn_id: "t1", text: "Hel", stream_seq: 3 };
-        return { subscription_id: `sub_${subscriptions}`, active_turn: active };
-      },
+  for (const turnId of [null, "t1", "t2"]) {
+    test(`a reconnect yields a fresh snapshot before the text after it, of ${turnId ?? "any turn"}`, async () => {
+      const delta = (text: string, seq: number) =>
+        event("stream.delta", "t1", { text_delta: text, stream_seq: seq });
+      const replies = [
+        {
+          subscription_id: "sub_1",
+          active_turn: { turn_id: "t1", text: "Hel", stream_seq: 3 },
+        },
+        {
+          subscription_id: "sub_2",
+          active_turn: { turn_id: "t1", text: "Hello, wo", stream_seq: 2 },
+        },
+      ];
+      const enqueue = (...deltas: BorrilEvent[]) => {
+        const slot = harness.client._subscribers.get(ALICE)?.[0];
+        assert.ok(slot);
+        for (const item of deltas) harness.client._enqueueSubscriberEvent(slot, item);
+      };
+      let subscriptions = 0;
+      const harness = streaming({
+        "instance.subscribe": () => {
+          subscriptions += 1;
+          if (subscriptions === 2) enqueue(delta("wo", 1), delta("rld", 4));
+          return replies[subscriptions - 1] ?? {};
+        },
+      });
+      const events = harness.client.subscribeStream(ALICE, { snapshot: true, turnId });
+      assert.deepEqual((await events.next()).value?.data, replies[0]);
+      enqueue(delta("Hel", 3));
+      await harness.client._resubscribe();
+      const { value: again } = await events.next();
+      assert.equal(again?.type, "instance.subscribed");
+      assert.equal(again?.turnId, "t1");
+      assert.deepEqual(again?.data, replies[1]);
+      if (turnId !== "t2") assert.equal((await events.next()).value?.textDelta, "rld");
+      await events.return();
+      harness.assertReleased();
     });
-    const events = harness.client.subscribeStream(ALICE, { snapshot: true });
-    assert.equal((await events.next()).value?.type, "instance.subscribed");
-    harness.push(delta("Hel", 3), delta("lo", 4));
-    assert.equal((await events.next()).value?.textDelta, "lo");
-    await harness.client._resubscribe();
-    harness.push(event("turn.completed", "t1"));
-    assert.equal((await events.next()).value?.textDelta, "again");
-    await events.return();
-    harness.assertReleased();
-  });
-
-  test("text queued before a reconnect is not shown twice", async () => {
-    const delta = (text: string, seq: number) =>
-      event("stream.delta", "t1", { text_delta: text, stream_seq: seq });
-    const harness = streaming({
-      "instance.subscribe": () => ({
-        subscription_id: "sub",
-        active_turn: { turn_id: "t1", text: "Hel", stream_seq: 3 },
-      }),
-    });
-    const events = harness.client.subscribeStream(ALICE, { snapshot: true });
-    assert.equal((await events.next()).value?.type, "instance.subscribed");
-    const slot = harness.client._subscribers.get(ALICE)?.[0];
-    assert.ok(slot);
-    harness.client._enqueueSubscriberEvent(slot, delta("Hel", 3));
-    await harness.client._resubscribe();
-    harness.client._enqueueSubscriberEvent(slot, delta("again", 1));
-    assert.equal((await events.next()).value?.textDelta, "again");
-    await events.return();
-  });
+  }
 
   test("a closed connection ends streams with its error, and watches quietly", async () => {
     const harness = streaming();

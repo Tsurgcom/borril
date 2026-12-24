@@ -175,6 +175,7 @@ export async function chat(session: Session, text: string, signal?: AbortSignal)
 - The turn starts at the first read, or at `await session.stream(text).start()`. The stream ends after `turn_completed`, `turn_failed` or `suspended`; the last two do not throw.
 - Replace streamed text with the `text` of `turn_completed` at the end: a retried model call restarts text (`retrying` event, `streamGen` increases).
 - Leaving the loop early or aborting `signal` (client disconnect) cancels the turn. For turns that must finish unread, use `agent.client.dispatchStream(session.instanceId, "chat", text)` (closing it only stops reading) or `agent.client.dispatch(...)`.
+- To follow a session whatever started its turns: `agent.client.subscribeStream(session.instanceId, { afterSeq: cursor, snapshot: true })`. Each `instance.subscribed` event, the first one and one after every automatic reconnect, holds the running turn's text so far in `data.active_turn`: replace the text shown with it.
 - `await stream.steer(text)` adds a message to the running turn; `await stream.cancel()` cancels it. `new TerminalPrinter().handle(event)` renders a stream in a terminal.
 
 ## Approvals and resume

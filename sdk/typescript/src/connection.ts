@@ -1118,6 +1118,7 @@ export interface SubscriberSlotOptions {
   afterSeq?: number;
   subscriptionId?: string | null;
   limit?: number;
+  snapshot?: boolean;
   streamId?: string;
 }
 
@@ -1130,10 +1131,9 @@ export class SubscriberSlot {
   afterSeq: number;
   subscriptionId: string | null;
   limit: number;
+  readonly snapshot: boolean;
   droppedEphemeral = 0;
-  queued = 0;
-  taken = 0;
-  resumedAt: number | null = null;
+  held: BorrilEvent[] | null = null;
   readonly streamId: string;
 
   constructor(options: SubscriberSlotOptions = {}) {
@@ -1144,8 +1144,35 @@ export class SubscriberSlot {
     this.afterSeq = options.afterSeq ?? 0;
     this.subscriptionId = options.subscriptionId ?? null;
     this.limit = options.limit ?? 0;
+    this.snapshot = options.snapshot ?? false;
     this.streamId = options.streamId ?? randomUUID().replaceAll("-", "");
   }
+}
+
+/** @internal */
+export function snapshotEvent(instanceId: string, reply: Wire): BorrilEvent {
+  return new BorrilEvent({
+    type: "instance.subscribed",
+    instanceId,
+    turnId: text(object(reply.active_turn).turn_id),
+    data: { ...reply },
+  });
+}
+
+function reconnectGap(
+  instanceId: string,
+  slot: SubscriberSlot,
+  running: string | null,
+): BorrilEvent | null {
+  if (!running || !slot.subscribeDeltas || (slot.turnId && slot.turnId !== running)) return null;
+  const data = {
+    instance_id: instanceId,
+    turn_id: running,
+    kind: "reconnected",
+    skipped: 0,
+    durable: false,
+  };
+  return new BorrilEvent({ type: "stream.gap", instanceId, turnId: running, data });
 }
 
 /** @internal */
@@ -2034,7 +2061,11 @@ export abstract class BorrilConnection {
       untilTerminal?: boolean;
       streamId?: string | null;
     },
-  ): Promise<{ readonly subscriptionId: string | null }>;
+  ): Promise<{
+    readonly subscriptionId: string | null;
+    readonly activeTurnId: string | null;
+    readonly raw: Wire;
+  }>;
 
   /**
    * Cancels a subscription created by `subscribe`.
@@ -3446,7 +3477,7 @@ export abstract class BorrilConnection {
 
   async #resubscribeSlot(instanceId: string, slot: SubscriberSlot): Promise<void> {
     if (this.#awaitedStreams.has(slot.streamId)) return;
-    slot.resumedAt ??= slot.queued;
+    slot.held = [];
     let subscriptionId: string | null;
     try {
       const reply = await this.subscribe(instanceId, {
@@ -3457,6 +3488,10 @@ export abstract class BorrilConnection {
         streamId: slot.streamId,
       });
       subscriptionId = reply.subscriptionId ?? null;
+      const resumed = slot.snapshot
+        ? snapshotEvent(instanceId, reply.raw)
+        : reconnectGap(instanceId, slot, reply.activeTurnId);
+      if (resumed !== null) slot.queue.put(resumed);
     } catch (error) {
       const expired =
         error instanceof BorrilRpcError &&
@@ -3466,6 +3501,10 @@ export abstract class BorrilConnection {
       slot.subscriptionId = null;
       slot.queue.put(new StreamClosed(error));
       return;
+    } finally {
+      const { held } = slot;
+      slot.held = null;
+      for (const event of held ?? []) this._enqueueSubscriberEvent(slot, event);
     }
     if (this._subscribers.get(instanceId)?.includes(slot)) slot.subscriptionId = subscriptionId;
     else await this.#unsubscribeQuietly(subscriptionId);
@@ -3644,6 +3683,10 @@ export abstract class BorrilConnection {
 
   /** @internal */
   _enqueueSubscriberEvent(slot: SubscriberSlot, event: BorrilEvent): void {
+    if (slot.held !== null) {
+      slot.held.push(event);
+      return;
+    }
     if (event.type === "stream.gap" && event.data.kind === "events") {
       this._unsubscribeSlot(event.instanceId, slot);
       slot.subscriptionId = null;
@@ -3669,11 +3712,9 @@ export abstract class BorrilConnection {
         durable: false,
       };
       slot.queue.put(new BorrilEvent({ type: "stream.gap", instanceId, turnId, data }));
-      slot.queued += 1;
       slot.droppedEphemeral = 0;
     }
     slot.queue.put(event);
-    slot.queued += 1;
   }
 
   /** @internal */

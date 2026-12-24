@@ -341,7 +341,8 @@ class Gateway:
             cursor, whose data holds `active_turn`, the turn running now, when
             one is, then
             each event; durable ones carry `seq` and come in `seq` order, once
-            each.
+            each. When the gateway's own connection to the daemon was restored,
+            another `subscribed` event replaces the text shown so far.
 
         Raises:
             CursorInvalid: The cursor is past anything stored.

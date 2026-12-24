@@ -761,9 +761,12 @@ export class TurnFailed extends PositionedEvent {
 export class Gap extends PositionedEvent {
   /** Tells this event apart from the others. */
   readonly type = "gap";
-  /** Reason for the gap, as reported by the daemon. */
+  /**
+   * Reason for the gap, as reported by the daemon, or by the client: `client_queue_full`, or
+   * `reconnected` after an automatic reconnect during a turn.
+   */
   readonly kind: string;
-  /** Number of events that were skipped. */
+  /** Number of events that were skipped; `0` when it isn't known, as after a reconnect. */
   readonly skipped: number;
 
   /**

@@ -481,8 +481,11 @@ class Gap:
     """The client missed some events in the instance's stream.
 
     Attributes:
-        kind: Reason for the gap, as reported by the daemon.
-        skipped: Number of events that were skipped.
+        kind: Reason for the gap, as reported by the daemon, or by the client:
+            `client_queue_full`, or `reconnected` after an automatic reconnect
+            during a turn.
+        skipped: Number of events that were skipped; `0` when it isn't known,
+            as after a reconnect.
         turn_id: The turn, if the gap belongs to one.
     """
 

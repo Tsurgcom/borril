@@ -144,6 +144,7 @@ async def chat(session, text: str) -> None:
 - The stream ends after `TurnCompleted`, `TurnFailed` or `Suspended`. Unknown events arrive as `RawEvent`; ignore them.
 - Replace streamed text with `TurnCompleted.text` at the end: a retried model call restarts text (`Retrying` event, `TextDelta.stream_gen` increases).
 - Closing the stream (client disconnect) cancels the turn. For turns that must finish unread, use `agent.client.dispatch_stream(session.instance_id, "chat", text)` (closing it only stops reading) or `agent.client.dispatch(...)`.
+- To follow a session whatever started its turns: `agent.client.subscribe_stream(session.instance_id, after_seq=cursor, snapshot=True)`. Each `instance.subscribed` event, the first one and one after every automatic reconnect, holds the running turn's text so far in `data["active_turn"]`: replace the text shown with it.
 - `await stream.steer(text)` adds a message to the running turn; `await stream.cancel()` cancels it. `TerminalPrinter().handle(event)` renders a stream in a terminal.
 
 ## Approvals and resume

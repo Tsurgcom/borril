@@ -366,7 +366,7 @@ while let Some(event) = live.recv().await {
 <Language only="python typescript">
 
 - **Resume by cursor.** Send the page the sequence number of each stored event; live events such as text deltas have none. On reconnect, pass the last one back to replay what was missed, each event once and in order.
-- **Start with the snapshot.** The first event carries `active_turn`: the running turn, its tool call and the text written so far, or nothing when idle.
+- **Start with the snapshot.** The first event carries `active_turn`: the running turn, its tool call and the text written so far, or nothing when idle. When the client reconnects to the daemon by itself, another `instance.subscribed` comes: replace the text on the page with the one in it. Without <Language only="python">`snapshot=True`</Language><Language only="typescript">`snapshot: true`</Language>, a reconnect during a turn yields a `stream.gap` event instead.
 - **Handle a stale cursor.** It fails with a `BorrilRpcError` whose code is `CURSOR_INVALID_CODE`, or `CURSOR_EXPIRED_CODE` when its events are gone. Reload the page from history and start again from `0`.
 - **Back off on overload.** A connection with too many requests in flight fails with `OVERLOADED_CODE`. Retry after the `retry_after_ms` in the error's `data`, or raise `borrild --max-inflight-requests`.
 

@@ -43,6 +43,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - In a host pool, a call to a tool that only a stopped worker had fails with an error that says so, instead of going to a worker without the tool.
 - Text deltas no longer overtake the event sent just before them, such as a `stream.reset`.
 - A page that opens in the middle of a turn no longer sees the unchecked draft of a port that holds drafts back until a gate passes, text already in the history, or text that a retried model call replaces.
+- After an automatic reconnect during a turn, `subscribe_stream` / `subscribeStream` yields a new `instance.subscribed` with `snapshot`, and a `stream.gap` without it. Text written while disconnected used to be missing without a sign.
 
 ## [0.4.1] - 2026-12-24
 

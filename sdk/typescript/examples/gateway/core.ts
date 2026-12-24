@@ -309,7 +309,8 @@ export class Gateway {
    * First comes a `subscribed` event once the daemon has accepted the cursor,
    * whose data holds `active_turn`, the turn running now, when one is. Then
    * comes each event; durable ones carry `seq` and come in `seq` order, once
-   * each.
+   * each. When the gateway's own connection to the daemon was restored, another
+   * `subscribed` event replaces the text shown so far.
    *
    * @param principal The authenticated user.
    * @param cursor The last durable position the caller has seen.
