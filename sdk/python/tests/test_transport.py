@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from unittest import mock
 
+from test_borril_uds_e2e import BORRILD_BIN
+
 from borril import BorrilClient, BorrilConnectionLost, ToolResult
 from borril.types import BorrilEvent
 from borril.wire import MAX_FRAME_BYTES, FrameReader, WireError, encode_frame
@@ -572,6 +574,74 @@ class TestReconnecting(TransportCase):
         reply = await asyncio.wait_for(client._rpc("daemon.stats", {}), 10)
         self.assertTrue(reply["ok"])
         self.assertEqual(attempts, 2)
+
+
+class TestAbandonedConnect(TransportCase):
+    async def test_a_cancelled_connect_stops_its_private_daemon(self) -> None:
+        start = asyncio.create_subprocess_exec
+        started: list[asyncio.subprocess.Process] = []
+
+        async def record(*args: Any, **options: Any) -> asyncio.subprocess.Process:
+            process = await start(*args, **options)
+            started.append(process)
+            return process
+
+        with mock.patch.object(asyncio, "create_subprocess_exec", record):
+            for delay in (0.0, 0.005, 0.01, 0.02, 0.04, 0.08):
+                with self.subTest(delay=delay):
+                    client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+                    connecting = asyncio.ensure_future(client.connect())
+                    await asyncio.sleep(delay)
+                    connecting.cancel()
+                    await asyncio.wait({connecting})
+                    if not connecting.cancelled():
+                        await client.close()
+                    self.assertIsNone(client._managed_proc)
+                    self.assertIsNone(client._writer)
+                    self.assertIsNone(client._reader_task)
+        self.assertTrue(started)
+        for process in started:
+            self.assertIsNotNone(process.returncode)
+
+    async def test_a_connect_cancelled_in_its_handshake_leaves_no_connection(
+        self,
+    ) -> None:
+        greeted = asyncio.Event()
+
+        async def stall(peer: Peer, msg: dict[str, Any]) -> Any:
+            greeted.set()
+            await asyncio.sleep(0.2)
+            return None
+
+        self.peer.handler = stall
+        client = BorrilClient(self.peer.path, role="client")
+        self.addAsyncCleanup(client.close)
+        connecting = asyncio.ensure_future(client.connect())
+        await asyncio.wait_for(greeted.wait(), 5)
+        connecting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await connecting
+        self.assertIsNone(client._writer)
+        self.assertIsNone(client._reader_task)
+
+    async def test_close_ends_a_connect_that_is_still_opening(self) -> None:
+        client = BorrilClient(self.peer.path, role="client")
+        open_transport = client._open_transport
+        opening = asyncio.Event()
+
+        async def slow() -> None:
+            opening.set()
+            await asyncio.sleep(0.05)
+            await open_transport()
+
+        client._open_transport = slow  # type: ignore[method-assign]
+        connecting = asyncio.ensure_future(client.connect())
+        await opening.wait()
+        await client.close()
+        with self.assertRaisesRegex(ConnectionError, "closed"):
+            await connecting
+        self.assertIsNone(client._writer)
+        self.assertEqual(self.peer.methods(), [])
 
 
 class TestClosingWhileReconnecting(TransportCase):

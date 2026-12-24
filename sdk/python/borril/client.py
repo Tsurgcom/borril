@@ -1648,7 +1648,6 @@ class BorrilClient:
             if not ready:
                 await asyncio.sleep(0.05)
                 err = self._recent_stderr()
-                await self.close()
                 raise RuntimeError(
                     f"managed borrild failed to start on {self.socket_path}: {err}"
                 )
@@ -1941,18 +1940,19 @@ class BorrilClient:
 
         self._closing = False
         self._lost = False
-        await self._open_transport()
-        self._reader_task = asyncio.create_task(self._reader_loop())
-
         try:
-            return await self._handshake_and_sync()
-        except BorrilConnectionLost as exc:
-            failure = await self._startup_failure()
-            await self.close()
-            if failure is None:
-                raise
-            raise failure from exc
-        except Exception:
+            await self._open_transport()
+            if self._closing:
+                raise ConnectionError("BorrilClient closed")
+            self._reader_task = asyncio.create_task(self._reader_loop())
+            try:
+                return await self._handshake_and_sync()
+            except BorrilConnectionLost as exc:
+                failure = await self._startup_failure()
+                if failure is None:
+                    raise
+                raise failure from exc
+        except BaseException:
             await self.close()
             raise
 

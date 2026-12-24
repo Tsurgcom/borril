@@ -51,6 +51,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - After an automatic reconnect during a turn, `subscribe_stream` / `subscribeStream` yields a new `instance.subscribed` with `snapshot`, and a `stream.gap` without it. Text written while disconnected used to be missing without a sign.
 - `inspect` no longer reports a session that is just hibernating as unloaded but still `active`.
 - A TCP connection that opens but gets no TLS handshake, for example from a load balancer with no daemon behind it, fails after `rpc_timeout` (`rpcTimeoutMs`) with a timeout error. The TypeScript SDK waited forever, in a reconnect too, and Python for a minute.
+- Python: cancelling `connect()`, for example with `asyncio.wait_for`, or cancelling `async with BorrilClient.local()` while it connects, stops the private `borrild` it had started. `close()` during a `connect()` ends that connect.
 
 ## [0.4.1] - 2026-12-24
 
