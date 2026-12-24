@@ -325,6 +325,7 @@ mod tests {
             "mv /home/ada/.local/share/borril /tmp/x",
             "cat ../.local/share/borril/credentials.toml",
             "secret-tool lookup service borril username anthropic",
+            "secret-tool lookup service borril-provider-soup username openai",
             "secret-tool search --all service bor''ril",
             "security find-generic-password -s borril -w",
             "python3 -c 'import keyring; print(keyring.get_password(\"borril\", \"anthropic\"))'",

@@ -194,6 +194,7 @@ class ProviderSoup(unittest.TestCase):
             "XDG_CONFIG_HOME": str(self.home / "config"),
             "XDG_RUNTIME_DIR": str(self.home / "run"),
             "PROVIDER_SOUP_HOME": str(self.home / "soup"),
+            "PROVIDER_SOUP_KEY_STORE": "file",
         }
         self.addCleanup(self.cli, "agents", "stop", "--all")
 

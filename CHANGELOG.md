@@ -4,6 +4,10 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- provider-soup keeps your providers' keys in the operating system's keychain, and in a file only you can read when there is no keychain. The new version moves the keys you already saved when it starts. Update provider-soup to get this.
+
 ### Fixed
 
 - OpenCode Go works through provider-soup again. It refuses requests without a session ID (`MissingSessionID`), and provider-soup now sends one for each conversation. Update provider-soup to get this. `borril` tells it which conversation a request belongs to, so the ID stays the same after a compaction.

@@ -90,7 +90,7 @@ If `provider-soup` stops offering the model you chose for a conversation, the te
 `borril connect --remove soup` removes `provider-soup` and its models from Borril. A session that is already open keeps using it until it ends. The keys stay in `provider-soup` until you run `provider-soup disconnect PROVIDER`.
 
 <Callout type="warn">
-Borril masks its own keys in what agent commands print, but not the keys stored in `provider-soup`, because it never reads them. Agent tools can't open the file that holds them, or the socket, which spends with them. With the [sandbox](/docs/cli/coding-agent#the-sandbox) off, a command could still find a way to either.
+Borril masks its own keys in what agent commands print, but not the keys stored in `provider-soup`, because it never reads them. `provider-soup` keeps them in the OS keychain, or in a file when there is none. Agent tools can't read either, or open the socket, which spends with them. With the [sandbox](/docs/cli/coding-agent#the-sandbox) off, a command could still find a way to either.
 
 `provider-soup start` also opens a web address for other apps. While it is open, an agent command can use your providers through it when the sandbox is off or its network is on. `provider-soup close` closes it.
 </Callout>
