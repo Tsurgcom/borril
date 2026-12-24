@@ -1149,7 +1149,8 @@ class BorrilClient:
             max_reconnect_attempts: Most connection attempts per reconnect,
                 or `None` to keep trying until `reconnect_timeout`.
             reconnect_timeout: Seconds one reconnect keeps trying.
-            rpc_timeout: Seconds to wait for each daemon reply before raising
+            rpc_timeout: Seconds to wait for each daemon reply, and for the
+                TCP connection with its TLS handshake, before raising
                 `TimeoutError`.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 checking whether its turn is still running or queued.
@@ -1657,14 +1658,25 @@ class BorrilClient:
             if self._tcp.tls:
                 context = ssl.create_default_context(cafile=self._tls_ca_file)
                 context.minimum_version = ssl.TLSVersion.TLSv1_2
-            self._reader, self._writer = await asyncio.open_connection(
-                self._tcp.host,
-                self._tcp.port,
-                ssl=context,
-                server_hostname=(
-                    (self._tls_server_name or self._tcp.host) if context else None
-                ),
-            )
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_connection(
+                        self._tcp.host,
+                        self._tcp.port,
+                        ssl=context,
+                        server_hostname=(
+                            (self._tls_server_name or self._tcp.host)
+                            if context
+                            else None
+                        ),
+                    ),
+                    self.rpc_timeout,
+                )
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"cannot connect to borrild at {self._tcp.host}:{self._tcp.port}: "
+                    f"no answer within {self.rpc_timeout:g} seconds"
+                ) from exc
             _tune_tcp_socket(self._writer.get_extra_info("socket"))
             return
 

@@ -177,6 +177,31 @@ test("a wrong token or an untrusted certificate is refused", { skip: needsDaemon
   await renamed.close();
 });
 
+test("a server that never answers the TLS handshake fails the connect", async (t) => {
+  let closed = 0;
+  const silent = createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("close", () => {
+      closed += 1;
+    });
+    socket.resume();
+  }).listen(0, "127.0.0.1");
+  t.after(() => silent.close());
+  await once(silent, "listening");
+  const address = silent.address();
+  assert.ok(address !== null && typeof address === "object");
+  const client = BorrilClient.connectTcp(`127.0.0.1:${address.port}`, {
+    authToken: TOKEN,
+    rpcTimeoutMs: 200,
+  });
+  t.after(() => client.close());
+  await assert.rejects(client.connect(), {
+    name: "BorrilTimeoutError",
+    message: `cannot connect to borrild at 127.0.0.1:${address.port}: no answer within 0.2 seconds`,
+  });
+  while (closed === 0) await sleep(5);
+});
+
 test("the token comes from the environment and a reconnect sends it again", {
   skip: needsDaemon,
 }, async (t) => {

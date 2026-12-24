@@ -50,6 +50,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A page that opens in the middle of a turn no longer sees the unchecked draft of a port that holds drafts back until a gate passes, text already in the history, or text that a retried model call replaces.
 - After an automatic reconnect during a turn, `subscribe_stream` / `subscribeStream` yields a new `instance.subscribed` with `snapshot`, and a `stream.gap` without it. Text written while disconnected used to be missing without a sign.
 - `inspect` no longer reports a session that is just hibernating as unloaded but still `active`.
+- A TCP connection that opens but gets no TLS handshake, for example from a load balancer with no daemon behind it, fails after `rpc_timeout` (`rpcTimeoutMs`) with a timeout error. The TypeScript SDK waited forever, in a reconnect too, and Python for a minute.
 
 ## [0.4.1] - 2026-12-24
 

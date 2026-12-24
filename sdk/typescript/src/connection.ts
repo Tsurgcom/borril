@@ -210,8 +210,8 @@ export interface ConnectionOptions {
   /** Notification names the daemon should not send to this client. */
   optOutNotifications?: readonly string[] | null;
   /**
-   * Milliseconds to wait for each daemon reply before throwing `BorrilTimeoutError`. Defaults to
-   * 30,000.
+   * Milliseconds to wait for each daemon reply, and for a TCP connection with its TLS handshake,
+   * before throwing `BorrilTimeoutError`. Defaults to 30,000.
    */
   rpcTimeoutMs?: number;
   /**
@@ -1508,7 +1508,9 @@ function connectTcpSocket(
   target: TcpTarget,
   tls: { ca: string | null; servername: string | null },
   signal: AbortSignal,
+  timeoutMs: number,
 ): Promise<Socket> {
+  const failure = `cannot connect to borrild at ${target.host}:${target.port}`;
   return new Promise((resolve, reject) => {
     const socket = target.tls
       ? tlsConnect({
@@ -1520,7 +1522,13 @@ function connectTcpSocket(
         })
       : createConnection({ host: target.host, port: target.port });
     const ready = target.tls ? "secureConnect" : "connect";
+    const timer = startTimer(timeoutMs, () => {
+      stop();
+      socket.destroy();
+      reject(new BorrilTimeoutError(`${failure}: no answer within ${seconds(timeoutMs)}`));
+    });
     const stop = () => {
+      clearTimeout(timer);
       socket.off(ready, onConnect);
       signal.removeEventListener("abort", onAbort);
     };
@@ -1538,7 +1546,7 @@ function connectTcpSocket(
     socket.on(ready, onConnect);
     socket.on("error", (error) => {
       stop();
-      reject(systemError(`cannot connect to borrild at ${target.host}:${target.port}`, error));
+      reject(systemError(failure, error));
     });
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort);
@@ -3141,6 +3149,7 @@ export abstract class BorrilConnection {
         this.#tcp,
         { ca: this.#tlsCaFile, servername: this.#tlsServerName },
         this.#closeSignal.signal,
+        this.rpcTimeoutMs,
       );
       return { readable: socket, writable: socket };
     }

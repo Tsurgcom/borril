@@ -206,6 +206,33 @@ class TestTls(TcpCase):
         self.assertEqual(stats["status"], "ok")
 
 
+class TestSilentServer(unittest.IsolatedAsyncioTestCase):
+    async def test_a_server_that_never_answers_tls_fails_the_connect(self) -> None:
+        dropped = asyncio.Event()
+
+        async def ignore(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                while await reader.read(4096):
+                    pass
+            except OSError:
+                pass
+            writer.close()
+            dropped.set()
+
+        server = await asyncio.start_server(ignore, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        client = BorrilClient.connect_tcp(address, auth_token=TOKEN, rpc_timeout=0.2)
+        with self.assertRaisesRegex(
+            TimeoutError, f"{address}: no answer within 0.2 seconds"
+        ):
+            await asyncio.wait_for(client.connect(), 5)
+        await asyncio.wait_for(dropped.wait(), 5)
+        await client.close()
+
+
 class TestSeveralHosts(TcpCase):
     async def test_tool_calls_fall_back_to_a_live_host_when_the_newest_leaves(
         self,
