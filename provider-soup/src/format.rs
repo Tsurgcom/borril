@@ -2,7 +2,7 @@
 
 use crate::config::Format;
 use crate::error::Error;
-use crate::ir::{Event, Request};
+use crate::ir::{Event, Part, Request};
 use serde_json::{Value, json};
 
 pub mod anthropic;
@@ -55,6 +55,49 @@ pub(crate) fn has_error(body: &Value) -> bool {
         Some(Value::Array(items)) => !items.is_empty(),
         Some(Value::Object(fields)) => !fields.is_empty(),
         Some(_) => true,
+    }
+}
+
+/// Tells a model of another provider that an earlier answer called a tool which that answer's
+/// provider ran itself.
+pub(crate) fn called(tool: &str, input: &Value) -> Part {
+    note(&format!("Called {tool}"), " with", input)
+}
+
+/// Tells a model of another provider what such a tool gave back.
+pub(crate) fn returned(tool: &str, failed: bool, result: &Value) -> Part {
+    let verb = if failed { "failed" } else { "returned" };
+    note(&format!("{tool} {verb}"), ":", result)
+}
+
+fn note(what: &str, joint: &str, value: &Value) -> Part {
+    Part::Text(match readable(value) {
+        Value::Null => format!("\n[{what}]\n"),
+        Value::String(text) => format!("\n[{what}{joint} {text}]\n"),
+        value => format!("\n[{what}{joint} {value}]\n"),
+    })
+}
+
+fn readable(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let is_file = fields.get("type").is_some_and(|kind| kind == "base64");
+            fields
+                .iter()
+                .filter(|(name, value)| {
+                    let is_data = value
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("data:") && text.contains(";base64,"));
+                    !value.is_null()
+                        && !name.starts_with("encrypted_")
+                        && !(is_file && *name == "data")
+                        && !is_data
+                })
+                .map(|(name, value)| (name.clone(), readable(value)))
+                .collect()
+        }
+        Value::Array(items) => items.iter().map(readable).collect(),
+        other => other.clone(),
     }
 }
 

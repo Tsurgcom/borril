@@ -467,7 +467,6 @@ fn refuses_what_cannot_be_converted() {
         ("conversation", json!("conv_0")),
         ("prompt", json!({ "id": "p" })),
         ("background", json!(true)),
-        ("context_management", json!([{ "type": "compaction" }])),
         ("moderation", json!({ "model": "omni" })),
         ("top_logprobs", json!(3)),
     ] {
@@ -494,8 +493,12 @@ fn refuses_what_cannot_be_converted() {
         ),
         (json!({ "id": "msg_1" }), "input[0]"),
         (
-            json!({ "type": "web_search_call", "id": "ws_1" }),
+            json!({ "type": "computer_call", "call_id": "c" }),
             "input[0].type",
+        ),
+        (
+            json!({ "type": "shell_call", "call_id": "c" }),
+            "input[0].action",
         ),
         (
             json!({ "type": "compaction", "encrypted_content": "x" }),
@@ -518,6 +521,164 @@ fn refuses_what_cannot_be_converted() {
         let message = refusal(json!({ "model": "m", "input": [item] }));
         assert!(message.starts_with(place), "{message}");
     }
+}
+
+#[test]
+fn names_what_the_conversion_loses() {
+    let request = read(json!({
+        "model": "m",
+        "input": [
+            { "role": "user", "content": "Tides?" },
+            { "type": "message", "role": "assistant", "content": [
+                { "type": "output_text", "text": "Twice", "annotations": [] },
+                { "type": "output_text", "text": " a day.", "annotations": [
+                    { "type": "url_citation", "url": "https://x.test", "title": "T", "start_index": 0, "end_index": 6 },
+                ] },
+            ] },
+        ],
+        "background": false,
+        "context_management": [{ "type": "compaction", "compact_threshold": 9000 }],
+        "reasoning": { "effort": "low", "mode": "standard" },
+        "new": 1,
+    }));
+    assert_eq!(
+        Vec::from_iter(request.extra.keys()),
+        ["reasoning.mode", "context_management", "new"]
+    );
+    assert_eq!(Vec::from_iter(&request.rewritten), ["input.annotations"]);
+
+    let plain = read(json!({ "model": "m", "context_management": [], "input": [
+        { "type": "message", "role": "assistant", "content": [
+            { "type": "output_text", "text": "Hi", "annotations": [] },
+        ] },
+    ] }));
+    assert!(plain.extra.is_empty() && plain.rewritten.is_empty());
+}
+
+#[test]
+fn server_tool_history_becomes_text() {
+    let request = read(json!({ "model": "m", "input": [
+        { "role": "user", "content": "Go" },
+        { "type": "web_search_call", "id": "ws_1", "status": "completed",
+          "action": { "type": "search", "query": "tides", "sources": [{ "type": "url", "url": "https://x.test" }] } },
+        { "type": "file_search_call", "id": "fs_1", "status": "completed", "queries": ["moon"],
+          "results": [{ "filename": "a.md", "text": "Moon pulls." }] },
+        { "type": "code_interpreter_call", "id": "ci_1", "status": "completed", "container_id": "c",
+          "code": "print(4)", "outputs": [
+            { "type": "logs", "logs": "4" },
+            { "type": "image", "url": "data:image/png;base64,QUJD" },
+        ] },
+        { "type": "mcp_list_tools", "id": "l", "server_label": "s", "tools": [{ "name": "look_up", "input_schema": {} }] },
+        { "type": "mcp_approval_request", "id": "ar_1", "server_label": "s", "name": "look_up", "arguments": "{\"q\":1}" },
+        { "type": "mcp_approval_response", "approval_request_id": "ar_1", "approve": true },
+        { "type": "mcp_call", "id": "m_1", "server_label": "s", "name": "look_up", "arguments": "{\"q\":1}",
+          "output": "found", "error": null },
+        { "type": "mcp_call", "id": "m_2", "server_label": "s", "name": "look_up", "arguments": "{}",
+          "error": { "type": "http_error", "code": 500, "message": "down" } },
+        { "type": "web_search_call", "id": "ws_2", "status": "failed", "action": { "type": "open_page", "url": null } },
+        { "type": "mcp_approval_response", "approval_request_id": "ar_2", "approve": false, "reason": "too slow" },
+        { "type": "program", "id": "p_1", "call_id": "p", "code": "f()", "fingerprint": "x" },
+        { "type": "program_output", "id": "p_2", "call_id": "p", "result": "5", "status": "completed" },
+    ] }));
+    assert_eq!(
+        request.messages,
+        [
+            user(vec![text("Go")]),
+            assistant(vec![
+                text(
+                    "\n[Called web_search with {\"type\":\"search\",\"query\":\"tides\",\"sources\":[{\"type\":\"url\",\"url\":\"https://x.test\"}]}]\n"
+                ),
+                text("\n[Called file_search with [\"moon\"]]\n"),
+                text(
+                    "\n[file_search returned: [{\"filename\":\"a.md\",\"text\":\"Moon pulls.\"}]]\n"
+                ),
+                text("\n[Called code_interpreter with print(4)]\n"),
+                text(
+                    "\n[code_interpreter returned: [{\"type\":\"logs\",\"logs\":\"4\"},{\"type\":\"image\"}]]\n"
+                ),
+                text("\n[Asked to approve look_up with {\"q\":1}]\n"),
+            ]),
+            user(vec![text("\n[Approved]\n")]),
+            assistant(vec![
+                text("\n[Called look_up with {\"q\":1}]\n"),
+                text("\n[look_up returned: found]\n"),
+                text("\n[Called look_up with {}]\n"),
+                text(
+                    "\n[look_up failed: {\"type\":\"http_error\",\"code\":500,\"message\":\"down\"}]\n"
+                ),
+                text("\n[Called web_search with {\"type\":\"open_page\"}]\n"),
+                text("\n[web_search failed]\n"),
+            ]),
+            user(vec![text("\n[Not approved: too slow]\n")]),
+            assistant(vec![
+                text("\n[Called program with f()]\n"),
+                text("\n[program returned: 5]\n"),
+            ]),
+        ]
+    );
+    assert_eq!(
+        Vec::from_iter(&request.rewritten),
+        [
+            "code_interpreter_call",
+            "file_search_call",
+            "mcp_approval_request",
+            "mcp_approval_response",
+            "mcp_call",
+            "mcp_list_tools",
+            "program",
+            "program_output",
+            "web_search_call",
+        ]
+    );
+}
+
+#[test]
+fn calls_the_client_ran_become_function_calls() {
+    let request = read(json!({ "model": "m", "input": [
+        { "type": "custom_tool_call", "call_id": "a", "name": "patch", "input": "*** Begin" },
+        { "type": "shell_call", "call_id": "b", "action": { "commands": ["ls"] }, "status": "completed" },
+        { "type": "apply_patch_call", "call_id": "c", "status": "completed",
+          "operation": { "type": "delete_file", "path": "a" } },
+        { "type": "custom_tool_call_output", "call_id": "a", "output": "done" },
+        { "type": "shell_call_output", "call_id": "b", "output": [
+            { "stdout": "a\n", "stderr": "", "outcome": { "type": "exit", "exit_code": 0 } },
+        ] },
+        { "type": "apply_patch_call_output", "call_id": "c", "status": "failed", "output": "No such file" },
+    ] }));
+    let call = |id: &str, name: &str, arguments: &str| Part::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+        signature: None,
+    };
+    let result = |id: &str, output: &str, is_error| Part::ToolResult {
+        id: id.into(),
+        content: vec![text(output)],
+        is_error,
+    };
+    assert_eq!(
+        request.messages,
+        [
+            assistant(vec![
+                call("a", "patch", r#"{"input":"*** Begin"}"#),
+                call("b", "shell", r#"{"commands":["ls"]}"#),
+                call("c", "apply_patch", r#"{"type":"delete_file","path":"a"}"#),
+            ]),
+            user(vec![
+                result("a", "done", false),
+                result(
+                    "b",
+                    r#"[{"stdout":"a\n","stderr":"","outcome":{"type":"exit","exit_code":0}}]"#,
+                    false
+                ),
+                result("c", "No such file", true),
+            ]),
+        ]
+    );
+    assert_eq!(
+        Vec::from_iter(&request.rewritten),
+        ["apply_patch_call", "custom_tool_call", "shell_call"]
+    );
 }
 
 #[test]

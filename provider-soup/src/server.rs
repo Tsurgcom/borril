@@ -46,6 +46,8 @@ const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
 const LAST_ERROR_LENGTH: usize = 300;
 const DONE: &str = "[DONE]";
 const CHANGED: &str = "x-provider-soup-changed";
+const MOST_CHANGES: usize = 32;
+const LONGEST_CHANGE: usize = 64;
 const FORMAT_HEADERS: [&str; 2] = ["anthropic-beta", "openai-beta"];
 const SESSION_HEADERS: [&str; 1] = ["x-opencode-session"];
 const GEMINI_CLIENT_HEADERS: [&str; 2] = ["x-goog-api-client", "x-goog-api-key"];
@@ -1237,6 +1239,20 @@ async fn attempt(app: &App, call: &Call, target: &Target) -> Result<Answer, Fail
     })
 }
 
+fn name_changes(changes: BTreeSet<String>) -> String {
+    let is_plain = |name: &String| {
+        let known = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
+        name.len() <= LONGEST_CHANGE && name.bytes().all(known)
+    };
+    let total = changes.len();
+    let plain = changes.into_iter().filter(is_plain);
+    let mut names: Vec<String> = plain.take(MOST_CHANGES).collect();
+    if names.len() < total {
+        names.push("others".into());
+    }
+    names.join(", ")
+}
+
 fn may_be_about_stream_options(error: &Error) -> bool {
     let text = format!("{} {}", error.code, error.message).to_lowercase();
     let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
@@ -1313,8 +1329,7 @@ fn prepare<'a>(
             RawObject::parse(body.as_bytes())?.rewrite(&[], &rules),
         )
     };
-    let changes = Vec::from_iter(changes).join(", ");
-    let changes = HeaderValue::from_str(&changes).ok();
+    let changes = HeaderValue::from_str(&name_changes(changes)).ok();
     let own_path = target.config.path.as_ref();
     let mut path = own_path
         .filter(|_| target.format == target.config.format)

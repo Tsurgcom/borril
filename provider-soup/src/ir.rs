@@ -91,17 +91,18 @@ pub struct Request {
     /// Whether the client asked for a stream.
     pub stream: bool,
     /// The client's settings that other formats have no field for, by path such as
-    /// `text.verbosity`. Only settings an answer can do without are here: a request with any
-    /// other is refused. They are not sent, and [`Request::changes`] names them.
+    /// `text.verbosity`. They are not sent, and [`Request::changes`] names them. A setting that
+    /// decides what the answer is, such as `logprobs`, is refused instead of being kept here.
     pub extra: Map<String, Value>,
-    /// The kinds of content other formats have no place for, such as `server_tool_use`. They
-    /// were turned into text, or left out when they held nothing to tell the model.
+    /// The parts of messages and tools that other formats have no place for: kinds of content,
+    /// such as `server_tool_use`, and fields, such as `tools.input_examples`. They were turned
+    /// into text or a function call, or left out.
     pub rewritten: BTreeSet<String>,
 }
 
 impl Request {
     /// Names what the client sent and `body`, this request in a provider's format, lacks: the
-    /// settings that were left out and the kinds of content that were rewritten.
+    /// settings that were left out and the parts that were rewritten.
     pub fn changes(&self, body: &Value) -> Vec<String> {
         let settings = body.get("generationConfig").unwrap_or(body);
         let is_set = |penalty: Option<f64>| penalty.is_some_and(|penalty| penalty != 0.0);

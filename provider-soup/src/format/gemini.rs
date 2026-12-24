@@ -2,13 +2,13 @@
 
 use crate::config::Format;
 use crate::error::Error;
-use crate::format::{Codec, Sse, StreamReader, StreamWriter, has_mark};
+use crate::format::{Codec, Sse, StreamReader, StreamWriter, called, has_mark, returned};
 use crate::ir::{
     Event, Message, OutputSchema, Part, Request, Role, Signature, StopReason, Tool, ToolChoice,
     Usage,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 
 /// Google Gemini `generateContent`.
@@ -20,14 +20,6 @@ const UNSIGNED_CALL: &str = "skip_thought_signature_validator";
 const ONE_CALL: &str = "Call at most one function in each reply.";
 
 const FROM_DEVELOPER: &str = "Instructions from the developer:\n";
-
-const LEFT_OUT: [&str; 5] = [
-    "generationConfig.mediaResolution",
-    "labels",
-    "safetySettings",
-    "serviceTier",
-    "store",
-];
 
 impl Codec for Gemini {
     fn format(&self) -> Format {
@@ -61,7 +53,7 @@ impl Codec for Gemini {
         }
         let contents = take(&mut rest, "contents")
             .ok_or_else(|| invalid("contents is required and must be a list."))?;
-        request.messages = read_contents(&contents)?;
+        request.messages = read_contents(&contents, &mut request.rewritten)?;
         if let Some(tools) = take(&mut rest, "tools") {
             read_tools(&tools, &mut request.tools)?;
         }
@@ -69,16 +61,21 @@ impl Codec for Gemini {
             if let Some(calling) = take(&mut config, "functionCallingConfig") {
                 read_tool_choice(&calling, &mut request)?;
             }
-            leave_out(&mut request, "toolConfig.", config)?;
+            leave_out(&mut request, "toolConfig.", config);
         }
         if let Some(config) = take(&mut rest, "generationConfig") {
             let Value::Object(config) = config else {
                 return Err(invalid("generationConfig must be an object."));
             };
             let other = read_generation_config(config, &mut request)?;
-            leave_out(&mut request, "generationConfig.", other)?;
+            leave_out(&mut request, "generationConfig.", other);
         }
-        leave_out(&mut request, "", rest)?;
+        for name in ["cachedContent", "continuationToken"] {
+            if take(&mut rest, name).is_some() {
+                return Err(only_gemini(name));
+            }
+        }
+        leave_out(&mut request, "", rest);
         Ok(request)
     }
 
@@ -365,18 +362,14 @@ fn only_gemini(what: &str) -> Error {
     invalid(format!("{what} works only with a Gemini provider."))
 }
 
-fn leave_out(request: &mut Request, at: &str, fields: Map<String, Value>) -> Result<(), Error> {
+fn leave_out(request: &mut Request, at: &str, fields: Map<String, Value>) {
     for (name, value) in fields {
-        let path = format!("{at}{}", camel(&name));
-        if value.is_null() || value == json!([]) || value == json!({}) {
-            continue;
+        let is_empty = value.is_null() || value == json!([]) || value == json!({});
+        if !is_empty {
+            let path = format!("{at}{}", camel(&name));
+            request.extra.insert(path, value);
         }
-        if !LEFT_OUT.contains(&path.as_str()) {
-            return Err(only_gemini(&path));
-        }
-        request.extra.insert(path, value);
     }
-    Ok(())
 }
 
 fn read_system(system: &Value) -> Result<Vec<String>, Error> {
@@ -560,7 +553,10 @@ struct Call {
     answered: bool,
 }
 
-fn read_contents(contents: &Value) -> Result<Vec<Message>, Error> {
+fn read_contents(
+    contents: &Value,
+    rewritten: &mut BTreeSet<String>,
+) -> Result<Vec<Message>, Error> {
     let mut calls: Vec<Call> = Vec::new();
     let mut messages: Vec<Message> = Vec::new();
     for (i, content) in list(contents).iter().enumerate() {
@@ -586,6 +582,7 @@ fn read_contents(contents: &Value) -> Result<Vec<Message>, Error> {
                 role == Role::Assistant,
                 &mut calls,
                 &mut parts,
+                rewritten,
             )?;
         }
         if !parts.is_empty() {
@@ -601,8 +598,12 @@ fn read_part(
     from_model: bool,
     calls: &mut Vec<Call>,
     parts: &mut Vec<Part>,
+    rewritten: &mut BTreeSet<String>,
 ) -> Result<(), Error> {
     let signature = read_signature(part);
+    if field(part, "videoMetadata").is_some() {
+        rewritten.insert("contents.videoMetadata".into());
+    }
     if let Some(call) = field(part, "functionCall") {
         let name = string(
             field(call, "name").unwrap_or(&Value::Null),
@@ -640,6 +641,9 @@ fn read_part(
     }
     if let Some(media) = read_media(part, at)? {
         parts.push(media);
+    } else if let Some((kind, note)) = read_server_part(part, at)? {
+        rewritten.insert(kind.into());
+        parts.push(note);
     } else {
         let known = ["text", "thought", "thoughtSignature"];
         let other = part.as_object().and_then(|map| {
@@ -682,6 +686,34 @@ fn read_part(
         });
     }
     Ok(())
+}
+
+fn read_server_part(part: &Value, at: &str) -> Result<Option<(&'static str, Part)>, Error> {
+    const RUN: &str = "code_execution";
+    let of = |value: &Value, name: &str| field(value, name).cloned().unwrap_or_default();
+    let tool = |value: &Value| {
+        let name = text_field(value, "toolName").or_else(|| text_field(value, "toolType"));
+        name.unwrap_or("tool").to_ascii_lowercase()
+    };
+    if let Some(code) = field(part, "executableCode") {
+        let code = string(&of(code, "code"), &format!("{at}.executableCode.code"))?;
+        return Ok(Some(("executableCode", called(RUN, &code.into()))));
+    }
+    if let Some(result) = field(part, "codeExecutionResult") {
+        let failed = matches!(
+            text_field(result, "outcome"),
+            Some("OUTCOME_FAILED" | "OUTCOME_DEADLINE_EXCEEDED")
+        );
+        let note = returned(RUN, failed, &of(result, "output"));
+        return Ok(Some(("codeExecutionResult", note)));
+    }
+    if let Some(call) = field(part, "toolCall") {
+        return Ok(Some(("toolCall", called(&tool(call), &of(call, "args")))));
+    }
+    Ok(field(part, "toolResponse").map(|answer| {
+        let note = returned(&tool(answer), false, &of(answer, "response"));
+        ("toolResponse", note)
+    }))
 }
 
 fn is_thought(part: &Value) -> bool {

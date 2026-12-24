@@ -1,6 +1,6 @@
 //! The OpenAI Responses API.
 
-use super::{Codec, Sse, StreamReader, StreamWriter, allows_strict, has_mark};
+use super::{Codec, Sse, StreamReader, StreamWriter, allows_strict, called, has_mark, returned};
 use crate::config::Format;
 use crate::error::Error;
 use crate::ir::{
@@ -35,24 +35,6 @@ const CONVERTED_FIELDS: &[&str] = &[
     "stream",
     "reasoning",
     "text",
-];
-
-const LEFT_OUT: &[&str] = &[
-    "client_metadata",
-    "include",
-    "max_tool_calls",
-    "metadata",
-    "prompt_cache_key",
-    "prompt_cache_options",
-    "prompt_cache_retention",
-    "reasoning.context",
-    "safety_identifier",
-    "service_tier",
-    "store",
-    "stream_options",
-    "text.verbosity",
-    "truncation",
-    "user",
 ];
 
 const PERMANENT_FAILURES: &[&str] = &[
@@ -153,13 +135,13 @@ impl Codec for OpenaiResponses {
             };
             request.reasoning_summary = summary.map(Into::into);
             let converted = ["effort", "summary", "generate_summary"];
-            leave_out(&mut request, "reasoning.", reasoning, &converted)?;
+            leave_out(&mut request, "reasoning.", reasoning, &converted);
         }
         if let Some(text) = read_object(body, "text")? {
             request.output_schema = read_output_schema(text)?;
-            leave_out(&mut request, "text.", text, &["format"])?;
+            leave_out(&mut request, "text.", text, &["format"]);
         }
-        leave_out(&mut request, "", body, CONVERTED_FIELDS)?;
+        leave_out(&mut request, "", body, CONVERTED_FIELDS);
         Ok(request)
     }
 
@@ -397,12 +379,7 @@ fn read_object<'a>(value: &'a Value, name: &str) -> Result<Option<&'a Value>, Er
     }
 }
 
-fn leave_out(
-    request: &mut Request,
-    at: &str,
-    fields: &Value,
-    converted: &[&str],
-) -> Result<(), Error> {
+fn leave_out(request: &mut Request, at: &str, fields: &Value, converted: &[&str]) {
     let fields = fields.as_object().into_iter().flatten();
     for (name, value) in fields.filter(|(_, value)| !value.is_null()) {
         let path = format!("{at}{name}");
@@ -416,17 +393,10 @@ fn leave_out(
             }),
             _ => converted.contains(&name.as_str()),
         };
-        if is_default {
-            continue;
+        if !is_default {
+            request.extra.insert(path, value.clone());
         }
-        if !LEFT_OUT.contains(&path.as_str()) {
-            return Err(bad(format!(
-                "{path}: works only with a provider that has the OpenAI Responses API. Leave it out for this model."
-            )));
-        }
-        request.extra.insert(path, value.clone());
     }
-    Ok(())
 }
 
 fn refuse_unsupported(body: &Value) -> Result<(), Error> {
@@ -445,13 +415,6 @@ fn refuse_unsupported(body: &Value) -> Result<(), Error> {
     if read_bool(body, "", "background")? == Some(true) {
         return Err(bad(
             "background: this model cannot answer in the background. Remove it or set it to false.",
-        ));
-    }
-    let compacts = field(body, "context_management")
-        .is_some_and(|entries| entries.as_array().is_none_or(|list| !list.is_empty()));
-    if compacts {
-        return Err(bad(
-            "context_management: this model's provider cannot compact conversations. Shorten `input` yourself.",
         ));
     }
     if field(body, "moderation").is_some() {
@@ -496,15 +459,35 @@ fn read_items(items: &[Value], request: &mut Request) -> Result<(), Error> {
                 };
                 push_assistant(&mut request.messages, part);
             }
-            "function_call_output" => {
+            "custom_tool_call" | "shell_call" | "apply_patch_call" => {
+                let id = required_text(item, &at, "call_id")?;
+                let (name, arguments) = read_client_call(kind, item, &at)?;
+                let part = Part::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                    signature: signatures.remove(id),
+                };
+                push_assistant(&mut request.messages, part);
+                request.rewritten.insert(kind.into());
+            }
+            "function_call_output"
+            | "custom_tool_call_output"
+            | "shell_call_output"
+            | "apply_patch_call_output" => {
+                let patched = kind == "apply_patch_call_output";
                 let content = match field(item, "output") {
+                    Some(chunks @ Value::Array(_)) if kind == "shell_call_output" => {
+                        vec![Part::Text(chunks.to_string())]
+                    }
                     Some(output) => read_content(output, &format!("{at}.output"))?,
+                    None if patched => Vec::new(),
                     None => return Err(bad(format!("{at}.output: is required."))),
                 };
                 let part = Part::ToolResult {
                     id: required_text(item, &at, "call_id")?.into(),
                     content,
-                    is_error: false,
+                    is_error: patched && item.get("status") == Some(&json!("failed")),
                 };
                 push_result(&mut request.messages, part);
             }
@@ -543,17 +526,105 @@ fn read_items(items: &[Value], request: &mut Request) -> Result<(), Error> {
                     "{at}: this model's provider does not store items. Send the item itself instead of a reference."
                 )));
             }
+            "mcp_approval_response" => {
+                let answer = match read_text(item, &at, "reason")? {
+                    _ if read_bool(item, &at, "approve")? == Some(true) => "Approved".into(),
+                    Some(reason) => format!("Not approved: {reason}"),
+                    None => "Not approved".into(),
+                };
+                request.messages.push(Message {
+                    role: Role::User,
+                    parts: vec![Part::Text(format!("\n[{answer}]\n"))],
+                });
+                request.rewritten.insert(kind.into());
+            }
             other => {
-                return Err(bad(format!(
-                    "{at}.type: `{other}` items are not available for this model. Use messages, reasoning, function_call and function_call_output."
-                )));
+                let Some(notes) = read_server_item(kind, item, &at)? else {
+                    return Err(bad(format!(
+                        "{at}.type: `{other}` items are not available for this model. Use messages, reasoning, function_call and function_call_output."
+                    )));
+                };
+                for note in notes {
+                    push_assistant(&mut request.messages, note);
+                }
+                request.rewritten.insert(kind.into());
             }
         }
     }
     Ok(())
 }
 
+fn read_client_call<'a>(
+    kind: &'a str,
+    item: &'a Value,
+    at: &str,
+) -> Result<(&'a str, Value), Error> {
+    if kind == "custom_tool_call" {
+        let input = required_text(item, at, "input")?;
+        return Ok((required_text(item, at, "name")?, json!({ "input": input })));
+    }
+    let (tool, given) = match kind {
+        "shell_call" => ("shell", "action"),
+        _ => ("apply_patch", "operation"),
+    };
+    match field(item, given) {
+        Some(input) if input.is_object() => Ok((tool, input.clone())),
+        _ => Err(bad(format!("{at}.{given}: must be an object."))),
+    }
+}
+
+fn read_server_item(kind: &str, item: &Value, at: &str) -> Result<Option<Vec<Part>>, Error> {
+    let of = |name: &str| item.get(name).unwrap_or(&Value::Null);
+    let failed = of("status") == "failed" || !of("error").is_null();
+    let run = |tool: &str, input: &Value, result: &Value| {
+        let mut notes = vec![called(tool, input)];
+        if failed || !result.is_null() {
+            notes.push(returned(tool, failed, result));
+        }
+        notes
+    };
+    Ok(Some(match kind {
+        "web_search_call" => run("web_search", of("action"), of("results")),
+        "file_search_call" => run("file_search", of("queries"), of("results")),
+        "code_interpreter_call" => run("code_interpreter", of("code"), of("outputs")),
+        "tool_search_call" => run("tool_search", of("arguments"), &Value::Null),
+        "tool_search_output" => {
+            let tools = of("tools").as_array().into_iter().flatten();
+            let names = tools.filter_map(|tool| tool.get("name")?.as_str());
+            let names = names.collect::<Vec<_>>().join(", ");
+            vec![returned("tool_search", false, &names.into())]
+        }
+        "program" => run("program", of("code"), &Value::Null),
+        "program_output" => vec![returned("program", false, of("result"))],
+        "clock_call_output" => vec![returned("clock", false, of("output"))],
+        "current_time_reminder" => vec![returned("clock", false, of("current_time"))],
+        "mcp_call" => {
+            let result = match of("error") {
+                Value::Null => of("output"),
+                error => error,
+            };
+            run(required_text(item, at, "name")?, of("arguments"), result)
+        }
+        "mcp_approval_request" => {
+            let name = required_text(item, at, "name")?;
+            let arguments = required_text(item, at, "arguments")?;
+            let note = format!("\n[Asked to approve {name} with {arguments}]\n");
+            vec![Part::Text(note)]
+        }
+        "clock_call" | "mcp_list_tools" | "reasoning_deadline" => Vec::new(),
+        _ => return Ok(None),
+    }))
+}
+
 fn read_message(item: &Value, at: &str, request: &mut Request) -> Result<(), Error> {
+    let parts = item.get("content").and_then(Value::as_array);
+    let cites = |part: &Value| {
+        let notes = part.get("annotations").and_then(Value::as_array);
+        notes.is_some_and(|notes| !notes.is_empty())
+    };
+    if parts.is_some_and(|parts| parts.iter().any(cites)) {
+        request.rewritten.insert("input.annotations".into());
+    }
     let content = match field(item, "content") {
         Some(content) => read_content(content, &format!("{at}.content"))?,
         None => return Err(bad(format!("{at}.content: is required."))),

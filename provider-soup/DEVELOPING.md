@@ -27,13 +27,15 @@ What comes from 2 and 3 is sent as a hash, because a client's ID can hold a name
 
 Each format has things the others don't. Nothing a client sent disappears without the client being told:
 
-- **Refused.** A setting or tool that decides what the answer is or where it comes from, such as `logprobs`, `container` or Anthropic's `web_search`, is an error 400 that names the field. So is a field the codec doesn't know.
-- **Left out and named.** A setting an answer can do without, such as `service_tier` or `prompt_cache_key`, is in the codec's `LEFT_OUT` list. The same goes for a sampling setting the model or format doesn't take.
-- **Turned into text and named.** The results of tools that Anthropic ran stay in the conversation as text, because a session that moves to another provider must go on, and the model must still know what was found. Only encrypted data and files are dropped from them.
+- **Refused.** A setting or tool that decides what the answer is or where it comes from, such as `logprobs`, `container` or Anthropic's `web_search`, is an error 400 that names the field.
+- **Left out and named.** Any other setting, such as `service_tier` or `prompt_cache_key`, is left out, and so is a field the codec doesn't know: clients send new and private fields to every provider, and refusing them would stop a client that works today. The same goes for a sampling setting the model or format doesn't take, and for what a message or tool loses, such as `messages.citations` or `tools.input_examples`.
+- **Turned into text and named.** What a provider's own tools did, in the Anthropic, Responses and Gemini formats, stays in the conversation as text, because a session that moves to another provider must go on, and the model must still know what was found. Only encrypted data and files are dropped from it. Calls the client ran itself, such as `custom_tool_call` or `shell_call`, become ordinary function calls with their results.
 
-The answer names what was left out or rewritten in the header `x-provider-soup-changed: service_tier, web_search_tool_result`. When a stream's headers have already gone, it is an SSE comment before the first event instead. A Gemini stream sent as a JSON array has no comments, so nothing names the changes there if its headers have already gone. The header also names the client's own fields that the provider's `[request]` `drop` removed, for the same format too.
+Hints that change no answer, such as `cache_control` on a block, and the IDs and states of items are not named.
 
-A new field goes into `LEFT_OUT` only if every answer without it is one the client could have got with it.
+The answer names what was left out or rewritten in the header `x-provider-soup-changed: service_tier, web_search_tool_result`. It holds at most 32 names. `others` at its end stands for the rest, and for names that are too long or odd for a header. When a stream's headers have already gone, it is an SSE comment before the first event instead. A Gemini stream sent as a JSON array has no comments, so nothing names the changes there if its headers have already gone. The header also names the client's own fields that the provider's `[request]` `drop` removed, for the same format too.
+
+When a provider adds a field, make the codec refuse it if an answer without it could be one the client can't use. Every other new field is named without a change.
 
 ## The socket and the web address
 

@@ -443,7 +443,14 @@ fn a_bad_request_names_the_field() {
             json!({"model": "m", "messages": [], "logprobs": true}),
             "logprobs",
         ),
-        (json!({"model": "m", "messages": [], "new": 1}), "new"),
+        (
+            json!({"model": "m", "messages": [], "moderation": {"model": "omni"}}),
+            "moderation",
+        ),
+        (
+            json!({"model": "m", "messages": [], "response_format": {"type": "grammar"}}),
+            "response_format",
+        ),
         (
             with(json!({"role": "assistant", "audio": {"id": "a"}})),
             "messages[0].audio",
@@ -473,6 +480,30 @@ fn a_bad_request_names_the_field() {
         let message = refused(body);
         assert!(message.contains(field), "{message:?} lacks {field:?}");
     }
+}
+
+#[test]
+fn names_what_the_conversion_loses() {
+    let request = read(
+        json!({"model": "m", "reasoning": {"effort": "low"}, "min_p": 0.1, "messages": [
+            {"role": "user", "name": "ada", "content": "Tides?"},
+            {"role": "assistant", "content": "Twice a day.", "annotations": [
+                {"type": "url_citation", "url_citation": {"url": "https://x.test", "title": "T", "start_index": 0, "end_index": 5}},
+            ]},
+        ]}),
+    );
+    assert_eq!(Vec::from_iter(request.extra.keys()), ["reasoning", "min_p"]);
+    assert_eq!(
+        Vec::from_iter(&request.rewritten),
+        ["messages.annotations", "messages.name"]
+    );
+
+    let plain = read(json!({"model": "m", "messages": [
+        {"role": "assistant", "content": "", "name": null, "annotations": [], "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "name": "f", "content": "x"},
+    ]}));
+    assert!(plain.rewritten.is_empty());
 }
 
 #[test]

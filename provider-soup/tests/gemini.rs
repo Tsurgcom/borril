@@ -493,21 +493,64 @@ fn settings_only_gemini_has_are_named_or_refused() {
             "generationConfig.media_resolution",
             "generationConfig.mediaResolution",
         ),
+        (
+            "generationConfig.speechConfig",
+            "generationConfig.speechConfig",
+        ),
+        ("toolConfig.retrieval_config", "toolConfig.retrievalConfig"),
+        ("other", "other"),
     ] {
         let request = read(name, json!({"a": 1})).unwrap();
         assert_eq!(Vec::from_iter(request.extra.keys()), [path]);
     }
     for name in [
         "cachedContent",
-        "other",
+        "continuationToken",
         "generationConfig.responseLogprobs",
-        "generationConfig.speechConfig",
-        "toolConfig.retrievalConfig",
     ] {
         let error = read(name, json!(true)).unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.starts_with(name), "{}", error.message);
     }
+}
+
+#[test]
+fn server_tool_history_becomes_text() {
+    let request = read(json!({"contents": [
+        {"role": "user", "parts": [
+            {"text": "Go"},
+            {"fileData": {"fileUri": "https://x.test/v"}, "videoMetadata": {"startOffset": "2s"}},
+        ]},
+        {"role": "model", "parts": [
+            {"executableCode": {"language": "PYTHON", "code": "print(4)"}, "thoughtSignature": "c2ln"},
+            {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "4\n"}},
+            {"code_execution_result": {"outcome": "OUTCOME_FAILED"}},
+            {"toolCall": {"toolType": "GOOGLE_SEARCH_WEB", "id": "s", "args": {"queries": ["tides"]}}},
+            {"toolResponse": {"toolType": "GOOGLE_SEARCH_WEB", "id": "s", "response": {"found": 2}}},
+            {"text": "Four."},
+        ]},
+    ]}));
+    assert_eq!(
+        request.messages[1],
+        model(vec![
+            text("\n[Called code_execution with print(4)]\n"),
+            signed("c2ln"),
+            text("\n[code_execution returned: 4\n]\n"),
+            text("\n[code_execution failed]\n"),
+            text("\n[Called google_search_web with {\"queries\":[\"tides\"]}]\n"),
+            text("\n[google_search_web returned: {\"found\":2}]\nFour."),
+        ])
+    );
+    assert_eq!(
+        Vec::from_iter(&request.rewritten),
+        [
+            "codeExecutionResult",
+            "contents.videoMetadata",
+            "executableCode",
+            "toolCall",
+            "toolResponse",
+        ]
+    );
 }
 
 #[test]

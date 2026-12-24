@@ -419,18 +419,25 @@ fn names_the_wrong_field() {
             "mcp_servers",
         ),
         (
-            json!({"model": "m", "messages": [], "output_config": {"other": 1}}),
-            "output_config.other",
+            json!({"model": "m", "messages": [], "output_config": {"effort": 3}}),
+            "output_config.effort",
         ),
         (
-            json!({"model": "m", "messages": [], "context_management": {"edits": [{"type": "compact_20260112"}]}}),
-            "context_management",
+            json!({"model": "m", "messages": [], "compaction": {"type": "summarize"}}),
+            "compaction",
+        ),
+        (
+            json!({"model": "m", "messages": [], "container": "c1"}),
+            "container",
+        ),
+        (
+            json!({"model": "m", "messages": [], "billing_policy": {"type": "billing_policy", "bill_to": "user_profile"}}),
+            "billing_policy",
         ),
         (
             json!({"model": "m", "messages": [], "inference_geo": "us"}),
             "inference_geo",
         ),
-        (json!({"model": "m", "messages": [], "new": 1}), "new"),
     ] {
         let error = CODEC.read_request(&body).expect_err(at);
         assert_eq!(error.status, 400);
@@ -849,6 +856,67 @@ fn names_what_the_model_does_not_get() {
         request.changes(&body),
         ["metadata", "server_tool_use", "temperature", "seed"]
     );
+}
+
+#[test]
+fn names_what_the_conversion_loses() {
+    let request = read(json!({
+        "model": "m",
+        "new": 1,
+        "context_management": {"edits": [{"type": "compact_20260112"}]},
+        "billing_policy": {"type": "billing_policy", "bill_to": "self"},
+        "output_config": {"other": 1, "task_budget": {"type": "tokens", "total": 20000}},
+        "tools": [
+            {"name": "a", "input_schema": {}, "defer_loading": false, "input_examples": []},
+            {"name": "b", "input_schema": {}, "defer_loading": true, "input_examples": [{"x": 1}]},
+        ],
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "document", "citations": {"enabled": false},
+                 "source": {"type": "text", "media_type": "text/plain", "data": "Tides turn."}},
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "They do.", "citations": [
+                    {"type": "char_location", "cited_text": "Tides turn.", "document_index": 0},
+                ]},
+                {"type": "mcp_tool_listing", "mcp_server_name": "s", "tools": []},
+            ]},
+        ],
+    }));
+    assert_eq!(
+        Vec::from_iter(request.extra.keys()),
+        [
+            "new",
+            "context_management",
+            "output_config.other",
+            "output_config.task_budget",
+        ]
+    );
+    assert_eq!(
+        Vec::from_iter(&request.rewritten),
+        [
+            "mcp_tool_listing",
+            "messages.citations",
+            "tools.defer_loading",
+            "tools.input_examples",
+        ]
+    );
+    assert_eq!(request.messages[1], assistant(vec![text("They do.")]));
+
+    let asks = read(
+        json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "document", "citations": {"enabled": true},
+             "source": {"type": "text", "media_type": "text/plain", "data": "Tides turn."}},
+        ]}]}),
+    );
+    assert_eq!(Vec::from_iter(&asks.rewritten), ["messages.citations"]);
+    let plain = read(
+        json!({"model": "m", "messages": [{"role": "assistant", "content": [
+            {"type": "text", "text": "Hi", "citations": null},
+            {"type": "text", "text": "there", "citations": []},
+        ]}]}),
+    );
+    assert!(plain.rewritten.is_empty());
 }
 
 #[test]

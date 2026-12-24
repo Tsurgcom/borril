@@ -1,7 +1,8 @@
 //! Anthropic Messages, documented at <https://platform.claude.com/docs/en/api/messages>.
 
 use super::{
-    Codec, Sse, StreamReader, StreamWriter, allows_strict, has_mark, is_object_schema, sub_schemas,
+    Codec, Sse, StreamReader, StreamWriter, allows_strict, called, has_mark, is_object_schema,
+    returned, sub_schemas,
 };
 use crate::config::Format;
 use crate::error::Error;
@@ -27,17 +28,6 @@ pub const OTHER_MAX_TOKENS: u64 = 32_000;
 pub const REDACTED_PREFIX: &str = "redactedThinking";
 
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
-const LEFT_OUT: [&str; 8] = [
-    "cache_control",
-    "diagnostics",
-    "fallbacks",
-    "metadata",
-    "resumption",
-    "service_tier",
-    "speed",
-    "thread",
-];
 
 const ERROR_KINDS: [(u16, &str, &str); 11] = [
     (400, "invalid_request_error", "invalid_request"),
@@ -387,27 +377,24 @@ fn read_request(body: &Value) -> Result<Request, Error> {
                     let at = format!("{name}.{key}");
                     match key.as_str() {
                         "format" => request.output_schema = Some(read_output_format(value, &at)?),
-                        "effort" => effort = value.as_str(),
-                        "task_budget" => {
+                        "effort" => {
+                            let level = value.as_str();
+                            effort = Some(level.ok_or_else(|| invalid(&at, "must be a string"))?);
+                        }
+                        _ => {
                             request.extra.insert(at, value.clone());
                         }
-                        _ => return Err(only_anthropic(&at)),
                     }
                 }
             }
             "thinking" => thinking = value,
-            "context_management" => {
-                let edits = value.get("edits").and_then(Value::as_array);
-                let edits = edits.map_or(&[][..], Vec::as_slice);
-                if !edits.iter().all(|edit| kind(edit).starts_with("clear_")) {
-                    return Err(only_anthropic(name));
-                }
-                if !edits.is_empty() {
-                    request.extra.insert(name.clone(), value.clone());
-                }
-            }
+            "context_management" if value.get("edits").is_none_or(|edits| *edits == json!([])) => {}
             "mcp_servers" if *value == json!([]) => {}
             "inference_geo" if value == "global" => {}
+            "billing_policy" if value.get("bill_to").is_some_and(|payer| payer == "self") => {}
+            "billing_policy" | "compaction" | "container" | "inference_geo" | "mcp_servers" => {
+                return Err(only_anthropic(name));
+            }
             "thread" if kind(value) != "create" => {
                 return Err(Error::new(
                     400,
@@ -424,10 +411,9 @@ fn read_request(body: &Value) -> Result<Request, Error> {
                      request again without it and without the unfinished turn.",
                 ));
             }
-            _ if LEFT_OUT.contains(&name.as_str()) => {
+            _ => {
                 request.extra.insert(name.clone(), value.clone());
             }
-            _ => return Err(only_anthropic(name)),
         }
     }
     if !named_model {
@@ -509,6 +495,12 @@ fn read_tools(value: &Value, request: &mut Request) -> Result<(), Error> {
             .filter(|schema| schema.is_object())
             .cloned()
             .ok_or_else(|| invalid(&format!("{at}.input_schema"), "must be a JSON schema"))?;
+        if tool.get("defer_loading").and_then(Value::as_bool) == Some(true) {
+            request.rewritten.insert("tools.defer_loading".into());
+        }
+        if has_items(tool, "input_examples") {
+            request.rewritten.insert("tools.input_examples".into());
+        }
         request.tools.push(Tool {
             name: text_field(tool, "name", &at)?,
             description: tool
@@ -523,6 +515,11 @@ fn read_tools(value: &Value, request: &mut Request) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+fn has_items(value: &Value, name: &str) -> bool {
+    let items = value.get(name).and_then(Value::as_array);
+    items.is_some_and(|items| !items.is_empty())
 }
 
 fn read_content(
@@ -547,6 +544,10 @@ fn read_content(
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned)
         };
+        let asks_to_cite = block.pointer("/citations/enabled") == Some(&Value::Bool(true));
+        if asks_to_cite || has_items(block, "citations") {
+            rewritten.insert("messages.citations".into());
+        }
         match kind(block) {
             "text" => parts.push(Part::Text(text_field(block, "text", &at)?)),
             "image" | "document" => parts.extend(read_source(block, &at, rewritten)?),
@@ -599,8 +600,8 @@ fn read_content(
                 parts.push(Part::Text(lines.join("\n")));
             }
             "compaction" => parts.extend(optional("content").map(Part::Text)),
-            "fallback" => {
-                rewritten.insert("fallback".into());
+            dropped @ ("fallback" | "mcp_tool_listing") => {
+                rewritten.insert(dropped.into());
             }
             other => {
                 let Some(note) = server_note(block) else {
@@ -610,22 +611,25 @@ fn read_content(
                     ));
                 };
                 rewritten.insert(other.into());
-                parts.push(Part::Text(format!("\n[{note}]\n")));
+                parts.push(note);
             }
         }
     }
     Ok(parts)
 }
 
-fn server_note(block: &Value) -> Option<String> {
+fn server_note(block: &Value) -> Option<Part> {
     let text = |name: &str| block.get(name).and_then(Value::as_str).unwrap_or_default();
     let block_kind = kind(block);
     if matches!(block_kind, "server_tool_use" | "mcp_tool_use") {
-        let input = readable(block.get("input").unwrap_or(&Value::Null));
-        return Some(format!("Called {} with {input}", text("name")));
+        return Some(called(
+            text("name"),
+            block.get("input").unwrap_or(&Value::Null),
+        ));
     }
     if block_kind == "tool_reference" {
-        return Some(format!("Loaded the tool {}", text("tool_name")));
+        let name = text("tool_name");
+        return Some(Part::Text(format!("\n[Loaded the tool {name}]\n")));
     }
     let tool = block_kind.strip_suffix("_tool_result")?;
     let is_name = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
@@ -633,35 +637,14 @@ fn server_note(block: &Value) -> Option<String> {
         return None;
     }
     let result = match block.get("content").unwrap_or(&Value::Null) {
-        Value::String(text) => text.clone(),
         Value::Array(blocks) if blocks.iter().all(|block| kind(block) == "text") => {
             let texts = blocks.iter().filter_map(|block| block["text"].as_str());
-            texts.collect::<Vec<_>>().join("\n")
+            texts.collect::<Vec<_>>().join("\n").into()
         }
-        other => readable(other).to_string(),
+        other => other.clone(),
     };
     let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
-    let verb = if failed { "failed" } else { "returned" };
-    Some(format!("{tool} {verb}: {result}"))
-}
-
-fn readable(value: &Value) -> Value {
-    match value {
-        Value::Object(fields) => {
-            let is_file = kind(value) == "base64";
-            fields
-                .iter()
-                .filter(|(name, value)| {
-                    !value.is_null()
-                        && !name.starts_with("encrypted_")
-                        && !(is_file && *name == "data")
-                })
-                .map(|(name, value)| (name.clone(), readable(value)))
-                .collect()
-        }
-        Value::Array(items) => items.iter().map(readable).collect(),
-        other => other.clone(),
-    }
+    Some(returned(tool, failed, &result))
 }
 
 fn read_source(

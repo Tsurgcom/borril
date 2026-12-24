@@ -6,7 +6,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ### Changed
 
-- provider-soup no longer drops what it can't convert between API formats without a word. A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it. A setting the answer can do without is left out, earlier results of Anthropic's own tools become text, and the `x-provider-soup-changed` header names both.
+- provider-soup no longer drops what it can't convert between API formats without a word. A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it. Any other setting is left out, earlier results of a provider's own tools become text, and the `x-provider-soup-changed` header names both.
 
 ### Fixed
 

@@ -14,23 +14,6 @@ use serde_json::{Map, Value, json};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const LEFT_OUT: [&str; 14] = [
-    "cache_prompt",
-    "metadata",
-    "min_p",
-    "prediction",
-    "prompt_cache_key",
-    "prompt_cache_options",
-    "prompt_cache_retention",
-    "repetition_penalty",
-    "safety_identifier",
-    "service_tier",
-    "store",
-    "stream_options",
-    "user",
-    "verbosity",
-];
-
 /// OpenAI Chat Completions, as the client's or the provider's side.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenaiChat;
@@ -305,15 +288,16 @@ fn read_request(body: &Value) -> Result<Request, Error> {
             "top_logprobs" if count(value) == Some(0) => {}
             "logit_bias" if *value == json!({}) => {}
             "modalities" if *value == json!(["text"]) => {}
-            name if LEFT_OUT.contains(&name) => {
-                request.extra.insert(key.clone(), value.clone());
-            }
-            _ => {
+            "audio" | "logit_bias" | "logprobs" | "modalities" | "moderation"
+            | "response_format" | "top_logprobs" | "web_search_options" => {
                 return Err(bad(
                     key,
                     "works only with a provider that has the OpenAI Chat API. Leave it out for \
                      this model.",
                 ));
+            }
+            _ => {
+                request.extra.insert(key.clone(), value.clone());
             }
         }
     }
@@ -443,6 +427,13 @@ fn read_message(field: &str, message: &Value, request: &mut Request) -> Result<(
     let content = message.get("content").unwrap_or(&Value::Null);
     let content_field = format!("{field}.content");
     let mut parts = Vec::new();
+    if role != "tool" && text_of(message, "name").is_some() {
+        request.rewritten.insert("messages.name".into());
+    }
+    let notes = message.get("annotations").and_then(Value::as_array);
+    if notes.is_some_and(|notes| !notes.is_empty()) {
+        request.rewritten.insert("messages.annotations".into());
+    }
     match role {
         "system" | "developer" => {
             read_content(&content_field, content, &mut parts)?;

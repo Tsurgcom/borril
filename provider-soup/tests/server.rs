@@ -679,7 +679,7 @@ async fn settings_the_provider_cannot_have_are_refused_by_name() {
             json!({}),
             "web_search_options",
         ),
-        ("responses", "c/m", "new", json!(1), "new"),
+        ("responses", "c/m", "top_logprobs", json!(2), "top_logprobs"),
     ] {
         let mut body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
         if path == "responses" {
@@ -757,6 +757,29 @@ async fn an_answer_names_what_the_provider_did_not_get() {
     let answer = soup.post("/v1/chat/completions", body.to_string()).await;
     assert_eq!(answer.headers()[NAMES], "seed");
     assert_eq!(answer.text().await.unwrap(), CHAT_ANSWER);
+}
+
+#[tokio::test]
+async fn odd_or_many_names_do_not_break_the_header() {
+    let mock = Mock::new(vec![whole(200, "", CHAT_ANSWER); 2]).await;
+    let soup = Soup::one("openai_chat", &mock).await;
+    let mut body =
+        json!({"model": "p/m", "max_tokens": 9, "messages": [{"role": "user", "content": "hi"}]});
+    body["speed"] = "fast".into();
+    body["é, \n"] = 1.into();
+    body["x".repeat(65)] = 1.into();
+    let answer = soup.post("/v1/messages", body.to_string()).await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.headers()[NAMES], "speed, others");
+
+    for index in 0..5000 {
+        body[format!("field_{index}")] = 1.into();
+    }
+    let answer = soup.post("/v1/messages", body.to_string()).await;
+    assert_eq!(answer.status(), 200);
+    let names = answer.headers()[NAMES].to_str().unwrap();
+    assert_eq!(names.split(", ").count(), 33);
+    assert!(names.ends_with(", others"), "{names}");
 }
 
 #[tokio::test]
