@@ -4391,7 +4391,10 @@ async fn run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_fact
             .unwrap();
         collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
     }
-    let report = rt.compact(&id, None).await.unwrap();
+    let report = rt
+        .compact(&id, Some("Keep the exact port".into()))
+        .await
+        .unwrap();
     assert_eq!(report.status, CompactionStatus::Compacted);
 
     let (_, mut rx3) = rt

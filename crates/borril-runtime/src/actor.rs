@@ -1,11 +1,11 @@
 use crate::compaction::{
-    COMPACTION_UNAFFORDABLE, CompactionBill, CompactionPipeline, CompactionPipelineError,
-    CompactionReport, CompactionReserveOutcome, CompactionStatus, ModelCallTracker,
-    bookmark_compaction_entries, bookmark_pruned_candidates, compaction_custom_span,
-    compaction_failure_span, compaction_success_span, conversation_cached_at,
-    derive_compaction_plan, emit_compaction_failed, emit_compaction_finished,
-    emit_compaction_started, ensure_bookmarks_in_summary, prompt_cache_cold,
-    render_bookmark_manifest, reserve_compaction_spend, run_after_compact_hook,
+    BOOKMARKS_NOT_STORED, COMPACTION_UNAFFORDABLE, CompactionBill, CompactionBookmarks,
+    CompactionPipeline, CompactionPipelineError, CompactionReport, CompactionReserveOutcome,
+    CompactionStatus, ModelCallTracker, bookmark_compaction_entries, bookmark_pruned_candidates,
+    compaction_custom_span, compaction_failure_span, compaction_success_span,
+    conversation_cached_at, derive_compaction_plan, emit_compaction_failed,
+    emit_compaction_finished, emit_compaction_started, ensure_bookmarks_in_summary,
+    prompt_cache_cold, render_bookmark_manifest, reserve_compaction_spend, run_after_compact_hook,
     run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost, summary_cached_at,
     transcript_retry_target,
 };
@@ -2269,6 +2269,25 @@ impl<'a> ActorDriver<'a> {
                         instructions,
                     },
                 );
+                if state.pruning_between_turns.is_some() {
+                    let version = state.history_version;
+                    let exits = self.drive_effects(state, effects, false).await;
+                    let target_seq = match state.background_compaction.as_ref() {
+                        Some(bg) => bg.new_checkpoint_seq,
+                        None if state.history_version > version => state.checkpoint_seq,
+                        None => {
+                            self.exec.last_background_compaction_error =
+                                Some(BOOKMARKS_NOT_STORED.into());
+                            u64::MAX
+                        }
+                    };
+                    self.exec.compact_waiters.push(CompactWaiter {
+                        reply: sender,
+                        target_seq,
+                        joined: false,
+                    });
+                    return exits;
+                }
                 match state.background_compaction.as_ref() {
                     Some(bg) if bg.reason == CompactionReason::Manual && bg.summary.is_none() => {
                         self.exec.compact_waiters.push(CompactWaiter {
@@ -3208,6 +3227,7 @@ impl<'a> ActorDriver<'a> {
                 effects.extend(borril_kernel::step(state, ack_ev));
             }
             Effect::PruneContext {
+                reason,
                 candidates,
                 thinking_floor_seq,
                 ..
@@ -3220,6 +3240,17 @@ impl<'a> ActorDriver<'a> {
                 )
                 .await;
                 let next_ev = if edits.is_empty() {
+                    if matches!(
+                        reason,
+                        CompactionReason::Background | CompactionReason::Idle
+                    ) {
+                        emit_compaction_failed(
+                            Some(&self.handles.events),
+                            "",
+                            reason,
+                            BOOKMARKS_NOT_STORED,
+                        );
+                    }
                     KernelEvent::ContextPruningFailed {
                         detail: "could not bookmark observations for mechanical compaction".into(),
                     }
@@ -3484,13 +3515,43 @@ impl<'a> ActorDriver<'a> {
                         BeforeCompactDecision::Proceed => {
                             let conversation_model_name = conversation_model.model.clone();
                             let conversation_provider_id = conversation_model.provider.clone();
-                            let bookmarks = bookmark_compaction_entries(
+                            let CompactionBookmarks {
+                                stored: bookmarks,
+                                failed,
+                            } = bookmark_compaction_entries(
                                 store.as_ref(),
                                 &instance_id,
                                 &entries_to_summarize,
                                 now_epoch_ms(),
                             )
                             .await;
+                            if failed > 0
+                                && matches!(
+                                    reason,
+                                    CompactionReason::Background | CompactionReason::Idle
+                                )
+                            {
+                                telemetry.emit(compaction_failure_span(
+                                    &turn_id,
+                                    &instance_id,
+                                    &turn_id,
+                                    start_ns,
+                                    BOOKMARKS_NOT_STORED.into(),
+                                    None,
+                                    None,
+                                ));
+                                let _ = tx
+                                    .send(ActorInternalEvent::CompactionTaskDone {
+                                        turn_id,
+                                        reason,
+                                        new_checkpoint_seq,
+                                        outcome: CompactionTaskOutcome::Failed {
+                                            detail: BOOKMARKS_NOT_STORED.into(),
+                                        },
+                                    })
+                                    .await;
+                                return;
+                            }
                             let notebook_manifest = store
                                 .notebook_list(&instance_id, None)
                                 .await

@@ -2,7 +2,7 @@ use crate::actor::EventBus;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, HookHandler};
 use crate::spend_gate::{CallEstimate, Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
-use crate::store::{ArtifactRecord, BorrilStore, LastModelCall, TraceRecord};
+use crate::store::{ArtifactRecord, BorrilStore, LastModelCall, StoreError, TraceRecord};
 use crate::stream::{FenceScrubber, collect_provider_stream};
 use crate::telemetry::GenAiSpan;
 use crate::time::now_epoch_ms;
@@ -26,7 +26,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionStatus {
-    /// The older history was replaced by a summary.
+    /// The older history was replaced by a summary, or its large tool results by short stubs
+    /// that `read_artifact` can expand.
     Compacted,
     /// The history is too short to cut: everything is within the recent turns that stay verbatim.
     NothingToCompact,
@@ -42,7 +43,7 @@ pub struct CompactionReport {
     /// `true` when a summary was already being written and the request waited for it instead
     /// of starting a second one; the request's instructions were not used then.
     pub joined: bool,
-    /// The history sequence number the summary covers, after the request finished.
+    /// The history sequence number the last summary covers, after the request finished.
     pub checkpoint_seq: u64,
     /// Why the summary failed, when `status` is `Failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,8 +137,13 @@ pub(crate) async fn bookmark_pruned_candidates(
                 trusted: cand.trust == TrustLevel::Trusted,
             })
             .await;
-        if !matches!(stored, Ok(true)) {
-            continue;
+        match stored {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                warn_bookmark_failed(instance_id, cand.seq, &error);
+                continue;
+            }
         }
         let reason_str = match cand.reason {
             PruneReason::Superseded => "superseded",
@@ -185,12 +191,27 @@ fn extract_entry_target(tool_name: &str, args: &Value) -> Option<String> {
     }
 }
 
+fn warn_bookmark_failed(instance_id: &InstanceId, seq: u64, error: &StoreError) {
+    tracing::warn!(
+        instance_id = %instance_id.canonical(),
+        seq,
+        %error,
+        "could not store a tool result that compaction removes from the context"
+    );
+}
+
+#[derive(Default)]
+pub(crate) struct CompactionBookmarks {
+    pub stored: Vec<CompactedBookmark>,
+    pub failed: usize,
+}
+
 pub(crate) async fn bookmark_compaction_entries(
     store: &dyn BorrilStore,
     instance_id: &InstanceId,
     entries: &[FrameEntry],
     now_ms: u64,
-) -> Vec<CompactedBookmark> {
+) -> CompactionBookmarks {
     let mut call_targets: HashMap<&str, String> = HashMap::new();
     let mut active_edits: HashMap<u64, &Value> = HashMap::new();
     for entry in entries {
@@ -218,6 +239,7 @@ pub(crate) async fn bookmark_compaction_entries(
 
     let canonical = instance_id.canonical();
     let mut bookmarks = Vec::new();
+    let mut failed = 0;
     for entry in entries {
         let FrameEntryKind::ToolResult(res) = &entry.kind else {
             continue;
@@ -288,8 +310,8 @@ pub(crate) async fn bookmark_compaction_entries(
                 trusted: res.trust == TrustLevel::Trusted,
             })
             .await;
-        if matches!(stored, Ok(true)) {
-            bookmarks.push(CompactedBookmark {
+        match stored {
+            Ok(true) => bookmarks.push(CompactedBookmark {
                 artifact_id,
                 bookmark_key,
                 seq: entry.seq,
@@ -297,10 +319,18 @@ pub(crate) async fn bookmark_compaction_entries(
                 target,
                 is_error: res.is_error,
                 original_bytes: serialized.len(),
-            });
+            }),
+            Ok(false) => {}
+            Err(error) => {
+                warn_bookmark_failed(instance_id, entry.seq, &error);
+                failed += 1;
+            }
         }
     }
-    bookmarks
+    CompactionBookmarks {
+        stored: bookmarks,
+        failed,
+    }
 }
 
 fn format_bookmark_line(bk: &CompactedBookmark) -> String {
@@ -387,6 +417,9 @@ const MIN_COMPACTION_PROMPT_CHARS: usize = 48_000;
 const MAX_COMPACTION_PROMPT_CHARS: usize = 300_000;
 const MAX_OVERFLOW_RETRIES: usize = 3;
 const PROMPT_CACHE_EXPIRY_MARGIN_MS: u64 = 30_000;
+
+pub(crate) const BOOKMARKS_NOT_STORED: &str =
+    "not compacted: the tool results it would remove from the context could not be stored";
 
 pub(crate) const COMPACTION_UNAFFORDABLE: &str =
     "not compacted: the turn's spending limit has no room left for a summary";

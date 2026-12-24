@@ -19,8 +19,7 @@ use crate::permissions::{
 };
 use crate::rewind;
 use crate::state::{
-    BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint,
-    StoppedCalls, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase,
+    BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, PruningBetweenTurns, ResumePoint, StoppedCalls, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase,
     TurnState,
 };
 use crate::time::{EpochFacts, ZoneOffset, message_stamp, render_budget_note, render_epoch_date};
@@ -774,6 +773,30 @@ fn begin_pruning(
     }]
 }
 
+fn prune_between_turns(
+    state: &mut InstanceState,
+    pruning: PruningBetweenTurns,
+    compact_above: u32,
+) -> Option<Vec<Effect>> {
+    let window = state.context_window_for(pruning.use_fallback);
+    let candidates = select_mechanical_pruning(
+        &state.frame,
+        state.checkpoint_seq,
+        state.template.budget_policy.keep_recent_tokens(window),
+        pruning.estimated_before,
+        compact_above,
+        false,
+    )?;
+    let effects = begin_pruning(state, pruning.reason, candidates, pruning.estimated_before);
+    state.pruning_between_turns = Some(pruning);
+    Some(effects)
+}
+
+/// The compaction threshold at which Stage 1 is enough only if it frees half of the context.
+fn halving_threshold(estimated: u32) -> u32 {
+    (u64::from(estimated) * 5 / 8) as u32
+}
+
 fn begin_compaction(
     state: &mut InstanceState,
     reason: CompactionReason,
@@ -835,6 +858,16 @@ fn start_background_compaction(
     if estimated_before <= trigger {
         return Vec::new();
     }
+    let pruning = PruningBetweenTurns {
+        reason: CompactionReason::Background,
+        port_id: port_id.to_string(),
+        use_fallback: using_fallback,
+        estimated_before,
+    };
+    if let Some(effects) = prune_between_turns(state, pruning, trigger) {
+        return effects;
+    }
+    let budget = &state.template.budget_policy;
     let Some((cut_seq, slice)) = select_compaction_cut(
         &state.frame,
         state.checkpoint_seq,
@@ -918,6 +951,21 @@ fn handle_idle_compaction_due(
     else {
         return Vec::new();
     };
+    let compact_above = state
+        .template
+        .budget_policy
+        .idle_compaction_min_tokens
+        .unwrap_or(estimated_before)
+        .min(halving_threshold(estimated_before));
+    let pruning = PruningBetweenTurns {
+        reason: CompactionReason::Idle,
+        port_id: port_id.to_string(),
+        use_fallback,
+        estimated_before,
+    };
+    if let Some(effects) = prune_between_turns(state, pruning, compact_above) {
+        return effects;
+    }
     let effect = compaction_effect(
         state,
         CompactionReason::Idle,
@@ -955,6 +1003,31 @@ fn handle_compact_requested(
     {
         return Vec::new();
     }
+    let instructions = instructions
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if instructions.is_none() {
+        let estimated_before = estimate_current_tokens(state, port_id);
+        let pruning = PruningBetweenTurns {
+            reason: CompactionReason::Manual,
+            port_id: port_id.to_string(),
+            use_fallback,
+            estimated_before,
+        };
+        let compact_above = halving_threshold(estimated_before);
+        if let Some(effects) = prune_between_turns(state, pruning, compact_above) {
+            return effects;
+        }
+    }
+    summarize_on_request(state, port_id, use_fallback, instructions)
+}
+
+fn summarize_on_request(
+    state: &mut InstanceState,
+    port_id: &str,
+    use_fallback: bool,
+    instructions: Option<String>,
+) -> Vec<Effect> {
     let Some((cut_seq, slice)) = select_compaction_cut(
         &state.frame,
         state.checkpoint_seq,
@@ -966,9 +1039,6 @@ fn handle_compact_requested(
         return Vec::new();
     };
     let estimated_before = estimate_current_tokens(state, port_id);
-    let instructions = instructions
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
     let effect = compaction_effect(
         state,
         CompactionReason::Manual,
@@ -4635,11 +4705,63 @@ fn try_failover_to_fallback(state: &mut InstanceState) -> Option<Vec<Effect>> {
     Some(advance_from_preparing(state))
 }
 
+fn append_context_edits(
+    state: &mut InstanceState,
+    turn_id: &str,
+    edits: Vec<ContextEditReplacement>,
+    thinking_floor_seq: u64,
+) -> Option<Effect> {
+    if edits.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(edits.len());
+    for edit in edits {
+        entries.push(state.frame.push(
+            turn_id,
+            FrameEntryKind::ContextEdit {
+                target_seq: edit.target_seq,
+                replacement: Some(edit.replacement),
+            },
+            EntryMetadata::default(),
+        ));
+        state.history_version += 1;
+    }
+    state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
+    state.frame.invalidate_usage_anchor();
+    Some(Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries,
+    })
+}
+
+fn finish_pruning_between_turns(
+    state: &mut InstanceState,
+    edits: Vec<ContextEditReplacement>,
+    thinking_floor_seq: u64,
+) -> Vec<Effect> {
+    let Some(pruning) = state.pruning_between_turns.take() else {
+        return Vec::new();
+    };
+    let Some(turn_id) = epoch_turn_id(state) else {
+        return Vec::new();
+    };
+    let Some(append) = append_context_edits(state, &turn_id, edits, thinking_floor_seq) else {
+        return Vec::new();
+    };
+    if estimate_current_tokens(state, &pruning.port_id) < pruning.estimated_before {
+        state.background_compaction_stalled = false;
+    }
+    vec![append, persist_checkpoint_effect(state)]
+}
+
 fn handle_context_pruned(
     state: &mut InstanceState,
     edits: Vec<ContextEditReplacement>,
     thinking_floor_seq: u64,
 ) -> Vec<Effect> {
+    if state.active_turn.is_none() {
+        return finish_pruning_between_turns(state, edits, thinking_floor_seq);
+    }
     let (turn_id, port_id, reason, estimated_before, using_fallback) =
         match state.active_turn.as_ref() {
             Some(t) => match t.phase {
@@ -4659,29 +4781,9 @@ fn handle_context_pruned(
             None => return Vec::new(),
         };
 
-    let mut new_entries = Vec::with_capacity(edits.len());
-    for edit in edits {
-        let entry = state.frame.push(
-            turn_id.clone(),
-            FrameEntryKind::ContextEdit {
-                target_seq: edit.target_seq,
-                replacement: Some(edit.replacement),
-            },
-            EntryMetadata::default(),
-        );
-        new_entries.push(entry);
-        state.history_version += 1;
-    }
-
-    let mut effects = Vec::new();
-    if !new_entries.is_empty() {
-        state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
-        state.frame.invalidate_usage_anchor();
-        effects.push(Effect::PersistFrameAppend {
-            fence: state.fence,
-            entries: new_entries,
-        });
-    }
+    let mut effects: Vec<Effect> = append_context_edits(state, &turn_id, edits, thinking_floor_seq)
+        .into_iter()
+        .collect();
 
     let estimated_after = estimate_current_tokens(state, &port_id);
     let shrank = estimated_after < estimated_before;
@@ -4738,6 +4840,18 @@ fn count_compaction_pass(state: &mut InstanceState, estimated_after: u32) {
 }
 
 fn handle_context_pruning_failed(state: &mut InstanceState, detail: String) -> Vec<Effect> {
+    if state.active_turn.is_none() {
+        return match state.pruning_between_turns.take() {
+            Some(pruning) if pruning.reason == CompactionReason::Manual => {
+                summarize_on_request(state, &pruning.port_id, pruning.use_fallback, None)
+            }
+            Some(_) => {
+                state.background_compaction_stalled = true;
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+    }
     let (port_id, reason, estimated_before, using_fallback) = match state.active_turn.as_ref() {
         Some(t) => match t.phase {
             TurnPhase::Pruning {

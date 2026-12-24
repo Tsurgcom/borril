@@ -238,6 +238,7 @@ The kernel's tests in `borril-kernel/tests/it/` pin the rules that recovery and 
 | 20 | Stage 1 mechanical pruning prioritizes superseded reads, skips `load_skill` and the recent verbatim tail, and proceeds to `CallModel` with zero LLM summary calls. |
 | 21 | Stage 1 pruning failure or a second `ContextOverflow` after Stage 1 pruning escalates cleanly to Stage 2 `CompactContext`. |
 | 22 | Identical read-only observations in the same unpruned epoch deduplicate append-only without mutating earlier messages in the prompt prefix. |
+| 23 | Stage 1 also runs before a background, idle or requested summary, and starts no model call. When it fails, only a requested summary goes on. |
 
 `fuzz_invariants.rs` drives `step` with random event sequences from a seeded generator. After every step it checks that each projected request stays well formed for the provider wire formats.
 

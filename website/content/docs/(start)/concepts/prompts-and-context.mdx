@@ -175,13 +175,13 @@ Switching to a model with a smaller window automatically re-evaluates the contex
 
 Compaction runs in two stages, keeping every pruned tool observation recoverable verbatim via `read_artifact`.
 
-**Stage 1: observation pruning (zero model calls).** When a turn crosses the compaction threshold or hits context overflow, the kernel first checks whether replacing bulky older tool outputs with compact bookmark stubs frees enough space.
+**Stage 1: observation pruning (zero model calls).** Whenever the context is about to be compacted, the kernel first checks whether replacing bulky older tool outputs with compact bookmark stubs frees enough space.
 
 - Superseded file and directory reads are pruned first, followed by older large outputs. Loaded skills and the recent verbatim tail are never touched.
 - Every pruned output is saved verbatim as a durable multiline artifact (`art_bk_...`) and replaced in context by a compact stub with its `artifact_id`.
-- Stage 1 only runs at the threshold or on overflow (never mid-epoch), preserving prompt-cache prefix hits on normal turns.
+- Stage 1 never runs while the context is small, preserving prompt-cache prefix hits on normal turns.
 
-**Stage 2: rolling summary.** When Stage 1 can't reclaim enough room (or during background, idle, or manual compaction), Borril summarizes older history into a structured handoff:
+**Stage 2: rolling summary.** When Stage 1 can't reclaim enough room, Borril summarizes older history into a structured handoff:
 
 - Recent turns stay verbatim: roughly 20,000 tokens by default (28,000 in `borril agent`).
 - The summary uses six sections: `Goal & Constraints`, `Completed Work & Decisions`, `Files & State`, `Disproven Approaches & Open Issues`, `Recoverable Bookmarks`, and `Exact Identifiers & Next Steps`.
@@ -203,11 +203,13 @@ Which model writes a Stage 2 summary depends on cache warmth:
 | Warm | The session's primary model writes it directly by appending a summarization prompt to the cached conversation prefix. It sees every message verbatim and costs roughly the same as two regular turns. |
 | Cold (expired cache or context overflow) | The utility model summarizes a transcript capped at ~75,000 tokens, falling back to the primary model if the utility model fails. |
 
-Most compaction happens proactively in the background. When a turn finishes within 10% of the compaction threshold, Borril kicks off a warm-cache summary right after saving the reply. Incoming messages don't block on it, and Borril swaps the summary in as soon as the session is idle.
+Most compaction happens proactively in the background. When a turn finishes within 10% of the compaction threshold, Borril prunes tool outputs or kicks off a warm-cache summary right after saving the reply. Incoming messages don't block on it, and Borril swaps the summary in as soon as the session is idle.
 
 ### Manual compaction
 
 You can also trigger compaction explicitly and pass custom instructions for what to preserve. It waits for any running turn to finish and is rejected while a turn is suspended on an approval.
+
+Without instructions, Stage 1 runs first and is enough when it frees half of the context. Call it again to compact what is left: any other large tool results first, then a summary. With instructions, a model always writes a summary.
 
 ```python tab="Python"
 report = await agent.session("user-42").compact("Keep every order number.")

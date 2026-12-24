@@ -9212,3 +9212,179 @@ fn invariant_15f_a_turn_with_every_result_stored_resumes_with_a_model_call() {
     assert_eq!(users, 1, "the resumed turn keeps its one message");
     assert_eq!(next.active_turn.as_ref().unwrap().step_index, 2);
 }
+
+fn instance_with_old_tool_results(budget: impl FnOnce(&mut BudgetPolicy)) -> InstanceState {
+    let (mut s, overhead) = idle_compaction_instance(false, None);
+    let policy = &mut Arc::make_mut(&mut s.template).budget_policy;
+    policy.max_context_tokens = overhead + 20_000;
+    budget(policy);
+    for n in 0..4 {
+        let call_id = format!("old{n}");
+        s.frame.push(
+            "t0",
+            FrameEntryKind::AssistantToolCalls {
+                text: None,
+                reasoning_blocks: vec![],
+                calls: vec![PendingToolCall::new(
+                    call_id.clone(),
+                    "read",
+                    json!({"path": format!("src/{n}.rs")}),
+                )],
+            },
+            EntryMetadata::default(),
+        );
+        s.frame.push(
+            "t0",
+            FrameEntryKind::ToolResult(ToolCallResult::new(
+                call_id,
+                "read",
+                json!({"content": "x".repeat(14_000)}),
+                false,
+                TrustLevel::Trusted,
+                None,
+            )),
+            EntryMetadata::default(),
+        );
+    }
+    s
+}
+
+fn pruning(effects: &[Effect]) -> Option<(CompactionReason, Vec<u64>, u64)> {
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CompactContext { .. })),
+        "{effects:?}"
+    );
+    effects.iter().find_map(|e| match e {
+        Effect::PruneContext {
+            reason,
+            candidates,
+            thinking_floor_seq,
+            ..
+        } => Some((
+            *reason,
+            candidates.iter().map(|c| c.seq).collect(),
+            *thinking_floor_seq,
+        )),
+        _ => None,
+    })
+}
+
+fn summary_reason(effects: &[Effect]) -> Option<CompactionReason> {
+    effects.iter().find_map(|e| match e {
+        Effect::CompactContext { reason, .. } => Some(*reason),
+        _ => None,
+    })
+}
+
+fn finish_pruning_between_turns(s: &mut InstanceState, targets: &[u64], floor: u64) -> (u32, u32) {
+    let before = s.context_usage().unwrap().tokens;
+    let e = step(
+        s,
+        KernelEvent::ContextPruned {
+            edits: targets
+                .iter()
+                .map(|seq| ContextEditReplacement {
+                    target_seq: *seq,
+                    replacement: json!({"compacted_observation": true, "artifact_id": "a"}),
+                })
+                .collect(),
+            thinking_floor_seq: floor,
+        },
+    );
+    let [
+        Effect::PersistFrameAppend { entries, .. },
+        Effect::PersistCheckpoint {
+            checkpoint_seq: 0,
+            thinking_floor_seq,
+            ..
+        },
+    ] = e.as_slice()
+    else {
+        panic!("the edits are stored and nothing else happens: {e:?}");
+    };
+    assert_eq!(entries.len(), targets.len());
+    assert_eq!(*thinking_floor_seq, floor);
+    assert!(s.background_compaction.is_none());
+    assert!(s.active_turn.is_none());
+    (before, s.context_usage().unwrap().tokens)
+}
+
+#[test]
+fn stage_1_replaces_a_background_summary() {
+    let mut s = instance_with_old_tool_results(|b| b.compact_ahead_percent = 40);
+    let e = complete_turn(&mut s, "t1", "short");
+    let (reason, targets, floor) = pruning(&e).expect("Stage 1 runs");
+    assert_eq!(reason, CompactionReason::Background);
+    let (before, after) = finish_pruning_between_turns(&mut s, &targets, floor);
+    assert!(after < before, "{after} of {before}");
+
+    let e = complete_turn(&mut s, "t2", "short");
+    assert_eq!(pruning(&e), None, "the context is small again");
+}
+
+#[test]
+fn stage_1_replaces_an_idle_summary() {
+    let mut s = instance_with_old_tool_results(|b| {
+        b.idle_compaction_min_tokens = Some(b.max_context_tokens - 14_000);
+    });
+    let e = complete_turn(&mut s, "t1", "short");
+    assert!(armed_idle_compaction(&e).is_some(), "{e:?}");
+    let e = idle_compaction_due(&mut s, false);
+    let (reason, targets, floor) = pruning(&e).expect("Stage 1 runs");
+    assert_eq!(reason, CompactionReason::Idle);
+    let (before, after) = finish_pruning_between_turns(&mut s, &targets, floor);
+    assert!(after * 2 <= before, "{after} of {before}");
+    assert!(idle_compaction_due(&mut s, false).is_empty());
+}
+
+#[test]
+fn stage_1_answers_a_compaction_request_without_instructions() {
+    let mut s = instance_with_old_tool_results(|_| {});
+    complete_turn(&mut s, "t1", "short");
+    let e = compact_requested(&mut s, Some("keep the numbers"));
+    assert_eq!(summary_reason(&e), Some(CompactionReason::Manual));
+
+    let mut s = instance_with_old_tool_results(|_| {});
+    complete_turn(&mut s, "t1", "short");
+    let e = compact_requested(&mut s, Some("  "));
+    let (reason, targets, floor) = pruning(&e).expect("Stage 1 runs");
+    assert_eq!(reason, CompactionReason::Manual);
+    let (before, after) = finish_pruning_between_turns(&mut s, &targets, floor);
+    assert!(after * 2 <= before, "{after} of {before}");
+
+    let e = compact_requested(&mut s, None);
+    let (_, rest, floor) = pruning(&e).expect("one large result is left");
+    assert!(rest.iter().all(|seq| !targets.contains(seq)));
+    finish_pruning_between_turns(&mut s, &rest, floor);
+
+    let e = compact_requested(&mut s, None);
+    assert_eq!(
+        summary_reason(&e),
+        Some(CompactionReason::Manual),
+        "with no large result left, a model writes a summary"
+    );
+}
+
+#[test]
+fn failed_pruning_between_turns_is_summarized_only_for_a_person_who_asked() {
+    let failed = || KernelEvent::ContextPruningFailed {
+        detail: "disk full".into(),
+    };
+    let mut s = instance_with_old_tool_results(|b| b.compact_ahead_percent = 40);
+    assert!(pruning(&complete_turn(&mut s, "t1", "short")).is_some());
+    assert!(step(&mut s, failed()).is_empty());
+    assert!(
+        complete_turn(&mut s, "t2", "short")
+            .iter()
+            .all(|e| matches!(e, Effect::EmitHostEvent(_))),
+        "a store that failed is not asked again after every turn"
+    );
+
+    let mut s = instance_with_old_tool_results(|_| {});
+    complete_turn(&mut s, "t1", "short");
+    assert!(pruning(&compact_requested(&mut s, None)).is_some());
+    let e = step(&mut s, failed());
+    assert_eq!(summary_reason(&e), Some(CompactionReason::Manual));
+}

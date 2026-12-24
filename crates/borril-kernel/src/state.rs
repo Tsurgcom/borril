@@ -538,6 +538,15 @@ pub struct BackgroundCompaction {
     pub epoch: Option<crate::time::EpochFacts>,
 }
 
+/// Stage 1 pruning that runs while the instance has no turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruningBetweenTurns {
+    pub reason: CompactionReason,
+    pub port_id: String,
+    pub use_fallback: bool,
+    pub estimated_before: u32,
+}
+
 pub struct Hydration {
     pub history_version: u64,
     pub checkpoint_seq: u64,
@@ -585,6 +594,7 @@ pub struct InstanceState {
     pub summary_floor_seq: u64,
     pub background_compaction: Option<BackgroundCompaction>,
     pub background_compaction_stalled: bool,
+    pub pruning_between_turns: Option<PruningBetweenTurns>,
     pub active_turn: Option<TurnState>,
     pub suspended: Option<SuspendedSnapshot>,
     /// Receipts that calls of the suspended turn left before they had to wait.
@@ -645,6 +655,7 @@ impl InstanceState {
             summary_floor_seq: 0,
             background_compaction: None,
             background_compaction_stalled: false,
+            pruning_between_turns: None,
             active_turn: None,
             suspended: None,
             suspended_receipts: Vec::new(),

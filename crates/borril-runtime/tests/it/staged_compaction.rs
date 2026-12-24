@@ -322,6 +322,82 @@ async fn stage1_mechanical_compaction_prunes_without_llm_summary_and_recovers_af
 }
 
 #[tokio::test]
+async fn a_requested_compaction_prunes_tool_results_without_a_summary_and_survives_a_restart() {
+    let dir = std::env::temp_dir().join(format!("borril-prune-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("state.sqlite");
+    let runtime = async |provider: &Arc<ScriptedProvider>| {
+        RuntimeBuilder::new()
+            .store(Arc::new(SqliteStore::open_file(&db_path).unwrap()))
+            .provider(provider.clone())
+            .agent(
+                AgentDef::new("coder")
+                    .model("mock/demo")
+                    .tools([READ_ARTIFACT_TOOL])
+                    .with_tool(tool_fn("fetch_chunk", fetch_chunk))
+                    .budget_policy(BudgetPolicy {
+                        compact_keep_recent_tokens: 1,
+                        ..BudgetPolicy::default()
+                    }),
+            )
+            .build()
+            .await
+            .unwrap()
+    };
+    let fetch = |id: &str, marker: &str| {
+        tool_call_events(id, "fetch_chunk", json!({"name": id, "marker": marker}))
+    };
+
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            fetch("c1", "ALPHA_41"),
+            fetch("c2", "BETA_42"),
+            text_events("Fetched."),
+        ],
+    ));
+    let rt = runtime(&provider).await;
+    let session = rt.session("coder", "u1");
+    session.run("Fetch two chunks").await.unwrap();
+    let report = session.compact(None).await.unwrap();
+    assert_eq!(report.status, CompactionStatus::Compacted, "{report:?}");
+    assert_eq!(report.checkpoint_seq, 0, "no summary covers the history");
+    assert_eq!(
+        provider.seen_requests().len(),
+        3,
+        "no model wrote a summary"
+    );
+    rt.shutdown().await;
+
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Dynamic(Arc::new(|req| {
+                assert!(find_stub_artifact_id(req, "c2").is_some());
+                let artifact_id = find_stub_artifact_id(req, "c1").expect("a stub");
+                tool_call_events(
+                    "c3",
+                    READ_ARTIFACT_TOOL,
+                    json!({"artifact_id": artifact_id, "query": "ALPHA_41"}),
+                )
+            })),
+            ScriptedTurn::Dynamic(Arc::new(|req| {
+                text_events(&find_tool_result(req, "c3").unwrap().to_string())
+            })),
+        ],
+    ));
+    let rt = runtime(&provider).await;
+    let reply = rt.session("coder", "u1").run("Look again").await.unwrap();
+    assert!(
+        reply.text.contains("CRITICAL_FINDING=ALPHA_41"),
+        "{}",
+        reply.text
+    );
+    rt.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn stage2_structured_compaction_persists_bookmarks_and_guarantees_recovery_section() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let seen_compaction_prompt: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -397,7 +473,10 @@ async fn stage2_structured_compaction_persists_bookmarks_and_guarantees_recovery
     let session = rt.session("auditor", "u1");
     session.run("turn 1").await.unwrap();
     session.run("turn 2").await.unwrap();
-    let report = session.compact(None).await.unwrap();
+    let report = session
+        .compact(Some("Keep the audit findings".into()))
+        .await
+        .unwrap();
     assert_eq!(report.status, CompactionStatus::Compacted);
 
     let prompt_text = seen_compaction_prompt

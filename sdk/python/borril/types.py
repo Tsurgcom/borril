@@ -634,7 +634,8 @@ class CompactionReport(TypedDict, total=False):
     Attributes:
         status: `"compacted"`, `"nothing_to_compact"` or `"failed"`.
         joined: Whether it waited for a summary that was already running.
-        checkpoint_seq: The history position the summary covers.
+        checkpoint_seq: The history position the last summary covers. It stays the
+            same when replacing old tool results was enough.
         detail: Why it failed.
     """
 

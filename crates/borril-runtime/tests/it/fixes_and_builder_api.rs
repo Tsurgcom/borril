@@ -179,6 +179,7 @@ struct FaultyStore {
     inner: Arc<SqliteStore>,
     busy_appends_left: AtomicUsize,
     fail_next_commit: AtomicBool,
+    fail_artifacts: AtomicBool,
     idle_before_claim_ms: u64,
     refuse_reads: AtomicBool,
     refused_reads: AtomicUsize,
@@ -951,6 +952,9 @@ impl BorrilStore for FaultyStore {
         &self,
         artifact: &borril_runtime::store::ArtifactRecord,
     ) -> Result<bool, borril_runtime::store::StoreError> {
+        if self.fail_artifacts.load(Ordering::SeqCst) {
+            return Err(borril_runtime::store::StoreError::Db("disk full".into()));
+        }
         self.inner.store_turn_artifact(artifact).await
     }
     async fn append_turn_trace(
@@ -1108,6 +1112,7 @@ async fn c3_transient_busy_retries_and_io_error_releases_lease_cleanly() {
         inner: inner.clone(),
         busy_appends_left: AtomicUsize::new(2),
         fail_next_commit: AtomicBool::new(false),
+        fail_artifacts: AtomicBool::new(false),
         idle_before_claim_ms: 0,
         refuse_reads: AtomicBool::new(false),
         refused_reads: AtomicUsize::new(0),
@@ -1179,6 +1184,7 @@ async fn cold_cache_compaction_summarizes_a_capped_transcript_instead_of_resendi
             inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
             busy_appends_left: AtomicUsize::new(0),
             fail_next_commit: AtomicBool::new(false),
+            fail_artifacts: AtomicBool::new(false),
             idle_before_claim_ms: 3_600_000,
             refuse_reads: AtomicBool::new(false),
             refused_reads: AtomicUsize::new(0),
@@ -3026,6 +3032,7 @@ fn faulty_store(hold: Option<Arc<StoreHold>>) -> Arc<FaultyStore> {
         inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
         busy_appends_left: AtomicUsize::new(0),
         fail_next_commit: AtomicBool::new(false),
+        fail_artifacts: AtomicBool::new(false),
         idle_before_claim_ms: 0,
         refuse_reads: AtomicBool::new(false),
         refused_reads: AtomicUsize::new(0),
@@ -3463,4 +3470,101 @@ async fn cancel_turn_reaches_a_turn_between_the_queue_and_its_start() {
             .unwrap()
     );
     rt.shutdown().await;
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PageArgs {
+    chars: usize,
+}
+
+async fn page(args: PageArgs, _cx: ToolCx) -> Result<Value, ToolError> {
+    Ok(serde_json::json!({ "page": "x".repeat(args.chars) }))
+}
+
+#[tokio::test]
+async fn tool_results_that_cannot_be_stored_stop_a_background_summary_but_not_a_requested_one() {
+    let ends = |stop_reason| ProviderEvent::Completed {
+        stop_reason,
+        usage: TokenUsage::default(),
+    };
+    let says = |text: &str| {
+        vec![
+            ProviderEvent::TextDelta(text.into()),
+            ends(StopReason::EndTurn),
+        ]
+    };
+    let answer: String = (0..700)
+        .map(|n| format!("Swing {n} takes two seconds. "))
+        .collect();
+    for (page_chars, text) in [(24_000, "Read."), (4_000, answer.as_str())] {
+        let store = Arc::new(FaultyStore {
+            inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
+            busy_appends_left: AtomicUsize::new(0),
+            fail_next_commit: AtomicBool::new(false),
+            fail_artifacts: AtomicBool::new(true),
+            idle_before_claim_ms: 0,
+            hold: None,
+        });
+        let provider = Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![
+                vec![
+                    ProviderEvent::ToolCallReady {
+                        index: 0,
+                        call_id: "p1".into(),
+                        name: "page".into(),
+                        args: serde_json::json!({ "chars": page_chars }),
+                    },
+                    ends(StopReason::ToolUse),
+                ],
+                says(text),
+                says("Yes."),
+                says("The user read a page."),
+            ],
+        ));
+        let rt = BorrilRuntime::builder()
+            .store(store)
+            .provider(provider.clone())
+            .agent(
+                AgentDef::new("reader")
+                    .model("mock/demo-1")
+                    .with_tool(tool_fn("page", page))
+                    .budget_policy(BudgetPolicy {
+                        max_context_tokens: 10_000,
+                        compact_reserve_tokens: 100,
+                        compact_keep_recent_tokens: 10,
+                        compact_ahead_percent: 50,
+                        ..BudgetPolicy::default()
+                    }),
+            )
+            .build()
+            .await
+            .unwrap();
+        let session = rt.session("reader", "u1");
+        let mut events = session.events();
+        session.run("Read the page").await.unwrap();
+        session.run("Is that all?").await.unwrap();
+        let failure = within("the background compaction fails", async {
+            loop {
+                if let borril_runtime::AgentEvent::CompactionFailed { reason, detail, .. } =
+                    events.recv().await.expect("the runtime is open")
+                {
+                    return (reason, detail);
+                }
+            }
+        })
+        .await;
+        assert_eq!(failure.0, borril_kernel::CompactionReason::Background);
+        assert!(failure.1.contains("could not be stored"), "{}", failure.1);
+        assert_eq!(provider.seen_requests().len(), 3, "no summary was written");
+
+        let report = session.compact(None).await.unwrap();
+        assert_eq!(
+            report.status,
+            borril_runtime::CompactionStatus::Compacted,
+            "{report:?}"
+        );
+        assert_eq!(provider.seen_requests().len(), 4);
+        rt.shutdown().await;
+    }
 }

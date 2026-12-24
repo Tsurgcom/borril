@@ -1064,7 +1064,10 @@ export interface CompactionReport {
   readonly status?: string;
   /** Whether it waited for a summary that was already running. */
   readonly joined?: boolean;
-  /** The history position the summary covers. */
+  /**
+   * The history position the last summary covers. It stays the same when replacing old tool
+   * results was enough.
+   */
   readonly checkpointSeq?: number;
   /** Why it failed. */
   readonly detail?: string;

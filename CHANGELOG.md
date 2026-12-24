@@ -34,6 +34,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Rust: `EntryMetadata` has a new public field, `carried`, for what a compaction keeps of the messages it dropped. Code that builds the struct field by field needs it.
 - Rust: `ProviderCapabilities` has a new field, `extended_cache_ttl_secs`, for how long a provider keeps a prompt when asked for its longer cache lifetime. Code that builds the struct field by field needs it.
 - Rust: the OpenAI Responses adapter no longer sends `prompt_cache_retention: "24h"` when a host asks for `CacheRetention::Extended`. GPT-5.6 and later replaced that parameter. For an older model, set it in `extra_body`.
+- Compaction between turns first replaces old tool results with stubs that `read_artifact` can expand, as compaction inside a turn already did, and asks a model for a summary only when that doesn't free enough. This covers background and idle compaction, and a request to compact without instructions.
+- Rust: `TokenUsage` has the new field `cache_write_1h_tokens`, `ModelPricing` has `cache_write_1h_per_mtok_usd` and `long_prompt`, and `PricingPatch` has `long_prompt`. A store you wrote yourself fills in `HydratedInstance::last_model_call`, which replaces `last_active_at_ms`. `run_cached_compaction` returns what a failed attempt used beside its error.
 
 ### Fixed
 
@@ -96,6 +98,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - The context estimate no longer counts the last reply twice, so a conversation with long replies is not compacted too early and its reported context size is right.
 - Requests with a long prompt are priced at the higher rate the provider charges for them: over 100,000 tokens on Claude Haiku 5.5, over 272,000 on most GPT models and over 200,000 on Gemini 3.1 Pro. They were counted at the normal rate, up to five times too low, in spend limits and traces. This includes the same models on OpenRouter, and through provider-soup when it says that long prompts cost more.
 - Tokens that OpenAI models write to the prompt cache are counted and priced as cache writes instead of plain input.
+- A background or idle summary stops when the tool results it would remove can't be stored. They used to disappear from the context with no way to read them again.
 
 ## [0.4.1] - 2026-12-24
 

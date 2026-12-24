@@ -5,8 +5,6 @@
 Long-running agents keep exact facts and stay cheap, on whichever model is actually serving them.
 
 - **Budget per model.** Recompute the usable context whenever the model changes, including failover to a smaller fallback and resuming a suspended turn.
-- **Recoverable compaction.** Before an observation is summarized away, store it verbatim under a stable bookmark, so one `load(id)` tool can bring it back exactly ([Kim et al.](https://arxiv.org/abs/2612.12493)).
-- **Staged compaction.** Remove duplicates and stub old tool output before paying for a summary, then fall back through a deterministic ladder if the summary fails. Run compaction in the background near the threshold and adopt it only if history hasn't changed.
 
 ## Why
 

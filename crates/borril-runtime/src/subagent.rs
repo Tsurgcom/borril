@@ -3266,7 +3266,8 @@ impl ChildLoop {
                     &entries_to_summarize,
                     now_epoch_ms(),
                 )
-                .await;
+                .await
+                .stored;
                 let notebook_manifest = self
                     .rt
                     .store
