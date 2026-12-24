@@ -347,6 +347,7 @@ struct Parsed {
     vouched: bool,
     tangled: bool,
     braced: bool,
+    grouped: bool,
 }
 
 fn adjoining(command: &str, blanks: &[char], pairs: &[[char; 2]]) -> bool {
@@ -544,6 +545,7 @@ fn parse(command: &str) -> Parsed {
         vouched: p.vouched,
         tangled: tangled(command),
         braced: braced(command),
+        grouped: command.contains(['(', '{', '`']),
     }
 }
 
@@ -569,8 +571,10 @@ pub fn split_command(command: &str) -> (Vec<String>, bool) {
 
 fn loose_readings(command: &str) -> [Parsed; 2] {
     [quotes_kept(command), quotes_opened(command)].map(|reading| Parsed {
+        vouched: false,
         tangled: tangled(command),
         braced: braced(command),
+        grouped: command.contains(['(', '{', '`']),
         ..parse(&reading)
     })
 }
@@ -1654,9 +1658,7 @@ fn part_floor(
         if SHELLS.contains(&prog)
             && let Some(at) = args
                 .iter()
-                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-            && let Some(inner) = args.get(at + 1)
-            && let Some(reason) = floor_of(cx, inner, dirs, depth + 1)
+                .find_map(|inner| floor_of(cx, inner, dirs, depth + 1))
         {
             return Some(reason);
         }
@@ -2003,6 +2005,7 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
         let mut entry = match join {
             Join::And => succeeded.clone(),
             Join::Or => failed.clone(),
+    let followed = parsed.vouched || !parsed.grouped;
             Join::Next | Join::Pipe => {
                 let mut all = succeeded.clone();
                 merge(&mut all, &failed);
@@ -2030,7 +2033,7 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
             {
                 merge(&mut change.to, &seen);
             }
-            if change.certain && piped == 0 && !part.background_in_sh {
+            if change.certain && followed && piped == 0 && !part.background_in_sh {
                 after = change.to;
             } else {
                 merge(&mut after, &change.to);
@@ -2058,8 +2061,13 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
         merge(&mut seen, &succeeded);
         merge(&mut seen, &failed);
         if group[piped].background {
-            succeeded.clone_from(&base);
-            failed.clone_from(&base);
+            if parsed.vouched && !compound {
+                succeeded.clone_from(&base);
+                failed.clone_from(&base);
+            } else {
+                merge(&mut succeeded, &base);
+                merge(&mut failed, &base);
+            }
         }
         while let Some(turns) = loops.next_if(|turns| turns.end <= at) {
             let mut inside = succeeded.clone();

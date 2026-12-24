@@ -1285,6 +1285,89 @@ fn in_mode(settings: &PermissionSettings, mode: PermissionMode, command: &str) -
     )
 }
 
+fn runs_past_a_deny_rule(cases: &[(&str, &str)]) -> Vec<String> {
+    let mut ran = Vec::new();
+    for (command, deny) in cases {
+        for rules in [vec!["bash=allow", *deny], vec![*deny]] {
+            let settings = ruled_shell(&rules);
+            for mode in MODES {
+                let decision = in_mode(&settings, mode, command);
+                if !matches!(decision, Decision::Deny(_)) {
+                    ran.push(format!("{command:?}, {rules:?}, {mode:?}: {decision:?}"));
+                }
+            }
+        }
+    }
+    ran
+}
+
+#[test]
+fn a_background_command_in_a_group_keeps_the_cd_before_the_group() {
+    let key = "read(secrets/key)=deny";
+    let ran = runs_past_a_deny_rule(&[
+        (
+            "cd ~/.ssh && { true & cat id_rsa; }",
+            "read(~/.ssh/**)=deny",
+        ),
+        (
+            "cd ~/.ssh && (true & cat id_rsa)",
+            "read(~/.ssh/id_rsa)=deny",
+        ),
+        ("(cd web || (exit); cat key)", "read(key)=deny"),
+        ("cd secrets && { true & cat key; }", key),
+        ("cd secrets && (true & cat key)", key),
+        ("cd secrets && if true & then cat key; fi", key),
+        ("cd secrets && while true & do cat key; done", key),
+        ("cd secrets && time { true & cat key; }", key),
+        ("cd secrets && { cd a && true & cat key; }", key),
+        ("cd secrets && { cd a || cd b && true & cat key; }", key),
+        ("cd secrets && { true & }; cat key", key),
+        (
+            "cd web && { npm start & sleep 2; cat ../secrets/key; }",
+            key,
+        ),
+        ("cd web; true && cd ../secrets & cat ../secrets/key", key),
+    ]);
+    assert!(ran.is_empty(), "{}", ran.join("\n"));
+
+    let root = "/home/me/work/of/2026/proj";
+    let policy = ShellPolicy {
+        root: root.into(),
+        read_tool: Some("read".into()),
+        sandboxed: true,
+        guarded: vec![format!("{root}/.borril")],
+    };
+    for command in [
+        "cd .borril && { true & rm x; }",
+        "cd .. && { true & echo > x; }",
+        "cd / && { true & rm -r home; }",
+    ] {
+        let floor = classify_shell(command, &policy, Some("/home/me")).floor;
+        assert!(floor.is_some(), "{command}");
+    }
+}
+
+#[test]
+fn a_cd_that_a_group_may_skip_or_undo_leaves_the_folder_before_it() {
+    let here = "read(key)=deny";
+    let ran = runs_past_a_deny_rule(&[
+        ("{ true; } || cd web && { cat key; }", here),
+        ("(true) || cd web && (cat key)", here),
+        ("(cd web) || cd docs && (cat key)", here),
+        ("(cd web) && cat key", here),
+        ("(false; cd ..) || cd web && cat key", here),
+        ("true || (true; cd web) && (cat key)", here),
+    ]);
+    assert!(ran.is_empty(), "{}", ran.join("\n"));
+}
+
+#[test]
+fn a_command_after_a_background_list_starts_where_the_list_did() {
+    let settings = ruled_shell(&["read(secrets/**)=deny"]);
+    let decision = in_mode(&settings, PermissionMode::Ask, "cd secrets && ls & cat key");
+    assert!(!matches!(decision, Decision::Deny(_)), "{decision:?}");
+}
+
 fn large_shell_commands() -> Vec<(&'static str, String, &'static str)> {
     let nested = |wrapper: &str, times: usize, inner: &str| {
         (0..times).fold(inner.to_string(), |inner, _| {
