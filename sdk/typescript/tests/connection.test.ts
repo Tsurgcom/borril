@@ -1015,6 +1015,28 @@ describe("tools, gates and hooks", () => {
     await client.registerTemplate(new Template({ ...base, allowedTools: [group, "other"] }));
     assert.deepEqual(calls[0]?.[1].allowed_tools, ["notes_lookup", "notes_list", "other"]);
   });
+
+  test("a template's tools replace others of the same name", async () => {
+    const { client, calls } = stub(() => ({ ok: true, id: "a" }));
+    const look = (version: string) => tool({ name: "look", run: () => version });
+    const runs = () => client._tools.get("look")?.call({});
+    const registrations = () => calls.filter(([method]) => method === "registry.register_tool");
+    const definition = { name: "look", run: () => "v3" };
+    const upsert = (each: ReturnType<typeof look> | typeof definition) =>
+      client.upsertTemplate({ id: "a", model: "sp/m", tools: [each] });
+    await upsert(look("v1"));
+    assert.equal(runs(), "v1");
+    await upsert(look("v2"));
+    assert.equal(runs(), "v2");
+    await upsert(definition);
+    await upsert(definition);
+    assert.equal(runs(), "v3");
+    assert.equal(registrations().length, 3);
+    const base = template("a");
+    await client.registerTemplate(new Template({ ...base, allowedTools: [look("v4")] }));
+    assert.equal(runs(), "v4");
+    assert.equal(registrations().length, 4);
+  });
 });
 
 describe("daemon log lines", () => {
@@ -1311,6 +1333,16 @@ describe("the handshake", () => {
       client.upsertTemplate({ id: "c", model: "sp/m", utilityModel: "sp/u" }),
       BorrilProtocolError,
     );
+  });
+
+  test("a queued template's own tools are registered before it", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    const queued = new Template({ ...template("a"), allowedTools: [lookup()] });
+    await open(t, daemon, {}, (each) => each.addTemplate(queued));
+    assert.deepEqual(daemon.peer().methods().slice(-2), [
+      "registry.register_tool",
+      "registry.register_template",
+    ]);
   });
 
   test("a reconnect repeats the hook registration with the handlers added since", async (t) => {

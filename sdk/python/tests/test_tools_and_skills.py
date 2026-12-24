@@ -18,11 +18,16 @@ from borril import (
     Agent,
     BorrilClient,
     Concurrency,
+    ModelPolicy,
+    ModelRef,
     Plugin,
+    Port,
     ProviderSpec,
     Skill,
+    Template,
     Tool,
     ToolArgumentError,
+    ToolResult,
     Trust,
     tool,
 )
@@ -528,6 +533,87 @@ class TestToolInvocation(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "'first' raised StopIteration"):
             await asyncio.wait_for(first.invoke(None, {"items": []}), 5)
+
+
+class TestTemplateTools(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def look(version: str) -> Tool:
+        def look() -> str:
+            """Look."""
+            return version
+
+        return tool(look)
+
+    @staticmethod
+    def template(*tools: Any) -> Template:
+        return Template(
+            id="a",
+            persona="p",
+            model_policy=ModelPolicy(primary=ModelRef(provider="sp", model="m")),
+            allowed_tools=list(tools),
+            ports=[Port(id="chat")],
+        )
+
+    async def test_a_templates_tools_replace_others_of_the_same_name(self) -> None:
+        client = BorrilClient()
+        sent: list[str] = []
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            sent.append(method)
+            return {"ok": True}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        for version in ("v1", "v2"):
+            await client.upsert_template(
+                id="a", model="sp/m", instructions="", tools=[self.look(version)]
+            )
+            self.assertEqual(client._tools["look"].fn(), version)
+
+        def look() -> str:
+            """Look."""
+            return "v3"
+
+        held = tool(look, permission="ask")
+        for item in (held, look, held):
+            await client.upsert_template(
+                id="a", model="sp/m", instructions="", tools=[item]
+            )
+            self.assertIs(client._tools["look"], held)
+        self.assertEqual(sent.count("registry.register_tool"), 3)
+        await client.register_template(self.template(self.look("v4")))
+        self.assertEqual(client._tools["look"].fn(), "v4")
+        self.assertEqual(sent.count("registry.register_tool"), 4)
+
+    async def test_a_template_may_not_replace_an_agents_tool(self) -> None:
+        provider = ProviderSpec.scripted("sp", [[("look", {})], "ok"])
+        mine = self.look("mine")
+        async with Agent(
+            model="sp/m", tools=[mine], provider=provider, borrild_bin=BORRILD_BIN
+        ) as agent:
+            client = agent.client
+            await client.upsert_template(id="a", model="sp/m", tools=[mine])
+            for given in (self.look("other"), self.look("other").fn):
+                with self.assertRaisesRegex(ValueError, "different tool named 'look'"):
+                    await client.upsert_template(id="b", model="sp/m", tools=[given])
+            with self.assertRaisesRegex(ValueError, "different tool named 'look'"):
+                await client.register_template(self.template(self.look("other")))
+            results = [
+                event.content
+                async for event in agent.stream("look")
+                if isinstance(event, ToolResult)
+            ]
+        self.assertEqual(results, ["mine"])
+
+    async def test_a_queued_template_brings_its_own_tools(self) -> None:
+        client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+        client.add_provider(ProviderSpec.scripted("sp", [[("look", {})], "ok"]))
+        client.add_template(self.template(self.look("seen")))
+        async with client:
+            events = [
+                event async for event in client.dispatch_stream("a:u", "chat", "hi")
+            ]
+        results = [e.data["result"] for e in events if e.type == "tool.finished"]
+        self.assertEqual(results, ["seen"])
 
 
 class TestSkillFiles(unittest.TestCase):

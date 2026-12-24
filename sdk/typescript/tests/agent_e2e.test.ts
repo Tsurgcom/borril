@@ -24,12 +24,15 @@ import {
   command,
   DailySpend,
   DialogAnswer,
+  ModelPolicy,
   ModelPricing,
+  ModelRef,
   Permission,
   PermissionMode,
   PLAN_APPROVAL_KIND,
   Plugin,
   type PluginOptions,
+  Port,
   Proactive,
   type ProactiveEvent,
   ProviderSpec,
@@ -41,6 +44,7 @@ import {
   Subagent,
   SubagentResult,
   s,
+  Template,
   TimeSettings,
   type ToolContext,
   ToolResult,
@@ -380,6 +384,33 @@ test("agents sharing a client may share a tool instance or a plain function", as
   const first = await start(t, { name: "first", tools: tools(), provider: scripted("ok") });
   const options = { model: SCRIPTED, tools: tools(), client: first.client };
   await new Agent({ ...options, name: "second" }).start();
+});
+
+test("a template may not replace an agent's tool", async (t) => {
+  const mine = new TenantLookup("mine");
+  const provider = scripted([["lookup", {}]], "done");
+  const agent = await start(t, { tools: [mine], provider });
+  const { client } = agent;
+  const refused = { name: "BorrilValueError", message: /different tool named 'lookup'/ };
+  const upsert = (tools: TenantLookup[]) =>
+    client.upsertTemplate({ id: "a", model: SCRIPTED, tools });
+  await upsert([mine]);
+  await assert.rejects(upsert([new TenantLookup("other")]), refused);
+  const template = new Template({
+    id: "b",
+    persona: "p",
+    modelPolicy: new ModelPolicy({
+      primary: new ModelRef({ provider: "anthropic", model: "claude-sonnet-5-5" }),
+    }),
+    allowedTools: [new TenantLookup("other")],
+    ports: [new Port({ id: "chat" })],
+  });
+  await assert.rejects(client.registerTemplate(template), refused);
+  const seen: string[] = [];
+  for await (const event of agent.stream("look it up")) {
+    if (event.type === "tool_result") seen.push(String(event.content));
+  }
+  assert.deepEqual(seen, ["mine"]);
 });
 
 test("a hook added to a connected client guards the next agent", async (t) => {

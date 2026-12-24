@@ -1388,8 +1388,6 @@ class BorrilClient:
                     if name not in resolved:
                         resolved.append(name)
             elif isinstance(item, Tool):
-                if item.name not in self._tools:
-                    self._tools[item.name] = item
                 if item.name not in resolved:
                     resolved.append(item.name)
             elif isinstance(item, str):
@@ -2543,9 +2541,10 @@ class BorrilClient:
 
         Replaces any template with the same id. A template is an immutable
         snapshot: new sessions use the new registration, while loaded sessions
-        keep the snapshot they started with until they hibernate. Allowed
-        tools given as `ToolGroup`, `Tool`, callable or name are resolved to
-        tool names.
+        keep the snapshot they started with until they hibernate. An allowed
+        tool given as a `Tool` is registered first and replaces another tool
+        of its name; a `ToolGroup`, callable or name refers to tools that are
+        registered already.
 
         Args:
             template: The template to register.
@@ -2555,18 +2554,38 @@ class BorrilClient:
 
         Raises:
             ValueError: A port has `has_verifier_gate=True` without a
-                matching `@gate` handler.
+                matching `@gate` handler, or an agent on this client has
+                a different tool of the same name.
             TypeError: An `allowed_tools` entry is unsupported.
             BorrilRpcError: The daemon rejected the template, for example
                 because it names an unregistered tool, skill or mount, or
                 this connection cannot register templates.
         """
+        self._validate_template_gates(template)
+        for item in template.allowed_tools or []:
+            if isinstance(item, Tool):
+                await self._register_template_tool(item)
         return await self._send_template(template)
+
+    async def _register_template_tool(self, given: Tool) -> None:
+        held = self._tools.get(given.name)
+        if held is given:
+            return
+        if held is not None and held.fn != given.fn and given.name in self._tool_owners:
+            raise ValueError(
+                f"an agent on this client already has a different tool named "
+                f"{given.name!r}; agents and templates on one client share tools "
+                "by name, so give the tools different names"
+            )
+        await self.register_tool(given)
 
     async def _send_template(
         self, template: Template, *, protocol_version: Optional[str] = None
     ) -> dict[str, Any]:
         self._validate_template_gates(template)
+        for item in template.allowed_tools or []:
+            if isinstance(item, Tool) and item.name not in self._tools:
+                await self.register_tool(item)
         params = template.to_wire(self._resolve_template_tools(template))
         params["budget_policy"] = _fit_compaction(
             params["budget_policy"],
@@ -2645,7 +2664,8 @@ class BorrilClient:
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
-        Tools and skills given as objects are registered first if needed.
+        Tools and skills given as objects are registered first if needed, and
+        replace others of the same name.
 
         Args:
             id: Template id that sessions are created from.
@@ -2739,8 +2759,9 @@ class BorrilClient:
 
         Raises:
             ValueError: Two handler commands' names differ only in `-`, `_`
-                or `.`, or `base_prompt` or `environment` is not a known mode
-                or a `CustomPrompt`.
+                or `.`, an agent on this client has a different tool of the
+                same name, or `base_prompt` or `environment` is not a known
+                mode or a `CustomPrompt`.
             BorrilRpcError: The daemon rejected the template, for example
                 because it names an unregistered tool or skill.
             BorrilProtocolError: `utility_model` is set and the daemon
@@ -2753,13 +2774,13 @@ class BorrilClient:
             if isinstance(item, str):
                 tool_names.append(item)
             elif isinstance(item, Tool):
-                if item.name not in self._tools:
-                    await self.register_tool(item)
+                await self._register_template_tool(item)
                 tool_names.append(item.name)
             elif callable(item):
                 t = Tool(item)
-                if t.name not in self._tools:
-                    await self.register_tool(t)
+                held = self._tools.get(t.name)
+                if held is None or held.fn != t.fn:
+                    await self._register_template_tool(t)
                 tool_names.append(t.name)
             else:
                 raise TypeError(f"Unsupported tool entry: {item!r}")

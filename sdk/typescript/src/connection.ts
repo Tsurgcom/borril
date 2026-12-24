@@ -1579,6 +1579,17 @@ function connectSocket(path: string, signal: AbortSignal): Promise<Socket> {
   });
 }
 
+function toolsIn(template: Template): (AnyTool | AnyToolDefinition)[] {
+  const entries: readonly unknown[] = template.allowedTools ?? [];
+  return entries.filter(
+    (entry): entry is AnyTool | AnyToolDefinition =>
+      isObject(entry) &&
+      !Array.isArray(entry.toolNames) &&
+      typeof entry.name === "string" &&
+      typeof entry.run === "function",
+  );
+}
+
 function protocolParts(version: string): number[] {
   const parts = version.split(".");
   return parts.every((part) => /^\d+$/.test(part)) ? parts.map(Number) : [0];
@@ -2625,30 +2636,51 @@ export abstract class BorrilConnection {
    *
    * Replaces any template with the same id. A template is an immutable snapshot: new sessions use
    * the new registration, while loaded sessions keep the snapshot they started with until they
-   * hibernate. Allowed tools given as `ToolGroup`, `Tool`, definition or name are resolved to tool
-   * names.
+   * hibernate. An allowed tool given as a `Tool` or definition is registered first and replaces
+   * another tool of its name; a `ToolGroup` or name refers to tools that are registered already.
    *
    * @param template The template to register.
    * @returns The daemon's reply.
-   * @throws {BorrilValueError} A port has `hasVerifierGate: true` without a matching `gate` handler.
+   * @throws {BorrilValueError} A port has `hasVerifierGate: true` without a matching `gate` handler,
+   *   or an agent on this client has a different tool of the same name.
    * @throws {TypeError} An `allowedTools` entry is unsupported.
    * @throws {BorrilRpcError} The daemon rejected the template, for example because it names an
    *   unregistered tool, skill or mount, or this connection cannot register templates.
    */
   async registerTemplate(template: Template): Promise<TemplateRegistration> {
+    this.#checkTemplateGates(template);
+    for (const entry of toolsIn(template)) await this.#registerTemplateTool(entry);
     return this.#sendTemplate(template, null);
+  }
+
+  async #registerTemplateTool(entry: AnyTool | AnyToolDefinition): Promise<string> {
+    const given = normalizeTool(entry);
+    const held = this._tools.get(given.name);
+    if (held !== undefined) {
+      if (held === entry || held._receiver === entry) return given.name;
+      if (this._toolOwners.has(given.name) && !runsSameFunction(held, given)) {
+        throw new BorrilValueError(
+          `an agent on this client already has a different tool named '${given.name}'; agents ` +
+            "and templates on one client share tools by name, so give the tools different names",
+        );
+      }
+    }
+    await this.registerTool(given);
+    return given.name;
   }
 
   /**
    * Creates or replaces a template from a model and a list of tools.
    *
-   * Tools and skills given as objects are registered first if needed.
+   * Tools and skills given as objects are registered first if needed, and replace others of the
+   * same name.
    *
    * @param options The template; `id` and `model` are required.
    * @returns The daemon's reply.
-   * @throws {BorrilValueError} Two handler commands' names differ only in `-`, `_` or `.`,
-   *   `basePrompt` or `environment` is not a known mode or a `CustomPrompt`, `permissionMode` is
-   *   not a permission mode, or a limit is out of range.
+   * @throws {BorrilValueError} Two handler commands' names differ only in `-`, `_` or `.`, an agent on
+   *   this client has a different tool of the same name, `basePrompt` or `environment` is not a
+   *   known mode or a `CustomPrompt`, `permissionMode` is not a permission mode, or a limit is out
+   *   of range.
    * @throws {TypeError} An entry of `tools` or `plugins` is unsupported, or a limit has the wrong
    *   type.
    * @throws {BorrilRpcError} The daemon rejected the template, for example because it names an
@@ -2675,9 +2707,7 @@ export abstract class BorrilConnection {
       if (typeof entry === "string") {
         toolNames.push(entry);
       } else if (isObject(entry)) {
-        const item = normalizeTool(entry);
-        if (!this._tools.has(item.name)) await this.registerTool(item);
-        toolNames.push(item.name);
+        toolNames.push(await this.#registerTemplateTool(entry));
       } else {
         throw new TypeError(`Unsupported tool entry: ${String(entry)}`);
       }
@@ -2895,9 +2925,6 @@ export abstract class BorrilConnection {
       } else if (isObject(entry) && Array.isArray(entry.toolNames)) {
         for (const name of entry.toolNames) names.add(String(name));
       } else if (isObject(entry) && typeof entry.name === "string") {
-        if (!this._tools.has(entry.name) && typeof entry.run === "function") {
-          this.addTool(entry as unknown as AnyTool | AnyToolDefinition);
-        }
         names.add(entry.name);
       } else {
         throw new TypeError(`Unsupported allowedTools entry: ${String(entry)}`);
@@ -2946,6 +2973,9 @@ export abstract class BorrilConnection {
     protocolVersion: string | null,
   ): Promise<TemplateRegistration> {
     this.#checkTemplateGates(template);
+    for (const entry of toolsIn(template)) {
+      if (!this._tools.has(entry.name)) await this.registerTool(entry);
+    }
     const wire = template.toWire(this.#resolveTemplateTools(template));
     const version = protocolVersion ?? this.negotiatedProtocolVersion;
     const params = { ...wire, budget_policy: fitCompaction(object(wire.budget_policy), version) };
