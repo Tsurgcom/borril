@@ -291,7 +291,11 @@ async fn fetch(
             break;
         };
         let joint = if path.contains('?') { '&' } else { '?' };
-        page = format!("{path}{joint}{name}={cursor}");
+        let next = format!("{path}{joint}{name}={cursor}");
+        if next == page {
+            break;
+        }
+        page = next;
     }
     Ok(models)
 }

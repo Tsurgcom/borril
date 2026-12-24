@@ -351,6 +351,18 @@ async fn an_old_list_outlives_a_failed_refresh() {
 }
 
 #[tokio::test]
+async fn a_list_that_ignores_the_page_is_asked_for_once_more_at_most() {
+    let mock = Mock::new(0, |_, _, _| {
+        let page = json!({"data": [{"id": "a"}, {"id": "b"}], "has_more": true, "last_id": "b"});
+        page.to_string().into_response()
+    })
+    .await;
+    let soup = Fixture::new("same-page", &[("p", &mock, "")]);
+    assert_eq!(soup.ids(false).await, ["p/a", "p/b"]);
+    assert_eq!(mock.asked(), 2);
+}
+
+#[tokio::test]
 async fn every_page_is_read() {
     let pages: Reply = |_, query, _| {
         let body = match query.as_str() {
