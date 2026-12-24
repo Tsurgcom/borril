@@ -4684,6 +4684,54 @@ async fn ask(rt: &BorrilRuntime, id: &InstanceId, q: &str) {
     collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_record_holds_the_whole_history_of_a_long_run() {
+    const TURNS: usize = 300;
+    let mut replies = vec![RecordingProvider::text_turn("Noted."); TURNS];
+    replies.push(RecordingProvider::tool_call_turn(vec![(
+        "c_lookup".into(),
+        "lookup_formula".into(),
+        json!({"topic": "pendulum"}),
+    )]));
+    replies.push(RecordingProvider::text_turn("T = 2*pi*sqrt(L/g)."));
+    let primary = Arc::new(RecordingProvider::new("primary", replies));
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    let handler = RecordingTool::static_ok("lookup_formula", json!({}), RecordingToolLog::new());
+    rt.register_tool("lookup_formula", Arc::new(handler)).await;
+    let mut template = base_template("primary");
+    template.tools = vec![tool_spec(
+        "lookup_formula",
+        "Look up a physics formula",
+        ConcurrencyClass::ReadOnlyParallel,
+        TrustLevel::Trusted,
+        false,
+    )];
+    rt.register_template(template).await.unwrap();
+
+    let id = InstanceId::new("tutor", "eval-long-history");
+    for _ in 0..TURNS {
+        ask(&rt, &id, "note this").await;
+    }
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "pendulum formula"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    let record = build_run_record(&rt, &id, &cap, &primary, None, None)
+        .await
+        .unwrap();
+    let names: Vec<&str> = record
+        .recorded_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert_eq!(names, ["lookup_formula"]);
+    let entries: Vec<Value> = serde_json::from_str(&record.frame_entries_json).unwrap();
+    assert!(entries.len() > 2 * TURNS, "{}", entries.len());
+}
+
 fn session_context(request: &ProjectedRequest) -> String {
     request
         .layer2_session_context

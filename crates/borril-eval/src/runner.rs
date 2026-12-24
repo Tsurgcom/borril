@@ -819,10 +819,18 @@ pub async fn build_run_record(
     fallback: Option<&RecordingProvider>,
     explicit_tool_log: Option<&RecordingToolLog>,
 ) -> Result<RunRecord, String> {
-    let frame_entries = rt
-        .list_frame_entries(instance_id, 0, 1000)
-        .await
-        .map_err(|e| format!("failed to list frame entries: {e}"))?;
+    let mut frame_entries: Vec<FrameEntry> = Vec::new();
+    loop {
+        let after = frame_entries.last().map_or(0, |entry| entry.seq);
+        let page = rt
+            .list_frame_entries(instance_id, after, 500)
+            .await
+            .map_err(|e| format!("failed to list frame entries: {e}"))?;
+        if page.is_empty() {
+            break;
+        }
+        frame_entries.extend(page);
+    }
     let frame_entries_json =
         serde_json::to_string(&frame_entries).map_err(|e| format!("frame json error: {e}"))?;
 
