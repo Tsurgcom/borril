@@ -166,6 +166,30 @@ Each method's table entry names the exact params its handler builds its session 
 
 **Code.** [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/store/mod.rs](../../crates/borril-runtime/src/store/mod.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py), [sdk/typescript/src/connection.ts](../../sdk/typescript/src/connection.ts)
 
+## A client token is a stored grant for one session
+
+**Decision.** The host's backend can issue a token for one session, over the protocol or in Rust. The token is opaque, `bct1_` with an id and a random secret, both in hex. The store keeps the id, a SHA-256 of the secret and the grant: the session, who holds it, what they may do (`read`, `send`, `approve`) and see, host truth and the expiry. The secret is returned once and is in no list, export, log, error or `Debug` output, and the redactor masks a token that ends up in text.
+
+Every use reads the stored grant by its id, in `authorize_client`, and there is no cache. An unknown, forged, expired or revoked token gets the same answer. The session comes from the grant and never from the request. An answer is checked against the kind of the interaction that session waits on: a question needs `send`, a tool approval needs `approve` and takes only yes or no for that one call. A client can't accept a plan, edit a call or allow it for good, since each widens what the agent may do.
+
+A connection held open for a token is registered before the token is read, so a revocation between the two can't be missed. It ends when the token expires, at once when this daemon revokes it or starts to delete its session, and within 15 seconds when another daemon does, by one query for all open tokens. If that query fails or takes too long, the connections end.
+
+Conservative choices:
+
+- `approve` is not in the default, and a token lives 15 minutes by default and 24 hours at most. A time or size out of range is refused, not adjusted.
+- Issuing needs a registered agent, and a subagent gets no token. A session that never ran may have one, so a page can open before the first message.
+- The methods are for hosts and clients, inside the connection's scope. An observer can't issue, list or revoke.
+- Unknown params are refused, so a misspelt `allow` can't silently give the default.
+- Revoking a token stops its holder, not a turn that already runs.
+- Tokens go when a deletion of their session starts, and none is issued until it has ended. An export lists them without their hash.
+- Expired rows are removed by every `gc`, whatever its policy, and up to 100 by each new token, because the daemon runs no `gc` of its own.
+
+**Why.** A signed token such as a JWT needs no lookup, but it can't be revoked without a list that every daemon reads, which is the same lookup with more parts, and it needs a signing key to store and rotate. One read by primary key is cheap beside a model call, and it makes revocation, expiry and deletion one mechanism. A stored hash means that a copy of the database opens no session. A fast hash is enough because the secret has 244 random bits. Naming the session in the token leaves a client no id to tamper with.
+
+**Consequences.** Nothing in `borrild` accepts a client token yet, so `authorize_client` and `open_client` have no caller outside the tests until [direct clients](../goals/direct-clients.md) go on. Hosts and backends are trusted as before: a backend that issues a token for the wrong key gives away that session. Clocks that differ between daemons shift an expiry by the difference.
+
+**Code.** [crates/borril-runtime/src/client_token.rs](../../crates/borril-runtime/src/client_token.rs), [crates/borrild/src/client_auth.rs](../../crates/borrild/src/client_auth.rs), [sdk/python/borril/client_tokens.py](../../sdk/python/borril/client_tokens.py), [sdk/typescript/src/client_tokens.ts](../../sdk/typescript/src/client_tokens.ts)
+
 ## A turn's events go where the request says, and say whether they are stored
 
 **Decision.** `instance.dispatch`, `instance.resume`, `instance.edit`, `instance.steer` and `command.invoke` take `deliver`, `"caller"` or `"none"`. From protocol 0.16 the default is `"caller"` when the request names a `stream_id` and `"none"` otherwise, so a dispatch that names no stream sends its turn's events nowhere; whoever wants them subscribes. `"caller"` sends them to the requesting connection, tagged with the `stream_id` when there is one. Steers and commands start no turn of their own, so for them `deliver` only names where events would go. Every event notification sent to a 0.16 connection carries `durable`, and only durable ones carry `event_seq`: a live event, such as a delta, a tool start or a gap notice, has `stream_seq` and no `event_seq`. A 0.15 connection keeps the broadcast copy and the old `event_seq` on every event. The daemon looks the stored event up to give the live one its own seq, and a live event it can't find in the store is sent as not durable. A subscription that ends with the turn leaves out a suspension that was answered since, and ends at one that still waits.

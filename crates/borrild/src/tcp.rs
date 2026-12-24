@@ -82,13 +82,7 @@ impl AuthToken {
     }
 
     fn matches(&self, presented: &str) -> bool {
-        let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-        let diff = self
-            .0
-            .iter()
-            .zip(digest.iter())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-        std::hint::black_box(diff) == 0
+        borril_runtime::same_digest(&self.0, &Sha256::digest(presented.as_bytes()))
     }
 }
 

@@ -167,6 +167,9 @@ pub struct DaemonConfig {
     /// The TCP listener to serve beside the Unix socket, with its TLS and auth token.
     /// `None` listens on no TCP port.
     pub tcp: Option<Arc<crate::tcp::TcpEndpoint>>,
+    /// How often the tokens of open client connections are checked against the store, to
+    /// notice one that another daemon revoked.
+    pub client_recheck_interval: Duration,
 }
 
 impl Default for DaemonConfig {
@@ -184,6 +187,7 @@ impl Default for DaemonConfig {
             attached_clients: crate::attach::AttachedClients::default(),
             credentials: crate::ProviderCredentials::default(),
             tcp: None,
+            client_recheck_interval: crate::client_auth::DEFAULT_CLIENT_RECHECK_INTERVAL,
         }
     }
 }
@@ -405,6 +409,7 @@ pub struct DaemonState {
     pub(crate) wasm_plugins: crate::wasm::WasmPluginRegistry,
     mounts: RwLock<HashMap<String, RegisteredMount>>,
     subscriptions: RwLock<HashMap<String, (u64, CancellationToken)>>,
+    pub(crate) open_clients: Arc<crate::client_auth::OpenClients>,
     registry_writes: Mutex<()>,
     proactive_deliveries: StdMutex<HashMap<String, Arc<TemplateDelivery>>>,
     proactive_wake: Notify,
@@ -446,6 +451,7 @@ impl DaemonState {
             wasm_plugins: Default::default(),
             mounts: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashMap::new()),
+            open_clients: Default::default(),
             registry_writes: Mutex::new(()),
             proactive_deliveries: StdMutex::new(HashMap::new()),
             proactive_wake: Notify::new(),
@@ -1592,6 +1598,12 @@ async fn handle_request(
         Method::NotebookPinned => (handle_notebook_pinned(state, params).await, None),
         Method::NotebookUsage => (handle_notebook_usage(state, params).await, None),
         Method::ToolReceipt => (handle_tool_receipt(state, conn_id, params).await, None),
+        Method::ClientTokenIssue => (
+            crate::client_auth::handle_issue(state, principal, params).await,
+            None,
+        ),
+        Method::ClientTokenList => (crate::client_auth::handle_list(state, params).await, None),
+        Method::ClientTokenRevoke => (crate::client_auth::handle_revoke(state, params).await, None),
     }
 }
 
@@ -1838,6 +1850,9 @@ async fn handle_hello(
     if session.speaks("0.16") {
         reply["capabilities"]["principal"] = json!(true);
         reply["capabilities"]["scope"] = json!(true);
+    }
+    if session.speaks("0.19") {
+        reply["capabilities"]["client_tokens"] = json!(true);
     }
     if let Some(scope) = echoed_scope {
         reply["scope"] = json!(scope);
@@ -3882,7 +3897,7 @@ fn delivers_to_caller(
     }
 }
 
-fn runtime_rpc_error(e: RuntimeError) -> RpcError {
+pub(crate) fn runtime_rpc_error(e: RuntimeError) -> RpcError {
     match &e {
         RuntimeError::DailySpendLimitReached {
             key,

@@ -225,8 +225,8 @@ Send `host.hello` as the first request on a connection:
     "subscribe": true, "event_seq": true, "host_cancel": true, "ordered_requests": true,
     "opt_out_notifications": true, "template_upsert": true, "fail_closed_hooks": true,
     "ownership_routing": true, "stdio": true, "schedules": true, "proactive": true,
-    "subagents": true, "watch": true, "host_pool": true, "roles": ["host", "client", "observer"],
-    "principal": true, "scope": true
+    "subagents": true, "watch": true, "host_pool": true, "client_tokens": true,
+    "roles": ["host", "client", "observer"], "principal": true, "scope": true
   }
 }
 ```
@@ -393,6 +393,9 @@ The table lists all 79 methods with the least role that may call them. "Before h
 | [`user.daily_spend`](#userdaily_spend) | observer | A user's spend in the last 24 hours. |
 | [`user.set_daily_spend_cap`](#userset_daily_spend_cap) | host | Set one user's daily spend cap. |
 | [`instance.export`](#instanceexport) | observer | Export a session's stored data. |
+| [`client_token.issue`](#client_tokenissue) | client | Issue a token for one session. |
+| [`client_token.list`](#client_tokenlist) | client | List a session's client tokens. |
+| [`client_token.revoke`](#client_tokenrevoke) | client | Revoke a session's client tokens. |
 | [`instance.compact`](#instancecompact) | client | Compact a session's context now. |
 | [`command.list`](#commandlist) | observer | List an agent's commands. |
 | [`command.invoke`](#commandinvoke) | client | Run a command. |
@@ -780,6 +783,29 @@ Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`. Fa
 Params `template_id` and `key`. Result: `{"instance_id", "export"}`, everything stored for the session and its subagents, including notebook documents and steers no turn has read yet. A session that never ran a turn is exported too.
 
 For a client or observer, credentials in the user's messages, steers and text attachments are masked in the history of the session and of each subagent, as `instance.history` masks them.
+
+### `client_token.issue`
+
+From `0.19`. Issues a token that is limited to one session. Keep it as secret as a password. No interface of `borrild` accepts one yet: this version issues, lists and revokes them.
+
+| Param | Default | Description |
+| --- | --- | --- |
+| `template_id`, `key` | required | The session. The agent must be registered; the session doesn't have to exist. A subagent gets no token. |
+| `allow` | `["read", "send"]` | What the holder may do: `read` the conversation, `send` messages and answer questions, `approve` or reject tool calls. At least one. |
+| `show` | `[]` | What else the holder may see: `tools` for the names of running tools, `reasoning`. |
+| `ttl_ms` | `900000` | How long the token works, from `60000` (a minute) to `86400000` (24 hours). |
+| `principal` | the request's `principal`, else the key | Who holds the token. |
+| `host_truth` | none | Facts to send as `host_truth` with each of the holder's messages, at most 16 KiB of JSON. |
+
+Result: `{"token", "token_id", "expires_at_ms"}`. The daemon stores a hash of the token, so this reply is the only place that has it. Unknown params are refused.
+
+### `client_token.list`
+
+From `0.19`. Params `template_id` and `key`. Result: `{"tokens": […]}`, the tokens that still work, oldest first, each with `token_id`, `principal`, `allow`, `show`, `created_at_ms` and `expires_at_ms`.
+
+### `client_token.revoke`
+
+From `0.19`. Params `template_id`, `key` and `token_id`. Without `token_id`, every token of the session is revoked. Result: `{"revoked"}`, how many working tokens stopped working. Deleting a session revokes its tokens too.
 
 ### `trace.query`
 

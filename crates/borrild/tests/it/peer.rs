@@ -6,7 +6,7 @@ use borrild::DaemonConfig;
 use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UnixStream;
@@ -87,7 +87,7 @@ impl Daemon {
     }
 
     pub async fn peer(&self, role: &str) -> Peer {
-        Peer::connect(self, role).await
+        Peer::connect(&self.sock, role).await
     }
 
     pub async fn host_with_tool(&self, tool: &str, permission: &str) -> Peer {
@@ -122,11 +122,8 @@ pub struct Peer {
 }
 
 impl Peer {
-    async fn connect(daemon: &Daemon, role: &str) -> Self {
-        let (mut reader, writer) = UnixStream::connect(&daemon.sock)
-            .await
-            .unwrap()
-            .into_split();
+    pub async fn connect(sock: &Path, role: &str) -> Self {
+        let (mut reader, writer) = UnixStream::connect(sock).await.unwrap().into_split();
         let replies: Replies = Default::default();
         let notes: Notes = Default::default();
         let noted = Arc::new(Notify::new());

@@ -135,6 +135,9 @@ pub enum Method {
     NotebookPinned,
     NotebookUsage,
     ToolReceipt,
+    ClientTokenIssue,
+    ClientTokenList,
+    ClientTokenRevoke,
 }
 
 /// What a scoped connection's request is checked against.
@@ -510,6 +513,18 @@ pub const METHODS: &[MethodSpec] = &[
     scoped(
         host(Method::ToolReceipt, "tool.receipt"),
         ScopeTarget::Unscoped,
+    ),
+    scoped(
+        client(Method::ClientTokenIssue, "client_token.issue"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(Method::ClientTokenList, "client_token.list"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(Method::ClientTokenRevoke, "client_token.revoke"),
+        ScopeTarget::TemplateKey,
     ),
 ];
 

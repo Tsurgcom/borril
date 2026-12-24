@@ -6,6 +6,7 @@ from .client import (
     attach,
     attach_socket_path,
 )
+from .client_tokens import ClientToken, ClientTokenInfo
 from .commands import Command, CommandInfo, CommandResult, command
 from .dialogs import (
     ASK_USER_TOOL,
@@ -132,6 +133,8 @@ __all__ = [
     "Unlimited",
     "CallUsage",
     "CancelResult",
+    "ClientToken",
+    "ClientTokenInfo",
     "Command",
     "CommandInfo",
     "CommandResult",

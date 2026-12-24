@@ -17,6 +17,7 @@ import {
   type UndoReport,
   until,
 } from "./client.ts";
+import type { ClientToken, ClientTokenInfo, ClientTokenOptions } from "./client_tokens.ts";
 import { type Command, type CommandInfo, type CommandResult, isCommand } from "./commands.ts";
 import { SubscriberSlot } from "./connection.ts";
 import { ASK_USER_TOOL, type Confirmation, type DialogAnswer } from "./dialogs.ts";
@@ -271,6 +272,7 @@ const SESSION_METHODS: MethodOptionNames<Session> = {
   cancel: { scope: true },
   history: { afterSeq: true, limit: true },
   schedule: { at: true, delay: true, every: true },
+  clientToken: { allow: true, show: true, ttl: true, principal: true, hostTruth: true },
   checkProactive: { force: true },
   resumeSubagent: { timeoutMs: true },
   answerSubagent: { timeoutMs: true },
@@ -1574,6 +1576,61 @@ export class Session<Output = unknown> {
    */
   async export(): Promise<InstanceExport | null> {
     return this._agent.client.instanceExport(this.templateId, this.key);
+  }
+
+  /**
+   * Issues a token that lets this user's client reach this session only.
+   *
+   * The daemon stores only a hash of the token, so it can't be read again. Derive the
+   * session's key from your own login, never from what the client sends.
+   *
+   * @param options.allow What the client may do: `"read"` the conversation, `"send"`
+   *   messages and answer questions, `"approve"` or reject tool calls. Defaults to
+   *   `["read", "send"]`.
+   * @param options.show What else the client may see: `"tools"` for the names of running
+   *   tools, `"reasoning"`. Defaults to nothing.
+   * @param options.ttl How long the token works, such as `"1h"` or milliseconds, from one
+   *   minute to 24 hours. Defaults to 15 minutes.
+   * @param options.principal Who holds the token, stored with what they send. Defaults to
+   *   the principal of the request, or the session key.
+   * @param options.hostTruth Facts to send with each of the client's messages, at most
+   *   16 KiB of JSON.
+   * @returns The new token.
+   * @throws {BorrilProtocolError} The daemon is too old for client tokens.
+   * @throws {BorrilRpcError} An option is out of range.
+   *
+   * @example
+   * ```ts
+   * const token = await agent.session(user.id).clientToken({ allow: ["read"] });
+   * ```
+   */
+  async clientToken(options: ClientTokenOptions = {}): Promise<ClientToken> {
+    checkSessionOptions("clientToken", options);
+    return this._agent.client.clientTokenIssue(this.templateId, this.key, options);
+  }
+
+  /**
+   * Lists this session's client tokens that still work, oldest first.
+   *
+   * @returns What each token allows, without the token itself.
+   * @throws {BorrilProtocolError} The daemon is too old for client tokens.
+   */
+  async clientTokens(): Promise<ClientTokenInfo[]> {
+    return this._agent.client.clientTokenList(this.templateId, this.key);
+  }
+
+  /**
+   * Revokes this session's client tokens, so they stop working at once.
+   *
+   * Call it when the user signs out. A turn that runs already goes on.
+   *
+   * @param tokenId Id of the one token to revoke. Without it, all of the session's tokens
+   *   are revoked.
+   * @returns How many working tokens were revoked.
+   * @throws {BorrilProtocolError} The daemon is too old for client tokens.
+   */
+  async revokeClientTokens(tokenId: string | null = null): Promise<number> {
+    return this._agent.client.clientTokenRevoke(this.templateId, this.key, tokenId);
   }
 
   /**

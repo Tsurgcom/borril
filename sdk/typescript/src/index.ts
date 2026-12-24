@@ -145,6 +145,13 @@ export {
   type WaitTurnOptions,
 } from "./client.ts";
 export {
+  type ClientDetail,
+  type ClientPermission,
+  ClientToken,
+  ClientTokenInfo,
+  type ClientTokenOptions,
+} from "./client_tokens.ts";
+export {
   Command,
   type CommandDefinition,
   type CommandInfo,

@@ -491,6 +491,41 @@ const REQUESTS: [string, (client: BorrilClient) => Promise<unknown>, Call][] = [
     (c) => c.scheduleCancel("bot", "alice", "s"),
     sent("schedule.cancel", { ...SESSION, schedule_id: "s" }),
   ],
+  [
+    "clientTokenIssue",
+    (c) => c.clientTokenIssue("bot", "alice"),
+    sent("client_token.issue", SESSION),
+  ],
+  [
+    "clientTokenIssue options",
+    (c) =>
+      c.clientTokenIssue("bot", "alice", {
+        allow: ["read"],
+        show: ["reasoning"],
+        ttl: "1h",
+        principal: "al",
+        hostTruth: { planName: "pro" },
+      }),
+    sent("client_token.issue", {
+      ...SESSION,
+      allow: ["read"],
+      show: ["reasoning"],
+      ttl_ms: 3_600_000,
+      principal: "al",
+      host_truth: { planName: "pro" },
+    }),
+  ],
+  ["clientTokenList", (c) => c.clientTokenList("bot", "alice"), sent("client_token.list", SESSION)],
+  [
+    "clientTokenRevoke",
+    (c) => c.clientTokenRevoke("bot", "alice"),
+    sent("client_token.revoke", SESSION),
+  ],
+  [
+    "clientTokenRevoke one",
+    (c) => c.clientTokenRevoke("bot", "alice", "tok"),
+    sent("client_token.revoke", { ...SESSION, token_id: "tok" }),
+  ],
   ["subagentList", (c) => c.subagentList("bot", "alice"), sent("subagent.list", SESSION)],
   [
     "subagentResume",
@@ -2246,6 +2281,7 @@ describe("unknown options", () => {
       resume: () => client.resume(ALICE, "i1", approve, unknown),
       eventsSince: () => client.eventsSince(ALICE, unknown),
       scheduleCreate: () => client.scheduleCreate("bot", "alice", "hi", unknown),
+      clientTokenIssue: () => client.clientTokenIssue("bot", "alice", unknown),
       subagentResume: () => client.subagentResume("bot", "alice", "s1", unknown),
       subagentAnswer: () => client.subagentAnswer("bot", "alice", "s1", "i1", approve, unknown),
       setTemplatePermissionMode: () => client.setTemplatePermissionMode("bot", "ask", unknown),

@@ -1,5 +1,11 @@
 import { AsyncResource } from "node:async_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
+import {
+  ClientToken,
+  ClientTokenInfo,
+  type ClientTokenOptions,
+  clientTokenParams,
+} from "./client_tokens.ts";
 import type { CommandInfo, CommandResult } from "./commands.ts";
 import {
   _findBorrildBin,
@@ -67,6 +73,7 @@ import {
 type Wire = Record<string, unknown>;
 
 const SESSION_GRANT_AND_UTILITY_PROTOCOL = "0.17";
+const CLIENT_TOKEN_PROTOCOL = "0.19";
 const STREAM_CLOSED = Symbol("stream closed");
 const LATE_EVENT_GRACE_MS = 1_000;
 
@@ -866,6 +873,8 @@ export interface InstanceExport {
   readonly artifacts: ExportedArtifact[];
   /** Traces. */
   readonly traces: TraceRecord[];
+  /** Client tokens issued for the session, without the tokens themselves. */
+  readonly clientTokens: ClientTokenInfo[];
   /** Subagents the session spawned, each with its own data. */
   readonly subagents: ExportedSubagent[];
   /** The export as the daemon sent it. */
@@ -1869,6 +1878,7 @@ function instanceExport(raw: Wire): InstanceExport {
       trusted: stored.trusted === true,
     })),
     traces: objects(raw, "traces").map(traceRecord),
+    clientTokens: objects(raw, "client_tokens").map((token) => ClientTokenInfo.fromWire(token)),
     subagents: objects(raw, "subagents").map((subagent) => ({
       record: Subagent.fromWire(object(subagent, "record")),
       export: instanceExport(object(subagent, "export")),
@@ -2194,6 +2204,7 @@ const CLIENT_METHODS: MethodOptionNames<
   resumeStream: TURN_STREAM_NAMES,
   eventsSince: PAGE_NAMES,
   scheduleCreate: { at: true, delay: true, every: true, portId: true },
+  clientTokenIssue: { allow: true, show: true, ttl: true, principal: true, hostTruth: true },
   subagentResume: { timeoutMs: true, message: true },
   subagentAnswer: { timeoutMs: true },
   setTemplatePermissionMode: { judgeModel: true },
@@ -3431,6 +3442,71 @@ export class BorrilClient extends BorrilConnection {
       schedule_id: scheduleId,
     });
     return Boolean(reply.cancelled);
+  }
+
+  /**
+   * Issues a token that lets one user's client reach one session.
+   *
+   * The daemon stores only a hash of the token, so it can't be read again.
+   *
+   * @param templateId Template of the session.
+   * @param key Key of the session, which doesn't have to exist yet.
+   * @param options What the token allows and how long it works.
+   * @returns The new token.
+   * @throws {BorrilProtocolError} The daemon is too old for client tokens.
+   * @throws {BorrilRpcError} The template isn't registered, or an option is out of range.
+   *
+   * @example
+   * ```ts
+   * const token = await client.clientTokenIssue("support", "ada", { ttl: "1h" });
+   * ```
+   */
+  async clientTokenIssue(
+    templateId: string,
+    key: string,
+    options: ClientTokenOptions = {},
+  ): Promise<ClientToken> {
+    checkOptions("clientTokenIssue", options);
+    this._requireProtocol("client tokens", CLIENT_TOKEN_PROTOCOL);
+    const params = { template_id: templateId, key, ...clientTokenParams(options) };
+    return ClientToken.fromWire(await this._rpc("client_token.issue", params));
+  }
+
+  /**
+   * Lists a session's client tokens that still work, oldest first.
+   *
+   * @param templateId Template of the session.
+   * @param key Key of the session.
+   * @returns What each token allows, without the token itself.
+   * @throws {BorrilProtocolError} The daemon is too old for client tokens.
+   */
+  async clientTokenList(templateId: string, key: string): Promise<ClientTokenInfo[]> {
+    this._requireProtocol("client tokens", CLIENT_TOKEN_PROTOCOL);
+    const reply = await this._rpc("client_token.list", { template_id: templateId, key });
+    return objects(reply, "tokens").map((token) => ClientTokenInfo.fromWire(token));
+  }
+
+  /**
+   * Revokes a session's client tokens, so they stop working at once.
+   *
+   * A turn that runs already goes on.
+   *
+   * @param templateId Template of the session.
+   * @param key Key of the session.
+   * @param tokenId Id of the one token to revoke. Without it, all of the session's tokens are
+   *   revoked.
+   * @returns How many working tokens were revoked.
+   * @throws {BorrilProtocolError} The daemon is too old for client tokens.
+   */
+  async clientTokenRevoke(
+    templateId: string,
+    key: string,
+    tokenId: string | null = null,
+  ): Promise<number> {
+    this._requireProtocol("client tokens", CLIENT_TOKEN_PROTOCOL);
+    const params: Wire = { template_id: templateId, key };
+    setGiven(params, "token_id", tokenId);
+    return number(await this._rpc("client_token.revoke", params), "revoked");
   }
 
   /**

@@ -193,6 +193,13 @@ test("an old daemon refuses new features before anything is sent", async () => {
     client.resume("a:b", "int_1", ResumeDecision.approveForSession()),
   );
   assert.equal(grant.required, "0.17");
+  for (const call of [
+    client.clientTokenIssue("a", "b"),
+    client.clientTokenList("a", "b"),
+    client.clientTokenRevoke("a", "b"),
+  ]) {
+    assert.equal((await caught(BorrilProtocolError, call)).required, "0.19");
+  }
   await assert.rejects(
     client.upsertTemplate({
       id: "a",

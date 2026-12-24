@@ -1,6 +1,7 @@
 mod agent_wire;
 pub mod attach;
 pub mod bridge;
+pub mod client_auth;
 pub mod credentials;
 pub mod db;
 pub mod launch;

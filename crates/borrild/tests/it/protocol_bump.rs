@@ -656,6 +656,41 @@ async fn artifact_get_is_refused_for_another_keys_artifact() {
 }
 
 #[tokio::test]
+async fn a_scoped_client_issues_and_revokes_tokens_only_for_its_own_keys() {
+    let (sock, shutdown, mut host) = daemon(vec![]).await;
+    let bob = json!({"template_id": AGENT, "key": "bob"});
+    let alice = json!({"template_id": AGENT, "key": "alice"});
+    let bobs = host.rpc("client_token.issue", bob.clone()).await.unwrap();
+    let mut scoped = Conn::open(&sock, json!({"scope": {"keys": ["alice"]}})).await;
+    for method in [
+        "client_token.issue",
+        "client_token.list",
+        "client_token.revoke",
+    ] {
+        let err = scoped.rpc(method, bob.clone()).await.unwrap_err();
+        assert_eq!(err.code, OUT_OF_SCOPE_CODE, "{method}: {err:?}");
+    }
+    scoped
+        .rpc_as("al@example.com", "client_token.issue", alice.clone())
+        .await
+        .unwrap();
+    let listed = scoped
+        .rpc("client_token.list", alice.clone())
+        .await
+        .unwrap();
+    assert_eq!(listed["tokens"][0]["principal"], "al@example.com");
+    let mut foreign = alice.clone();
+    foreign["token_id"] = bobs["token_id"].clone();
+    let revoked = scoped.rpc("client_token.revoke", foreign).await.unwrap();
+    assert_eq!(revoked["revoked"], 0);
+    let revoked = scoped.rpc("client_token.revoke", alice).await.unwrap();
+    assert_eq!(revoked["revoked"], 1);
+    let left = host.rpc("client_token.list", bob).await.unwrap();
+    assert_eq!(left["tokens"][0]["token_id"], bobs["token_id"]);
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn a_scoped_client_cannot_answer_or_cancel_another_keys_turn_through_its_own_session() {
     let (sock, shutdown, mut host) = daemon(vec![answer("hi"), pay(), answer("paid")]).await;
     dispatch(&mut host, "alice", "hi").await;
@@ -1187,8 +1222,14 @@ async fn a_0_15_client_keeps_the_previous_answer_role_and_history_shapes() {
     let capabilities = &hello.unwrap()["capabilities"];
     assert!(capabilities.get("principal").is_none(), "{capabilities}");
     assert!(capabilities.get("scope").is_none(), "{capabilities}");
+    assert!(
+        capabilities.get("client_tokens").is_none(),
+        "{capabilities}"
+    );
     let (_, current) = Conn::hello(&sock, json!({})).await;
-    assert_eq!(current.unwrap()["capabilities"]["scope"], true);
+    let current = &current.unwrap()["capabilities"];
+    assert_eq!(current["scope"], true);
+    assert_eq!(current["client_tokens"], true);
 
     let turn = old
         .rpc_as(

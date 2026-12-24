@@ -28,6 +28,12 @@ from .client import (
     ReplyCallback,
     _SubscriberSlot,
 )
+from .client_tokens import (
+    ClientDetail,
+    ClientPermission,
+    ClientToken,
+    ClientTokenInfo,
+)
 from .commands import Command, CommandInfo, CommandResult
 from .dialogs import ASK_USER_TOOL, Confirmation, DialogAnswer
 from .events import (
@@ -1625,6 +1631,81 @@ class Session:
             nothing is stored.
         """
         return await self._agent.client.instance_export(self.template_id, self.key)
+
+    async def client_token(
+        self,
+        *,
+        allow: Optional[Sequence[ClientPermission]] = None,
+        show: Optional[Sequence[ClientDetail]] = None,
+        ttl: Optional[Interval] = None,
+        principal: Optional[str] = None,
+        host_truth: Optional[Mapping[str, Any]] = None,
+    ) -> ClientToken:
+        """Issues a token that lets this user's client reach this session only.
+
+        The daemon stores only a hash of the token, so it can't be read again.
+        Derive the session's key from your own login, never from what the client
+        sends.
+
+        Args:
+            allow: What the client may do: `"read"` the conversation, `"send"`
+                messages and answer questions, `"approve"` or reject tool calls.
+                Defaults to `["read", "send"]`.
+            show: What else the client may see: `"tools"` for the names of running
+                tools, `"reasoning"`. Defaults to nothing.
+            ttl: How long the token works, as a timedelta or seconds, from one
+                minute to 24 hours. Defaults to 15 minutes.
+            principal: Who holds the token, stored with what they send. Defaults
+                to the principal of the request, or the session key.
+            host_truth: Facts to send with each of the client's messages, as
+                `host_truth` of `run`, at most 16 KiB of JSON.
+
+        Returns:
+            The new token.
+
+        Raises:
+            BorrilProtocolError: The daemon is too old for client tokens.
+            BorrilRpcError: An argument is out of range.
+        """
+        return await self._agent.client.client_token_issue(
+            self.template_id,
+            self.key,
+            allow=allow,
+            show=show,
+            ttl=ttl,
+            principal=principal,
+            host_truth=host_truth,
+        )
+
+    async def client_tokens(self) -> list[ClientTokenInfo]:
+        """Lists this session's client tokens that still work, oldest first.
+
+        Returns:
+            What each token allows, without the token itself.
+
+        Raises:
+            BorrilProtocolError: The daemon is too old for client tokens.
+        """
+        return await self._agent.client.client_token_list(self.template_id, self.key)
+
+    async def revoke_client_tokens(self, token_id: Optional[str] = None) -> int:
+        """Revokes this session's client tokens, so they stop working at once.
+
+        Call it when the user signs out. A turn that runs already goes on.
+
+        Args:
+            token_id: ID of the one token to revoke. Without it, all of the
+                session's tokens are revoked.
+
+        Returns:
+            How many working tokens were revoked.
+
+        Raises:
+            BorrilProtocolError: The daemon is too old for client tokens.
+        """
+        return await self._agent.client.client_token_revoke(
+            self.template_id, self.key, token_id
+        )
 
     async def fork(self, new_key: str) -> "Session":
         """Forks this session's history into a new session key.

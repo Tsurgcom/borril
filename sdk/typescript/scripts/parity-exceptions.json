@@ -4,6 +4,10 @@
       "to": "repl",
       "reason": "Python has a blocking repl and an awaitable arepl; in TypeScript one method returns a promise."
     },
+    "ClientToken.to_json": {
+      "to": "toJSON",
+      "reason": "JSON.stringify calls the method of exactly this name."
+    },
     "RawEvent.type": {
       "to": "eventType",
       "reason": "Every TypeScript event has a literal `type` that narrows the union, so the wire type needs another name."

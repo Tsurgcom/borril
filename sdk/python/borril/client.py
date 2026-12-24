@@ -37,6 +37,13 @@ from typing import (
     cast,
 )
 
+from .client_tokens import (
+    ClientDetail,
+    ClientPermission,
+    ClientToken,
+    ClientTokenInfo,
+    client_token_params,
+)
 from .commands import HANDLER_TOOL_PREFIX, Command, CommandInfo, CommandResult
 from .dialogs import Confirmation
 from .limits import (
@@ -664,6 +671,7 @@ class _Unsent(Exception):
 SESSION_GRANT_AND_UTILITY_PROTOCOL = "0.17"
 COMPACT_AT_PROTOCOL = "0.18"
 TOOL_RECEIPT_PROTOCOL = "0.19"
+CLIENT_TOKEN_PROTOCOL = "0.19"
 _NOT_GIVEN: Any = object()
 
 
@@ -4235,6 +4243,102 @@ class BorrilClient:
         )
         return bool(res.get("cancelled"))
 
+    async def client_token_issue(
+        self,
+        template_id: str,
+        key: str,
+        *,
+        allow: Optional[Sequence[ClientPermission]] = None,
+        show: Optional[Sequence[ClientDetail]] = None,
+        ttl: Optional[Interval] = None,
+        principal: Optional[str] = None,
+        host_truth: Optional[Mapping[str, Any]] = None,
+    ) -> ClientToken:
+        """Issues a token that lets one user's client reach one session.
+
+        The daemon stores only a hash of the token, so it can't be read again.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session, which doesn't have to exist yet.
+            allow: What the client may do: `"read"` the conversation, `"send"`
+                messages and answer questions, `"approve"` or reject tool calls.
+                Defaults to `["read", "send"]`.
+            show: What else the client may see: `"tools"` for the names of running
+                tools, `"reasoning"`. Defaults to nothing.
+            ttl: How long the token works, as a timedelta or seconds, from one
+                minute to 24 hours. Defaults to 15 minutes.
+            principal: Who holds the token, stored with what they send. Defaults
+                to the principal of the request, or the session key.
+            host_truth: Facts to send with each of the client's messages, as
+                `host_truth` of `dispatch`, at most 16 KiB of JSON.
+
+        Returns:
+            The new token.
+
+        Raises:
+            BorrilProtocolError: The daemon is too old for client tokens.
+            BorrilRpcError: The template isn't registered, or an argument is out
+                of range.
+        """
+        self._require_protocol("client tokens", CLIENT_TOKEN_PROTOCOL)
+        res = await self._rpc(
+            "client_token.issue",
+            {
+                "template_id": template_id,
+                "key": key,
+                **client_token_params(allow, show, ttl, principal, host_truth),
+            },
+        )
+        return ClientToken.from_wire(res)
+
+    async def client_token_list(
+        self, template_id: str, key: str
+    ) -> list[ClientTokenInfo]:
+        """Lists a session's client tokens that still work, oldest first.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+
+        Returns:
+            What each token allows, without the token itself.
+
+        Raises:
+            BorrilProtocolError: The daemon is too old for client tokens.
+        """
+        self._require_protocol("client tokens", CLIENT_TOKEN_PROTOCOL)
+        res = await self._rpc(
+            "client_token.list", {"template_id": template_id, "key": key}
+        )
+        return [ClientTokenInfo.from_wire(t) for t in res["tokens"]]
+
+    async def client_token_revoke(
+        self, template_id: str, key: str, token_id: Optional[str] = None
+    ) -> int:
+        """Revokes a session's client tokens, so they stop working at once.
+
+        A turn that runs already goes on.
+
+        Args:
+            template_id: Template of the session.
+            key: Key of the session.
+            token_id: ID of the one token to revoke. Without it, all of the
+                session's tokens are revoked.
+
+        Returns:
+            How many working tokens were revoked.
+
+        Raises:
+            BorrilProtocolError: The daemon is too old for client tokens.
+        """
+        self._require_protocol("client tokens", CLIENT_TOKEN_PROTOCOL)
+        params = {"template_id": template_id, "key": key}
+        if token_id is not None:
+            params["token_id"] = token_id
+        res = await self._rpc("client_token.revoke", params)
+        return int(res["revoked"])
+
     async def subagent_list(self, template_id: str, key: str) -> list[Subagent]:
         """Lists the subagents a session's agent spawned, oldest first.
 
@@ -4860,7 +4964,8 @@ class BorrilClient:
         Returns:
             The export, or `None` when nothing is stored. It holds `state`,
             `history`, `messages`, `pending_steers`, `tool_receipts`, `events`,
-            `vault`, `notebook`, `schedules`, `artifacts` and `traces`, and
+            `vault`, `notebook`, `schedules`, `artifacts`, `traces` and
+            `client_tokens`, the last without the tokens themselves, and
             `subagents`, each with its `record` and its own `export`. Files a
             plugin keeps, such as a sandbox workspace, are not included.
         """
