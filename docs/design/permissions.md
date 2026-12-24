@@ -22,6 +22,16 @@ The judge is the template's utility model unless the template names another. The
 
 **Code.** [crates/borril-kernel/src/permissions.rs](../../crates/borril-kernel/src/permissions.rs), [crates/borril-kernel/src/step.rs](../../crates/borril-kernel/src/step.rs), [crates/borril-runtime/src/judge.rs](../../crates/borril-runtime/src/judge.rs)
 
+## A call is checked again right before it runs
+
+**Decision.** The runtime decides a call when its step settles, and checks it again just before its handler starts, after it waited for the calls ahead of it and for the `before_tool` hook. The check reads the rules, the mode, the grants, the recorded secrets and the tool's registration as they are at that moment, for a subagent through its caller too. A call that would now be denied, or would now need an approval it doesn't have, returns an error to the model. A call that is already running is not stopped.
+
+**Why.** Exclusive calls of one step run one after another, so a call can wait for minutes behind a long one. A host that revokes a permission in that time means it for that call too. Asking a person at this point would need a suspension in the middle of a running batch; the model can call again, and that call is decided from the start.
+
+**Consequences.** Revoking stops what has not started. To stop a call that is running, the host cancels the turn.
+
+**Code.** [crates/borril-runtime/src/live_permissions.rs](../../crates/borril-runtime/src/live_permissions.rs), [crates/borril-runtime/src/tools.rs](../../crates/borril-runtime/src/tools.rs)
+
 ## Plan mode changes nothing, and only a person ends it
 
 **Decision.** `plan` is a permission mode in which the agent reads, searches and proposes, and changes nothing. A mutating call is refused with an error result telling the model to describe the change in its plan instead; it is never offered to a person, the judge or an allow rule, so neither a developer's nor a conversation's allow and no session grant runs it. Deny rules still apply first. Read-only calls are decided as in `ask`. A tool may declare that it keeps plan mode's promise itself: when its call is marked as running in plan mode it changes nothing, or suspends to ask a person first, and plan mode runs it instead of refusing it, without ever marking it approved by a rule or a grant. The coding plugin's `bash` is such a tool: with bubblewrap it runs in plan mode with the project and the configured writable paths mounted read-only, only a private `/tmp` writable and no network, even where the sandbox otherwise allows it, and without a working sandbox it asks a person before every command and never runs one on its own; it runs nothing in the background there. `write`, `edit`, `multi_edit` and `bash_stop` are refused. MCP tools follow their declaration: only those the developer listed as read-only run, whether or not the server is trusted. `web_fetch` and `web_search` read, so they run, and a fetch of a private address still asks. `spawn_subagent` and `resume_subagent` run, and the subagent runs in plan mode because a subagent's mode is the stricter of its own and its parent's, with plan the strictest.

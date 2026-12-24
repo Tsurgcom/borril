@@ -488,6 +488,130 @@ async fn a_speculative_result_is_dropped_when_its_tool_now_needs_approval() {
     rt.shutdown().await;
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    None,
+    DenyRule,
+    PlanMode,
+    StricterTool,
+}
+
+fn held_build(entered: &Arc<Notify>, release: &Arc<Notify>) -> impl Tool + use<> {
+    let (entered, release) = (entered.clone(), release.clone());
+    tool_fn("build", move |_: NoArgs, _: ToolCx| {
+        let (entered, release) = (entered.clone(), release.clone());
+        async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok::<_, ToolError>("built".to_string())
+        }
+    })
+    .mutating()
+    .permission(Permission::Allow)
+}
+
+fn both_calls() -> Vec<ProviderEvent> {
+    let mut events = call("c_build", "build", json!({}));
+    events.insert(
+        1,
+        ProviderEvent::ToolCallReady {
+            index: 1,
+            call_id: "c_deploy".into(),
+            name: "deploy".into(),
+            args: json!({}),
+        },
+    );
+    events
+}
+
+#[tokio::test]
+async fn a_call_waiting_behind_another_follows_permissions_changed_meanwhile() {
+    for (in_subagent, change) in [
+        (false, Change::None),
+        (false, Change::DenyRule),
+        (false, Change::PlanMode),
+        (false, Change::StricterTool),
+        (true, Change::None),
+        (true, Change::DenyRule),
+        (true, Change::PlanMode),
+        (true, Change::StricterTool),
+    ] {
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let deployed = Arc::new(AtomicUsize::new(0));
+        let deploys = deployed.clone();
+        let mut script = vec![both_calls(), text("done"), text("done")];
+        if in_subagent {
+            script.insert(
+                0,
+                call(
+                    "c_spawn",
+                    "spawn_subagent",
+                    json!({ "template_id": "worker", "brief": "ship it" }),
+                ),
+            );
+        }
+        let provider = Arc::new(ScriptedProvider::new("mock", script));
+        let rt = BorrilRuntime::builder()
+            .provider(provider.clone())
+            .tool(held_build(&entered, &release))
+            .tool(
+                tool_fn("deploy", move |_: NoArgs, _: ToolCx| {
+                    let deploys = deploys.clone();
+                    async move {
+                        deploys.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, ToolError>("deployed".to_string())
+                    }
+                })
+                .mutating()
+                .permission(Permission::Allow),
+            )
+            .agent(
+                AgentDef::new("worker")
+                    .model("mock/m1")
+                    .tools(["build", "deploy"]),
+            )
+            .agent(AgentDef::new("boss").model("mock/m1").subagents(["worker"]))
+            .build()
+            .await
+            .unwrap();
+        rt.set_template_permission_mode("boss", PermissionMode::AllowAll)
+            .unwrap();
+        let session = rt.session(if in_subagent { "boss" } else { "worker" }, "alice");
+        let stream = session.send("ship it").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the first call starts");
+        match change {
+            Change::None => {}
+            Change::DenyRule => {
+                let rule = "deploy=deny".parse().unwrap();
+                rt.add_permission_rule(session.instance_id(), RuleScope::Conversation, rule)
+                    .await
+                    .unwrap();
+            }
+            Change::PlanMode => session
+                .set_permission_mode(Some(PermissionMode::Plan))
+                .await
+                .unwrap(),
+            Change::StricterTool => {
+                rt.set_tool_approval_policy("deploy", Permission::Ask).await;
+            }
+        }
+        release.notify_one();
+        let outcome = finish(stream).await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{in_subagent} {change:?}: {outcome:?}"
+        );
+        assert_eq!(
+            deployed.load(Ordering::SeqCst),
+            usize::from(matches!(change, Change::None)),
+            "{in_subagent} {change:?}"
+        );
+        rt.shutdown().await;
+    }
+}
+
 fn ported_template(port: &str) -> TemplateSpec {
     let mut template = AgentDef::new("ported")
         .model("mock/m1")

@@ -77,6 +77,7 @@ Review independence, modes, plan mode, dialogs, rules and the shell floor.
 
 - [Permission never depends on what the conversation read](permissions.md#permission-never-depends-on-what-the-conversation-read)
 - [Permission modes](permissions.md#permission-modes)
+- [A call is checked again right before it runs](permissions.md#a-call-is-checked-again-right-before-it-runs)
 - [Plan mode changes nothing, and only a person ends it](permissions.md#plan-mode-changes-nothing-and-only-a-person-ends-it)
 - [Questions to a person are dialogs: one shape, two paths](permissions.md#questions-to-a-person-are-dialogs-one-shape-two-paths)
 - [Permission rules match tools by their arguments](permissions.md#permission-rules-match-tools-by-their-arguments)

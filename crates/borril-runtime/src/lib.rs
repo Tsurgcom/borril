@@ -16,6 +16,7 @@ pub mod events;
 pub mod fn_tool;
 pub mod hooks;
 mod judge;
+mod live_permissions;
 pub mod mcp;
 pub mod models;
 pub mod notebook;
@@ -90,6 +91,7 @@ pub use hooks::{
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, ComposedHooks, HeadMoveInput,
     HeadMoveKind, HookHandler, OnYieldDecision, OnYieldInput, SuspendInput,
 };
+pub use live_permissions::LivePermissions;
 pub use mcp::{McpClient, McpError, McpServerConfig, McpToolPolicy, McpTransport};
 pub use models::{
     AllowedModel, Confirmation, ConfirmationRequired, KEEP_OPTION, ModelStatus, ModelSwitch,

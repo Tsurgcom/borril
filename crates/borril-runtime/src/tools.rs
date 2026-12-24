@@ -5,6 +5,7 @@ use crate::builtins::{
 use crate::context::ActorContext;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterToolInput, BeforeToolDecision, BeforeToolInput, HookHandler};
+use crate::live_permissions::LivePermissions;
 use crate::runtime::RuntimeInner;
 use crate::schema::{format_validation_error, validate_json_schema};
 use crate::store::{ArtifactRecord, BorrilStore};
@@ -1442,6 +1443,9 @@ pub struct ToolBatchOptions {
     pub schema_conflicts: HashMap<String, String>,
     pub event_bus: Option<EventBus>,
     pub step_index: u32,
+    /// The permissions each call is checked against right before it runs. `None` runs every
+    /// call of the batch.
+    pub live_permissions: Option<LivePermissions>,
 }
 
 impl Default for ToolBatchOptions {
@@ -1455,6 +1459,7 @@ impl Default for ToolBatchOptions {
             schema_conflicts: HashMap::new(),
             event_bus: None,
             step_index: 0,
+            live_permissions: None,
         }
     }
 }
@@ -1845,6 +1850,17 @@ async fn run_tool_call(
             }
         }
         _ => None,
+    };
+
+    let pre_outcome = match (pre_outcome, opts.live_permissions.as_ref()) {
+        (None, Some(permissions)) => match permissions.check(call.clone()).await {
+            Ok(current) => {
+                call_ctx.plan_mode = current.plan_mode;
+                None
+            }
+            Err(message) => Some(ToolExecutionOutcome::Error { message }),
+        },
+        (decided, _) => decided,
     };
 
     let outcome = match pre_outcome {

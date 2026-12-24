@@ -19,6 +19,7 @@ use crate::hooks::{
     HookHandler, OnYieldDecision, OnYieldInput,
 };
 use crate::judge::launch_judge;
+use crate::live_permissions::{LiveMode, LivePermissions};
 use crate::permissions::TemplatePermissions;
 use crate::policy::{PinnedTools, ToolPolicies, stricter_concurrency, tool_policies};
 use crate::proactive::{
@@ -2718,12 +2719,24 @@ impl<'a> ActorDriver<'a> {
                 let calls = tighten_calls(calls, &policies);
                 let (calls, refused) = recheck_permissions(&state.permissions, calls);
                 refuse_calls(batch_id, refused, self.kernel_bridge_tx.clone());
-                let batch_opts = tool_batch_options(
+                let mut batch_opts = tool_batch_options(
                     &self.handles.config_snapshot(),
                     &policies,
                     Some(self.handles.events.clone()),
                     step_index,
                 );
+                batch_opts.live_permissions = Some(LivePermissions {
+                    runtime: self.handles.runtime.clone(),
+                    template_id: state.template.id.clone(),
+                    base: self.handles.template.spec.clone(),
+                    pinned: self.handles.pinned_tools.clone(),
+                    generation: self.exec.tool_policies.as_ref().map_or(0, |seen| seen.0),
+                    policies: policies.clone(),
+                    scope: state.id.clone(),
+                    mode: LiveMode::Session(self.handles.permission_mode.clone()),
+                    judge_available: state.permissions.judge_available,
+                    review_calls: state.permissions.review_calls,
+                });
                 let store = self.handles.store.clone();
                 let hygiene = self.handles.hygiene.clone();
                 let hooks = self.handles.hooks.snapshot().await;
@@ -4850,6 +4863,7 @@ pub(crate) fn tool_batch_options(
         schema_conflicts: policies.schema_conflicts.clone(),
         event_bus,
         step_index,
+        live_permissions: None,
     }
 }
 

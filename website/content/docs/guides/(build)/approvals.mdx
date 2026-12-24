@@ -245,6 +245,8 @@ runtime
     .await?;
 ```
 
+A stricter mode, a new deny rule or a tool that now needs approval also applies to a turn that is running: calls that haven't started are refused. A call that is already running carries on, so [cancel the turn](/docs/concepts/turns#cancelling) to stop it.
+
 [Permissions](/docs/concepts/permissions) covers the judge, argument rules and session grants in full.
 
 ## Approval dialogs

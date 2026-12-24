@@ -18,6 +18,7 @@ use crate::hooks::{
     run_after_turn_hook, run_before_resume_hook,
 };
 use crate::judge::launch_judge;
+use crate::live_permissions::{LiveMode, LivePermissions};
 use crate::policy::{PinnedTools, ToolPolicies};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::shared::retry_store_op;
@@ -649,7 +650,7 @@ impl RuntimeInner {
         Ok(mode)
     }
 
-    async fn live_caller_mode(&self, caller: &InstanceId) -> Option<PermissionMode> {
+    pub(crate) async fn live_caller_mode(&self, caller: &InstanceId) -> Option<PermissionMode> {
         let residents = self.residents.read().await;
         let mut modes: Vec<(String, Option<PermissionMode>)> = Vec::new();
         let mut key = caller.canonical();
@@ -2852,12 +2853,27 @@ impl ChildLoop {
                     let calls = tighten_calls(calls, &policies);
                     let (calls, refused) = recheck_permissions(&state.permissions, calls);
                     refuse_calls(batch_id, refused, self.internal_tx.clone());
-                    let options = tool_batch_options(
+                    let mut options = tool_batch_options(
                         &self.rt.config_snapshot(),
                         &policies,
                         None,
                         state.active_turn.as_ref().map_or(0, |t| t.step_index),
                     );
+                    options.live_permissions = Some(LivePermissions {
+                        runtime: Arc::downgrade(&self.rt),
+                        template_id: self.template.id.clone(),
+                        base: self.template.clone(),
+                        pinned: self.pinned_tools.clone(),
+                        generation: self.policy_cache.as_ref().map_or(0, |seen| seen.0),
+                        policies: policies.clone(),
+                        scope: self.driver.root_instance_id.clone(),
+                        mode: LiveMode::Subagent {
+                            caller: self.driver.caller.clone(),
+                            ceiling: self.mode,
+                        },
+                        judge_available: state.permissions.judge_available,
+                        review_calls: state.permissions.review_calls,
+                    });
                     let speculative = SpeculativeBatch {
                         reads: self.speculative_reads.clone(),
                         cancel: self.speculative_cancel.clone(),
