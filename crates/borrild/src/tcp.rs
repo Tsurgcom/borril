@@ -26,6 +26,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_HELLO_BYTES: usize = 64 * 1024;
 
+const MAX_ECHOED_ID_BYTES: usize = 128;
+
 /// Most TCP peers that may be authenticating at once; more are closed on accept.
 pub const MAX_PENDING_TCP_PEERS: usize = 32;
 
@@ -297,15 +299,15 @@ async fn authenticate_and_serve<S>(
         Ok(frame) => frame,
         Err((id, reason)) => {
             tracing::warn!(%peer, "rejected a TCP peer: {reason}");
-            let _ = write_frame(
-                &mut writer,
-                WireFrame::Response {
+            let refusal = async {
+                let frame = WireFrame::Response {
                     id,
                     result: Err(RpcError::unauthorized(reason)),
-                },
-            )
-            .await;
-            let _ = writer.shutdown().await;
+                };
+                let _ = write_frame(&mut writer, frame).await;
+                let _ = writer.shutdown().await;
+            };
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, refusal).await;
             return;
         }
     };
@@ -336,9 +338,18 @@ async fn read_hello<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Value, Strin
     serde_json::from_slice(&body).map_err(|_| "first frame is not JSON".to_string())
 }
 
+fn echoed_id(id: &Value) -> Value {
+    match id {
+        Value::Number(_) => id.clone(),
+        Value::String(text) if text.len() <= MAX_ECHOED_ID_BYTES => id.clone(),
+        _ => Value::Null,
+    }
+}
+
 fn check_hello(mut hello: Value, token: &AuthToken) -> Result<Vec<u8>, (Value, String)> {
-    let id = hello.get("id").cloned().unwrap_or(Value::Null);
-    if hello.get("method").and_then(Value::as_str) != Some("host.hello") || id.is_null() {
+    let sent_id = hello.get("id").unwrap_or(&Value::Null);
+    let id = echoed_id(sent_id);
+    if hello.get("method").and_then(Value::as_str) != Some("host.hello") || sent_id.is_null() {
         return Err((
             id,
             "a TCP connection must start with host.hello carrying auth_token".to_string(),
@@ -429,6 +440,57 @@ mod tests {
         ] {
             assert!(check_hello(frame, &token).is_err());
         }
+    }
+
+    #[test]
+    fn a_refusal_echoes_only_an_id_of_bounded_size() {
+        let token = AuthToken::new(TOKEN).unwrap();
+        let short = serde_json::json!("req-1");
+        for (id, echoed) in [
+            (serde_json::json!(7), serde_json::json!(7)),
+            (short.clone(), short),
+            (serde_json::json!("x".repeat(60_000)), Value::Null),
+            (serde_json::json!([1e15, 1e15]), Value::Null),
+        ] {
+            let mut frame = hello(serde_json::json!({}));
+            frame["id"] = id;
+            assert_eq!(check_hello(frame, &token).unwrap_err().0, echoed);
+        }
+        let mut long = hello(serde_json::json!({"auth_token": TOKEN}));
+        long["id"] = serde_json::json!("x".repeat(1_000));
+        assert!(check_hello(long, &token).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_peer_that_never_reads_gives_its_place_back() {
+        let store = borril_runtime::SqliteStore::open_in_memory().unwrap();
+        let runtime = borril_runtime::BorrilRuntime::new(
+            Arc::new(store),
+            borril_runtime::OutputHygiene::default(),
+        );
+        let state = Arc::new(DaemonState::new(runtime, Vec::new()));
+        let places = Arc::new(Semaphore::new(1));
+        let admission = Admission {
+            pending: places.clone().try_acquire_owned().unwrap(),
+            connections: Arc::new(Semaphore::new(1)),
+        };
+        let (mut peer, served) = tokio::io::duplex(16);
+        let token = AuthToken::new(TOKEN).unwrap();
+        let serving = tokio::spawn(async move {
+            let from = "127.0.0.1:1".parse().unwrap();
+            let shutdown = CancellationToken::new();
+            authenticate_and_serve(served, from, &token, state, shutdown, admission).await;
+        });
+        let body = serde_json::to_vec(&hello(serde_json::json!({}))).unwrap();
+        peer.write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        peer.write_all(&body).await.unwrap();
+        tokio::time::timeout(HANDSHAKE_TIMEOUT * 3, serving)
+            .await
+            .expect("the refusal gives up")
+            .unwrap();
+        assert_eq!(places.available_permits(), 1);
     }
 
     #[test]
