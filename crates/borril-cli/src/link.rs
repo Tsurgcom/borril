@@ -659,20 +659,36 @@ impl Link {
         }
     }
 
-    /// Creates or replaces a notebook document for this session as the user.
+    /// Pins or unpins a notebook document of this session, given as it was last read, and
+    /// returns it as stored, or `None` when it was deleted since.
+    ///
+    /// When the document changed since it was read, its current content is kept.
     ///
     /// # Errors
     ///
-    /// Returns a description when the write is rejected or fails.
-    pub async fn notebook_put(
+    /// Returns a description when the change is rejected or fails.
+    pub async fn notebook_pin(
         &self,
-        path: &str,
-        content: &str,
+        mut doc: NotebookDoc,
         pinned: bool,
-    ) -> Result<NotebookDoc, String> {
+    ) -> Result<Option<NotebookDoc>, String> {
+        loop {
+            let error = match self.notebook_repin(&doc, pinned).await {
+                Ok(stored) => return Ok(Some(stored)),
+                Err(error) => error,
+            };
+            match self.notebook_get(&doc.path).await? {
+                None => return Ok(None),
+                Some(current) if current.rev == doc.rev => return Err(error),
+                Some(current) => doc = current,
+            }
+        }
+    }
+
+    async fn notebook_repin(&self, doc: &NotebookDoc, pinned: bool) -> Result<NotebookDoc, String> {
         match &self.inner {
             Inner::Local(_, session) => session
-                .notebook_put(path, content, pinned)
+                .notebook_put_if_rev(&doc.path, &doc.content, pinned, &doc.rev)
                 .await
                 .map_err(|e| e.to_string()),
             Inner::Remote(remote) => {
@@ -681,9 +697,10 @@ impl Link {
                         method_name(Method::NotebookPut),
                         json!({
                             "instance_id": self.id.canonical(),
-                            "path": path,
-                            "content": content,
+                            "path": doc.path,
+                            "content": doc.content,
                             "pinned": pinned,
+                            "expected_rev": doc.rev,
                         }),
                     )
                     .await?;
@@ -1445,6 +1462,40 @@ mod tests {
             Some(("t1".to_string(), outcome))
         );
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pinning_a_document_keeps_what_was_written_since_it_was_read() {
+        let rt = BorrilRuntime::builder()
+            .provider(Arc::new(borril_providers::ScriptedProvider::new(
+                "mock",
+                Vec::new(),
+            )))
+            .agent(
+                borril_runtime::AgentDef::new("helper")
+                    .model("mock/m1")
+                    .with_notebook(),
+            )
+            .build()
+            .await
+            .unwrap();
+        let link = Backend::Local(rt.clone()).session("helper", "ada".into());
+        let session = rt.session("helper", "ada");
+        session.notebook_put("plan.md", "A", false).await.unwrap();
+        for (written, pinned) in [("B", true), ("C", false)] {
+            let read = link.notebook_get("plan.md").await.unwrap().unwrap();
+            session
+                .notebook_put("plan.md", written, !pinned)
+                .await
+                .unwrap();
+            let stored = link.notebook_pin(read, pinned).await.unwrap().unwrap();
+            assert_eq!((stored.content.as_str(), stored.pinned), (written, pinned));
+        }
+        let read = link.notebook_get("plan.md").await.unwrap().unwrap();
+        assert!(session.notebook_delete("plan.md").await.unwrap());
+        assert_eq!(link.notebook_pin(read, true).await.unwrap(), None);
+        assert_eq!(link.notebook_get("plan.md").await.unwrap(), None);
+        rt.shutdown().await;
     }
 
     #[test]

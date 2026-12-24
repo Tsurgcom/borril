@@ -29,6 +29,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 ### Fixed
 
 - Agents and subagents that write to one notebook document at the same time no longer overwrite each other's text. A document that changes while it is being moved is kept.
+- `/notebook pin` and `/notebook unpin` keep what the agent writes to the document at the same moment.
 - A notebook upload or write that is still under way when its session is deleted no longer survives the deletion.
 - Notebook text with a NUL character is refused with an error instead of failing the turn on PostgreSQL, and a message sent to a running turn may contain one.
 - provider-soup passes on the status of an error that a provider sends inside a successful answer, such as 401, instead of 502, which clients retry. An empty `error` beside an answer no longer counts as one.

@@ -117,24 +117,22 @@ impl<W: Write> Ui<W> {
                     return;
                 }
                 let pin = sub == "pin";
-                match session.notebook_get(target).await {
-                    Ok(Some(doc)) => match session.notebook_put(&doc.path, &doc.content, pin).await {
-                        Ok(updated) => {
-                            let verb = if pin { "pinned" } else { "unpinned" };
-                            self.say(
-                                format!(
-                                    "{verb} %/{} (rev {})",
-                                    clean_line(&updated.path),
-                                    updated.rev
-                                ),
-                                Tone::Dim,
-                            );
-                        }
-                        Err(e) => self.say(
-                            format!("✗ /notebook {sub}: {}", clean_line(&e)),
-                            Tone::Error,
-                        ),
-                    },
+                let updated = match session.notebook_get(target).await {
+                    Ok(Some(doc)) => session.notebook_pin(doc, pin).await,
+                    other => other,
+                };
+                match updated {
+                    Ok(Some(updated)) => {
+                        let verb = if pin { "pinned" } else { "unpinned" };
+                        self.say(
+                            format!(
+                                "{verb} %/{} (rev {})",
+                                clean_line(&updated.path),
+                                updated.rev
+                            ),
+                            Tone::Dim,
+                        );
+                    }
                     Ok(None) => self.say(
                         format!("notebook document {} not found", clean_line(target)),
                         Tone::Dim,
