@@ -5462,6 +5462,13 @@ impl CursorBounds {
         })
     }
 
+    fn pruned_after(&self, cursor: u64) -> bool {
+        let next_seq = cursor.saturating_add(1);
+        cursor > 0
+            && self.first_seq.is_some_and(|first| first <= next_seq)
+            && next_seq < self.oldest_seq
+    }
+
     fn check(&self, after_seq: u64) -> Result<(), RpcError> {
         let data = json!({
             "after_seq": after_seq,
@@ -6487,7 +6494,7 @@ where
     tokio::select! {
         biased;
         () = cancelled => None,
-        page = replay.page(outbox_cursor, stop_on_terminal) => Some(page),
+        page = replay.page(outbox_cursor, stop_on_terminal, true) => Some(page),
     }
 }
 
@@ -6598,6 +6605,7 @@ async fn forward_fanout_to_peer(
         parsed_id: parsed_id.as_ref(),
         filter_turn_id: filter_turn_id.as_deref(),
         model_info: model_info.as_ref(),
+        check_cursor,
     };
 
     if explicit_subscription {
@@ -6605,19 +6613,14 @@ async fn forward_fanout_to_peer(
             let page = tokio::select! {
                 biased;
                 () = cancellation() => return,
-                page = replay.checked_page(
+                page = replay.page(
                     &mut outbox_cursor,
                     stop_on_terminal || filter_turn_id.is_some(),
-                    check_cursor,
+                    false,
                 ) => page,
             };
             match page {
-                OutboxPage::Terminal => return,
-                OutboxPage::Expired => {
-                    send_stream_gap(&state, &peer, &instance_id, "", "events", 0, outbox_cursor)
-                        .await;
-                    return;
-                }
+                OutboxPage::Finished => return,
                 OutboxPage::More => {}
                 OutboxPage::Drained => break,
             }
@@ -6648,7 +6651,7 @@ async fn forward_fanout_to_peer(
                 break;
             };
             last_durable_seq = last_durable_seq.max(outbox_cursor);
-            if page == OutboxPage::Terminal {
+            if page == OutboxPage::Finished {
                 break;
             }
             continue;
@@ -6746,7 +6749,7 @@ async fn forward_fanout_to_peer(
                                 break;
                             };
                             last_durable_seq = last_durable_seq.max(outbox_cursor);
-                            if page == OutboxPage::Terminal {
+                            if page == OutboxPage::Finished {
                                 break;
                             }
                         }
@@ -6882,7 +6885,7 @@ async fn forward_fanout_to_peer(
                         break;
                     };
                     last_durable_seq = last_durable_seq.max(outbox_cursor);
-                    if page == OutboxPage::Terminal {
+                    if page == OutboxPage::Finished {
                         break;
                     }
                 } else {
@@ -6927,7 +6930,7 @@ async fn forward_fanout_to_peer(
                     break;
                 };
                 last_durable_seq = last_durable_seq.max(outbox_cursor);
-                if page == OutboxPage::Terminal {
+                if page == OutboxPage::Finished {
                     break;
                 }
             }
@@ -7021,8 +7024,7 @@ async fn forwarding_cancelled(
 enum OutboxPage {
     More,
     Drained,
-    Terminal,
-    Expired,
+    Finished,
 }
 
 struct StreamPeer {
@@ -7068,18 +7070,15 @@ struct OutboxReplay<'a> {
     parsed_id: Option<&'a InstanceId>,
     filter_turn_id: Option<&'a str>,
     model_info: Option<&'a (String, String)>,
+    check_cursor: bool,
 }
 
 impl OutboxReplay<'_> {
-    async fn page(&self, cursor: &mut u64, stop_on_terminal: bool) -> OutboxPage {
-        self.checked_page(cursor, stop_on_terminal, false).await
-    }
-
-    async fn checked_page(
+    async fn page(
         &self,
         cursor: &mut u64,
         stop_on_terminal: bool,
-        check_cursor: bool,
+        catching_up: bool,
     ) -> OutboxPage {
         let Some(id) = self.parsed_id else {
             return OutboxPage::Drained;
@@ -7092,13 +7091,30 @@ impl OutboxReplay<'_> {
         else {
             return OutboxPage::Drained;
         };
-        if check_cursor {
-            let still_stored = match CursorBounds::of(self.state, id).await {
-                Ok(bounds) => bounds.check(*cursor).is_ok(),
-                Err(_) => false,
+        let skips = events.first().map_or(!catching_up, |event| {
+            event.event_seq > cursor.saturating_add(1)
+        });
+        if self.check_cursor && skips {
+            let Ok(bounds) = CursorBounds::of(self.state, id).await else {
+                return OutboxPage::Drained;
             };
-            if !still_stored {
-                return OutboxPage::Expired;
+            let expired = if catching_up {
+                bounds.pruned_after(*cursor)
+            } else {
+                bounds.check(*cursor).is_err()
+            };
+            if expired {
+                send_stream_gap(
+                    self.state,
+                    self.peer,
+                    self.instance_id,
+                    "",
+                    "events",
+                    0,
+                    *cursor,
+                )
+                .await;
+                return OutboxPage::Finished;
             }
         }
         let starting_seq = *cursor;
@@ -7125,7 +7141,7 @@ impl OutboxReplay<'_> {
             );
             self.peer.reliable(self.state, method, payload, true).await;
             if terminal && stop_on_terminal {
-                return OutboxPage::Terminal;
+                return OutboxPage::Finished;
             }
         }
 
@@ -8143,6 +8159,90 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.code, RpcError::response_too_large("").code);
         assert_eq!(hub.pending_callback_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn events_pruned_past_a_subscriber_end_its_stream() {
+        let script = vec![
+            vec![
+                borril_providers::ProviderEvent::TextDelta("hi".into()),
+                borril_providers::ProviderEvent::Completed {
+                    stop_reason: borril_kernel::StopReason::EndTurn,
+                    usage: Default::default(),
+                },
+            ];
+            3
+        ];
+        let provider = Arc::new(borril_providers::ScriptedProvider::new("mock", script));
+        let runtime = BorrilRuntime::builder()
+            .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+            .provider(provider)
+            .agent(borril_runtime::AgentDef::new("support").model("mock/m1"))
+            .build()
+            .await
+            .unwrap();
+        let state = DaemonState::new(runtime, Vec::new());
+        let (reliable_tx, mut reliable_rx) = mpsc::channel(8);
+        let (ephemeral_tx, _ephemeral_rx) = mpsc::channel(8);
+        state
+            .hub
+            .register_connection(PeerConnection {
+                conn_id: 1,
+                reliable_tx,
+                ephemeral_tx,
+                next_stream_seq: Arc::new(AtomicU64::new(1)),
+                closed: Arc::new(AtomicBool::new(false)),
+                opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
+                protocol_version: Arc::new(StdMutex::new(PROTOCOL_VERSION.into())),
+                load: None,
+            })
+            .await;
+        let session = state.runtime.session("support", "ada");
+        session.run("one").await.unwrap();
+        session.run("two").await.unwrap();
+        state
+            .runtime
+            .gc(&borril_runtime::RetentionPolicy {
+                prune_durable_events: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        session.run("three").await.unwrap();
+        let id = session.instance_id().clone();
+        let replay = OutboxReplay {
+            state: &state,
+            peer: &StreamPeer {
+                conn_id: 1,
+                stream_id: None,
+            },
+            instance_id: &id.canonical(),
+            parsed_id: Some(&id),
+            filter_turn_id: None,
+            model_info: None,
+            check_cursor: true,
+        };
+        for catching_up in [false, true] {
+            let mut cursor = 1;
+            let page = replay.page(&mut cursor, false, catching_up).await;
+            assert!(page == OutboxPage::Finished);
+            let WireFrame::Notification { method, params } = reliable_rx.recv().await.unwrap().frame
+            else {
+                panic!("expected a notification");
+            };
+            assert_eq!(method, "stream.gap");
+            assert_eq!(params["kind"], "events");
+            assert!(reliable_rx.try_recv().is_err());
+        }
+        let mut cursor = CursorBounds::of(&state, &id).await.unwrap().oldest_seq - 1;
+        assert!(replay.page(&mut cursor, false, true).await == OutboxPage::Drained);
+        assert_eq!(
+            reliable_rx
+                .recv()
+                .await
+                .map(|sent| matches!(sent.frame, WireFrame::Notification { .. })),
+            Some(true)
+        );
     }
 
     #[test]

@@ -21,6 +21,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - One stored entry that can't be read no longer keeps `borrild` from starting or other sessions from recovering. Its own turn ends with `RecoveryRequired`.
 - After a crash on Postgres, a message to a session the dead daemon still leases is stored and answered once the lease ends, instead of failing with `-32002`. Other requests to that session fail with `-32009` and `retry_after_ms`, and the SDKs retry them.
 - A deny rule, plan mode or a stricter tool permission set while a turn runs also stops calls that were already waiting behind another call. They used to run under the permissions their step started with.
+- A stream whose next events were pruned before it received them ends with a `BorrilRpcError` of code `CURSOR_EXPIRED_CODE` in Python and TypeScript. It used to skip the events, or to go silent.
 - `run` and `stream` in Rust follow a turn that is recovered while they wait, instead of ending without an outcome.
 
 ## [0.4.1] - 2026-12-24

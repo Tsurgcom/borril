@@ -247,6 +247,30 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closed.error.code, -32016)
         self.assertEqual(kept.subscription_id, "sub-kept")
 
+    async def test_a_cursor_that_expires_mid_stream_ends_the_slot(self) -> None:
+        client = BorrilClient()
+        slot = _SubscriberSlot(
+            queue=asyncio.Queue(), after_seq=4, subscription_id="sub-1"
+        )
+        client._subscribe_slot("a:u", slot)
+        client._enqueue_subscriber_event(
+            slot,
+            BorrilEvent(
+                type="stream.gap",
+                instance_id="a:u",
+                turn_id="",
+                data={"kind": "events", "skipped": 0, "event_seq": 4},
+            ),
+        )
+        self.assertNotIn("a:u", client._subscribers)
+        self.assertIsNone(slot.subscription_id)
+        closed = slot.queue.get_nowait()
+        assert isinstance(closed, client_module._StreamClosed)
+        assert isinstance(closed.error, BorrilRpcError)
+        self.assertEqual(closed.error.code, -32016)
+        self.assertEqual(closed.error.data, {"after_seq": 4})
+        self.assertTrue(slot.queue.empty())
+
     async def test_resubscribe_fails_on_other_errors(self) -> None:
         client = BorrilClient()
         client._subscribe_slot("a:u", _SubscriberSlot(queue=asyncio.Queue()))

@@ -5321,6 +5321,20 @@ class BorrilClient:
 
     def _enqueue_subscriber_event(self, slot: _SubscriberSlot, ev: BorrilEvent) -> None:
         q = slot.queue
+        if ev.type == "stream.gap" and ev.data.get("kind") == "events":
+            self._unsubscribe_slot(ev.instance_id, slot)
+            slot.subscription_id = None
+            q.put_nowait(
+                _StreamClosed(
+                    error=rpc_error(
+                        CURSOR_EXPIRED_CODE,
+                        f"events after cursor {slot.after_seq} are no longer stored; "
+                        "resync from history",
+                        {"after_seq": slot.after_seq},
+                    )
+                )
+            )
+            return
         seq = ev.event_seq
         if seq is not None and seq > slot.after_seq:
             slot.after_seq = seq

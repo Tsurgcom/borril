@@ -411,6 +411,24 @@ describe("subscriptions after a reconnect", () => {
 });
 
 describe("subscriber queues", () => {
+  test("a cursor that expires mid-stream ends the slot", () => {
+    const client = new BorrilClient();
+    const slot = new SubscriberSlot({ afterSeq: 4 });
+    slot.subscriptionId = "sub-1";
+    client._subscribeSlot(INSTANCE, slot);
+    client._enqueueSubscriberEvent(
+      slot,
+      event("stream.gap", { kind: "events", skipped: 0, event_seq: 4 }),
+    );
+    assert.equal(client._subscribers.has(INSTANCE), false);
+    assert.equal(slot.subscriptionId, null);
+    const [closed, ...rest] = drain(slot);
+    assert.ok(closed instanceof StreamClosed && closed.error instanceof BorrilRpcError);
+    assert.equal(closed.error.code, -32016);
+    assert.deepEqual(closed.error.data, { after_seq: 4 });
+    assert.deepEqual(rest, []);
+  });
+
   test("a full queue skips deltas, reports them and keeps other events", () => {
     const client = new BorrilClient();
     const slot = new SubscriberSlot({ limit: 16 });

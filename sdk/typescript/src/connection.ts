@@ -3643,6 +3643,14 @@ export abstract class BorrilConnection {
 
   /** @internal */
   _enqueueSubscriberEvent(slot: SubscriberSlot, event: BorrilEvent): void {
+    if (event.type === "stream.gap" && event.data.kind === "events") {
+      this._unsubscribeSlot(event.instanceId, slot);
+      slot.subscriptionId = null;
+      const message = `events after cursor ${slot.afterSeq} are no longer stored; resync from history`;
+      const data = { after_seq: slot.afterSeq };
+      slot.queue.put(new StreamClosed(rpcError(CURSOR_EXPIRED_CODE, message, data)));
+      return;
+    }
     const seq = event.eventSeq;
     if (seq !== null && seq > slot.afterSeq) slot.afterSeq = seq;
     const full = slot.limit > 0 && slot.queue.size >= slot.limit;
