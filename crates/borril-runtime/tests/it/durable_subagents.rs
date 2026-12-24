@@ -1464,6 +1464,59 @@ async fn a_reply_never_replaces_a_document_of_the_user_and_starts_no_subagent_fo
 }
 
 #[tokio::test]
+async fn a_structured_reply_is_masked_in_the_notebook_as_in_the_result() {
+    for saved in [false, true] {
+        let router = Router::new(move |request: &ProjectedRequest| {
+            match (request.layer1_persona.as_str(), last_result(request)) {
+                ("HELPER", _) => text(r#"{"user":"ada","password":"correct-horse-battery"}"#),
+                (_, None) if saved => spawn_to("helper", "login.md"),
+                (_, None) => call(
+                    "c_spawn",
+                    "spawn_subagent",
+                    json!({"template_id": "helper", "brief": "investigate"}),
+                ),
+                _ => text("boss done"),
+            }
+        });
+        let mut helper = AgentDef::new("helper")
+            .model("mock/m1")
+            .instructions("HELPER")
+            .into_template_spec(&std::collections::HashMap::new(), None)
+            .unwrap();
+        helper.ports[0].output_schema = Some(json!({
+            "type": "object",
+            "properties": {"user": {"type": "string"}, "password": {"type": "string"}}
+        }));
+        let rt = BorrilRuntime::builder()
+            .provider(router.clone())
+            .template(helper)
+            .agent(
+                AgentDef::new("boss")
+                    .model("mock/m1")
+                    .instructions("BOSS")
+                    .with_notebook()
+                    .subagents(["helper"]),
+            )
+            .build()
+            .await
+            .unwrap();
+        allow_spawns(&rt, &["boss"]);
+        let session = rt.session("boss", "alice");
+        session.run("delegate").await.unwrap();
+        let boss = router.requests_for("BOSS").last().cloned().unwrap();
+        let result = result_for(&boss, "c_spawn").unwrap().to_string();
+        assert!(result.contains("ada"), "{result}");
+        assert!(!result.contains("correct-horse"), "{result}");
+        let doc = session.notebook_get("login.md").await.unwrap();
+        assert_eq!(doc.is_some(), saved, "{result}");
+        if let Some(doc) = doc {
+            assert!(doc.content.contains(r#""password": "***""#), "{doc:?}");
+        }
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn a_nested_reply_goes_to_the_notebook_of_the_root_session() {
     let script = |request: &ProjectedRequest| match (
         request.layer1_persona.as_str(),

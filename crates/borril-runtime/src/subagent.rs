@@ -3407,7 +3407,8 @@ impl RuntimeInner {
         else {
             return result.to_tool_outcome();
         };
-        let reply = self.hygiene.mask_str(&reply_document(output));
+        let output = self.hygiene.mask_value(output.clone());
+        let reply = self.hygiene.mask_str(&reply_document(&output));
         let saved = match self.save_refusal(ctx, &target.place).await {
             Some(reason) => Err(reason),
             None => target
