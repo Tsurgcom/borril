@@ -65,7 +65,7 @@ Keep identifiers selectable and allow long names to wrap. Reserve fenced blocks 
 
 ## Benchmarks
 
-The introduction pairs the wordmark with the code sample, and leads with what Borril saves a developer from building. Measurements are supporting evidence further down: a [tabbed panel](src/components/benchmarks.tsx) beside a link to the method, then the growth chart. The [Benchmarks docs](<content/docs/(start)/benchmarks/index.mdx>) use the same charts and explain them. Link the homepage there, not to GitHub.
+The introduction pairs the wordmark with the code sample. Right after it, "What is Borril?" says what Borril is in two sentences and follows one refund over several days: what happens, what Borril does, and what a developer would build without it. Keep that a story with one customer, not a grid of features. Measurements are supporting evidence further down: a [tabbed panel](src/components/benchmarks.tsx) beside a link to the method, then the growth chart. The [Benchmarks docs](<content/docs/(start)/benchmarks/index.mdx>) use the same charts and explain them. Link the homepage there, not to GitHub.
 
 - Keep every figure in [benchmarks.ts](src/lib/benchmarks.ts) and take it from [the benchmark results](../benchmark/results.md).
 - Draw line charts with [Recharts](https://recharts.github.io). It draws nothing on the server, so bar charts are plain markup and are there on the first paint.

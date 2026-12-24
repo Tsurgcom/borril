@@ -114,45 +114,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }`;
 
-const builtIn = [
-  {
-    title: "Sessions",
-    text: "One durable conversation per user key, stored in SQLite or Postgres. Idle sessions hibernate until something wakes them.",
-    to: "/docs/concepts/agents-and-sessions",
-    link: "Agents and sessions",
-  },
-  {
-    title: "Approvals",
-    text: "A tool can ask a person first. The turn waits in the database for minutes or days, across restarts and deploys.",
-    to: "/docs/guides/approvals",
-    link: "Ask a person",
-  },
-  {
-    title: "Schedules",
-    text: "Reminders and repeating tasks start a turn when they are due, even in a session that was hibernating.",
-    to: "/docs/guides/schedules",
-    link: "Schedule turns",
-  },
-  {
-    title: "Crash recovery",
-    text: "Every tool call is saved before it runs. A call a crash cut off is handed to your code, never retried blindly.",
-    to: "/docs/concepts/durability",
-    link: "Durability",
-  },
-  {
-    title: "Spend caps",
-    text: "A limit on what each turn may spend, and in the production profile a daily limit for each user.",
-    to: "/docs/guides/production",
-    link: "Production limits",
-  },
-  {
-    title: "Permissions",
-    text: "Rules by tool and argument, an optional judge model, and an optional sandbox for shell commands.",
-    to: "/docs/concepts/permissions",
-    link: "Permissions",
-  },
-];
-
 const footerLinks = [
   {
     title: "Start here",
@@ -217,6 +178,98 @@ function DocLink({
   );
 }
 
+const refund = [
+  {
+    time: "Tuesday 16:40",
+    event: "Ana asks for a refund.",
+    borril: (
+      <>
+        Opens{" "}
+        <DocLink to="/docs/concepts/agents-and-sessions" className={action}>
+          her conversation
+        </DocLink>
+        , with everything she said before.
+      </>
+    ),
+    alone: "Tables for messages, and code that shortens a long history.",
+  },
+  {
+    time: "Tuesday 16:41",
+    event: "The model wants to see her order.",
+    borril: (
+      <>
+        Checks the request, runs{" "}
+        <DocLink to="/docs/concepts/tools" className={action}>
+          your function
+        </DocLink>{" "}
+        and gives the model the result.
+      </>
+    ),
+    alone: "A loop that calls the model, runs tools and handles every error.",
+  },
+  {
+    time: "Tuesday 16:42",
+    event: "The refund needs a yes from Sam in support.",
+    borril: (
+      <>
+        <DocLink to="/docs/guides/approvals" className={action}>
+          Saves the question
+        </DocLink>{" "}
+        and waits. Sam can take days to answer.
+      </>
+    ),
+    alone: "An approval queue, and a way to continue from the middle.",
+  },
+  {
+    time: "Tuesday 18:05",
+    event: "You deploy a new version.",
+    borril: (
+      <>
+        <DocLink
+          to="/docs/concepts/durability"
+          hash="what-survives"
+          className={action}
+        >
+          Picks up where it was
+        </DocLink>
+        , with Sam’s question still open.
+      </>
+    ),
+    alone: "Saved progress for every step a restart can interrupt.",
+  },
+  {
+    time: "Wednesday 09:12",
+    event: "Sam says yes.",
+    borril: (
+      <>
+        Runs the refund. If a crash cuts it off,{" "}
+        <DocLink
+          to="/docs/concepts/durability"
+          hash="handling-a-turn-that-needs-recovery"
+          className={action}
+        >
+          your code checks it
+        </DocLink>{" "}
+        before anything is paid twice.
+      </>
+    ),
+    alone: "A record of each payment attempt, checked before every retry.",
+  },
+  {
+    time: "Friday 09:00",
+    event: "It’s time to ask Ana if the money arrived.",
+    borril: (
+      <>
+        <DocLink to="/docs/guides/schedules" className={action}>
+          Wakes her conversation
+        </DocLink>{" "}
+        and the agent writes to her.
+      </>
+    ),
+    alone: "A job scheduler that knows which conversation to continue.",
+  },
+];
+
 function FirstAgent() {
   const language = useLanguage();
   const navigate = useNavigate();
@@ -248,6 +301,48 @@ function FirstAgent() {
         <DynamicCodeBlock lang="rust" code={rust} />
       </TabsContent>
     </Tabs>
+  );
+}
+
+function RefundStory() {
+  const columns =
+    "lg:grid lg:grid-cols-[minmax(0,5fr)_minmax(0,6fr)_minmax(0,5fr)] lg:gap-x-12";
+  return (
+    <div>
+      <div
+        aria-hidden
+        className={`hidden pb-4 font-medium ${columns} lg:items-end`}
+      >
+        <span>A refund, start to finish</span>
+        <span className="text-fd-primary">What Borril does</span>
+        <span className="text-fd-muted-foreground">
+          What you’d build without it
+        </span>
+      </div>
+      <ol>
+        {refund.map(({ time, event, borril, alone }) => (
+          <li
+            key={time}
+            className={`space-y-3 border-t py-6 leading-relaxed lg:space-y-0 ${columns}`}
+          >
+            <p>
+              <span className="block font-medium">{event}</span>
+              <span className="text-base text-fd-muted-foreground">{time}</span>
+            </p>
+            <p>
+              <span className="font-medium text-fd-primary lg:sr-only">
+                Borril:{" "}
+              </span>
+              {borril}
+            </p>
+            <p className="text-fd-muted-foreground">
+              <span className="font-medium lg:sr-only">Without it: </span>
+              {alone}
+            </p>
+          </li>
+        ))}
+      </ol>
+    </div>
   );
 }
 
@@ -300,36 +395,14 @@ function HomePage() {
         </section>
         <div className="mx-auto w-full max-w-7xl px-6">
           <section className="py-16 md:py-28">
-            <div className="mb-12 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
-              <h2 className={heading}>What you don’t have to build</h2>
-              <p className="leading-relaxed">
-                Each of these is a project of its own when you write the agent
-                loop yourself. In Borril they come with the session.
-              </p>
-            </div>
-            <dl className="grid gap-x-12 gap-y-10 sm:grid-cols-2 lg:grid-cols-3">
-              {builtIn.map(({ title, text, to, link }) => (
-                <div key={title} className="space-y-3 border-t pt-5">
-                  <dt className="font-medium">{title}</dt>
-                  <dd className="space-y-3 leading-relaxed text-fd-muted-foreground">
-                    <p>{text}</p>
-                    <DocLink to={to} className={action}>
-                      {link}
-                    </DocLink>
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          </section>
-          <section className="border-t pt-16 md:pt-28">
-            <div className="grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
-              <h2 className={heading}>What does Borril do?</h2>
+            <div className="mb-14 grid gap-x-20 gap-y-5 lg:grid-cols-2">
+              <h2 className={heading}>What is Borril?</h2>
               <div className="space-y-5 leading-relaxed">
                 <p>
-                  Borril runs AI agents directly inside your app. It handles
-                  model calls, runs your tools, and checkpoints every step. A
-                  restart loses nothing, and a tool call it cut off goes to your
-                  code to check instead of running twice.
+                  Borril runs AI agents inside your app. You write the functions
+                  an agent may use, such as looking up an order or paying a
+                  refund. Borril does the rest: it talks to the model, runs your
+                  functions and remembers every conversation.
                 </p>
                 <DocLink
                   to="/docs/concepts/how-borril-works"
@@ -339,6 +412,19 @@ function HomePage() {
                 </DocLink>
               </div>
             </div>
+            <RefundStory />
+            <p className="mt-10 leading-relaxed">
+              <DocLink to="/docs/guides/production" className={action}>
+                Spend limits
+              </DocLink>
+              ,{" "}
+              <DocLink to="/docs/concepts/permissions" className={action}>
+                permission rules
+              </DocLink>{" "}
+              and a sandbox for shell commands are built in too.
+            </p>
+          </section>
+          <section className="border-t">
             <ChatDemo />
           </section>
           <section
