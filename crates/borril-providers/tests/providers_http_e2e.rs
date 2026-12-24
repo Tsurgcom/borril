@@ -763,7 +763,7 @@ async fn anthropic_c2_does_not_strip_thinking_or_retry_on_400() {
 async fn anthropic_sse_byte_by_byte_streams_tool_call_ready_cumulative_usage_and_429() {
     let sse_body = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":85,\"cache_creation_input_tokens\":15}}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":85,\"cache_creation_input_tokens\":15,\"cache_creation\":{\"ephemeral_5m_input_tokens\":5,\"ephemeral_1h_input_tokens\":10}}}}\n\n",
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"check_sympy\",\"input\":{}}}\n\n",
         "event: content_block_delta\n",
@@ -843,6 +843,7 @@ async fn anthropic_sse_byte_by_byte_streams_tool_call_ready_cumulative_usage_and
             assert_eq!(usage.uncached_input_tokens(), 105);
             assert_eq!(usage.cached_read_tokens, 85);
             assert_eq!(usage.cache_write_tokens, 15);
+            assert_eq!(usage.cache_write_1h_tokens, 10);
             assert_eq!(usage.output_tokens, 22);
             assert_eq!(usage.reasoning_tokens, 7);
         }
@@ -953,7 +954,7 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
         "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc_xyz\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Thinking...\"}],\"extra_verbatim\":\"keep_me\"}}\n\n",
         "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"check_sympy\"}}\n\n",
         "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"check_sympy\",\"arguments\":\"{\\\"expr\\\":\\\"2+2\\\"}\"}}\n\n",
-        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_001\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":150},\"output_tokens_details\":{\"reasoning_tokens\":20}}}}\n\n"
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_001\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":150,\"cache_write_tokens\":40},\"output_tokens_details\":{\"reasoning_tokens\":20}}}}\n\n"
     );
     let expired_400 = MockResponse::json_status(
         "400 Bad Request",
@@ -994,6 +995,13 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
         evs1.push(ev);
     }
     assert_eq!(count_terminal_events(&evs1), 1);
+    let Some(ProviderEvent::Completed { usage, .. }) = evs1.last() else {
+        panic!("expected Completed, got {:?}", evs1.last());
+    };
+    assert_eq!(
+        (usage.cached_read_tokens, usage.cache_write_tokens),
+        (150, 40)
+    );
     let emitted_rb = evs1
         .iter()
         .find_map(|e| match e {

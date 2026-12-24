@@ -1,5 +1,5 @@
 use borril_kernel::{CallPrice, ExecutionTreeBudget, SpendLimit, SpendReservation};
-use borril_providers::{PricingRegistry, ProviderRequestOverrides};
+use borril_providers::{CacheRetention, PricingRegistry, ProviderRequestOverrides};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -8,15 +8,28 @@ pub(crate) const OUTPUT_RESERVATION_CAP: u32 = 32_768;
 
 const CONTENDED_RETRY: Duration = Duration::from_millis(25);
 
-pub(crate) fn call_price(
-    pricing: &PricingRegistry,
-    provider: &str,
-    model: &str,
-) -> Option<CallPrice> {
-    let p = pricing.lookup(provider, model)?;
+/// What to reserve for `calls` model calls of at most `input_tokens` each.
+pub(crate) struct CallEstimate<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub input_tokens: u32,
+    pub calls: u32,
+    pub max_output_tokens: u32,
+    pub cache_retention: CacheRetention,
+}
+
+fn call_price(pricing: &PricingRegistry, call: &CallEstimate<'_>) -> Option<CallPrice> {
+    let p = pricing
+        .lookup(call.provider, call.model)?
+        .for_prompt(padded_input_tokens(call.input_tokens));
+    let cache_write = match call.cache_retention {
+        CacheRetention::Extended => p.cache_write_1h_per_mtok_usd,
+        CacheRetention::Standard | CacheRetention::None => None,
+    }
+    .unwrap_or(p.cache_write_per_mtok_usd);
     let per_mtok = |usd: f64| (usd.max(0.0) * 1_000_000.0).ceil() as u64;
     Some(CallPrice {
-        input_per_mtok_microdollars: per_mtok(p.input_per_mtok_usd.max(p.cache_write_per_mtok_usd)),
+        input_per_mtok_microdollars: per_mtok(p.input_per_mtok_usd.max(cache_write)),
         output_per_mtok_microdollars: per_mtok(
             p.output_per_mtok_usd
                 .max(p.reasoning_per_mtok_usd.unwrap_or(0.0)),
@@ -52,26 +65,22 @@ pub(crate) enum Gated {
 impl SpendGate {
     pub(crate) async fn reserve(
         &self,
-        provider: &str,
-        model: &str,
-        estimated_input_tokens: u32,
-        max_output_tokens: u32,
+        call: CallEstimate<'_>,
         cancel: &CancellationToken,
     ) -> Gated {
         let capped = self.budget.spend_cap_microdollars().is_some();
-        let price = call_price(&self.pricing, provider, model);
+        let price = call_price(&self.pricing, &call);
         let (Some(price), true) = (price, capped) else {
             return Gated::Run(HeldSpend::free(self.budget.clone()));
         };
-        let wanted = max_output_tokens.clamp(1, OUTPUT_RESERVATION_CAP);
+        let input_tokens = padded_input_tokens(call.input_tokens.saturating_mul(call.calls));
+        let wanted = call.max_output_tokens.clamp(1, OUTPUT_RESERVATION_CAP);
         let generation = self.budget.generation();
         loop {
-            match self.budget.reserve_call(
-                price,
-                padded_input_tokens(estimated_input_tokens),
-                u64::from(wanted),
-                self.limit,
-            ) {
+            match self
+                .budget
+                .reserve_call(price, input_tokens, u64::from(wanted), self.limit)
+            {
                 SpendReservation::Granted {
                     reserved,
                     max_output_tokens,
@@ -155,5 +164,37 @@ impl Drop for HeldSpend {
             self.budget
                 .settle_for(self.generation, self.reserved, self.reserved);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_covers_the_dearest_price_the_call_can_have() {
+        let pricing = PricingRegistry::with_builtin_defaults();
+        let input_price = |input_tokens, calls, cache_retention| {
+            let call = CallEstimate {
+                provider: "anthropic",
+                model: "claude-haiku-5-5",
+                input_tokens,
+                calls,
+                max_output_tokens: 1,
+                cache_retention,
+            };
+            call_price(&pricing, &call)
+                .unwrap()
+                .input_per_mtok_microdollars
+        };
+        assert_eq!(input_price(10_000, 1, CacheRetention::Standard), 125_000);
+        assert_eq!(input_price(10_000, 1, CacheRetention::Extended), 200_000);
+        assert_eq!(input_price(100_000, 1, CacheRetention::Standard), 625_000);
+        assert_eq!(input_price(100_000, 1, CacheRetention::Extended), 1_000_000);
+        assert_eq!(
+            input_price(60_000, 2, CacheRetention::Standard),
+            125_000,
+            "two short calls don't make a long prompt"
+        );
     }
 }

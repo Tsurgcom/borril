@@ -173,6 +173,7 @@ function addUsage(total: Usage, extra: Usage | null): Usage {
     cacheWriteTokens: total.cacheWriteTokens + extra.cacheWriteTokens,
     outputTokens: total.outputTokens + extra.outputTokens,
     reasoningTokens: total.reasoningTokens + extra.reasoningTokens,
+    cacheWrite1hTokens: total.cacheWrite1hTokens + extra.cacheWrite1hTokens,
   });
 }
 

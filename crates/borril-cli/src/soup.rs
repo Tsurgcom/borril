@@ -313,9 +313,20 @@ fn read_models(
             .or_insert_with(|| catalog.provider(provider));
         let mut model = upstream(info.as_ref(), name);
         model.merge_from(&listed);
-        let own = prices.get(id.as_str()).copied();
-        let known = || Some((model.pricing.as_ref()?.to_model_pricing()?, false));
-        let price = own.or_else(known);
+        let known = model.pricing.as_ref().and_then(|p| p.to_model_pricing());
+        let own = prices.get(id.as_str()).map(|(price, starting)| {
+            let same =
+                known.filter(|k| *starting && k.input_per_mtok_usd == price.input_per_mtok_usd);
+            let long_prompt = price.long_prompt.or(same.and_then(|k| k.long_prompt));
+            (
+                ModelPricing {
+                    long_prompt,
+                    ..*price
+                },
+                *starting,
+            )
+        });
+        let price = own.or(known.map(|price| (price, false)));
         model.pricing = price.map(|(price, _)| whole(price));
         let starting = price.is_some_and(|(_, starting)| starting);
         model.extra = Some(serde_json::json!({ STARTING_PRICE: starting }));
@@ -1137,6 +1148,23 @@ mod tests {
         }
         assert_eq!(rates(price_of(free, "nobody/local")), [0.0; 4]);
         assert_eq!(rates(price_of(full, "nobody/new")), [70.0, 90.0, 7.0, 80.0]);
+    }
+
+    #[test]
+    fn a_starting_price_equal_to_the_catalogs_keeps_its_price_for_long_prompts() {
+        let id = "anthropic/claude-haiku-5-5";
+        let long_input = |input: f64, long_context: bool| {
+            let catalog = ModelCatalog::with_builtin_defaults();
+            let pricing =
+                serde_json::json!({"input": input, "output": 0.5, "long_context": long_context});
+            let answer = serde_json::json!({ "data": [{ "id": id, "pricing": pricing }] });
+            catalog.merge_document(&document(read_models(&catalog, &answer).unwrap()));
+            let price = catalog.resolve_model(Some(PROVIDER), id).pricing.unwrap();
+            price.for_prompt(150_000).input_per_mtok_usd
+        };
+        assert_eq!(long_input(0.1, true), 0.5);
+        assert_eq!(long_input(0.1, false), 0.1);
+        assert_eq!(long_input(0.2, true), 0.2);
     }
 
     #[test]

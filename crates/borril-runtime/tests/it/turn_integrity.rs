@@ -228,7 +228,7 @@ async fn a_message_queued_before_the_daily_cap_was_reached_is_refused_when_its_t
             cached_read_per_mtok_usd: 0.1,
             cache_write_per_mtok_usd: 1.25,
             output_per_mtok_usd: 5.0,
-            reasoning_per_mtok_usd: None,
+            ..ModelPricing::FREE
         },
     );
     let session = rt.session("assistant", "alice");

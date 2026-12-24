@@ -7447,7 +7447,7 @@ fn format_turn_finished_fields(
 ) -> (Notification, &'static str, Value) {
     let compute_cost = |usage: &borril_kernel::TokenUsage| {
         model_info
-            .map(|(prov, model)| pricing.calculate(prov, model, usage))
+            .map(|(prov, model)| pricing.calculate_sum(prov, model, usage))
             .unwrap_or_default()
     };
     match outcome {

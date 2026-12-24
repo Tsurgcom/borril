@@ -1475,6 +1475,7 @@ describe("replies", () => {
         input_tokens: 1,
         cached_read_tokens: 2,
         cache_write_tokens: 3,
+        cache_write_1h_tokens: 1,
         output_tokens: 4,
         reasoning_tokens: 5,
       },
@@ -1494,6 +1495,7 @@ describe("replies", () => {
       raw,
     });
     assert.equal(usage?.cachedReadTokens, 2);
+    assert.equal(usage?.cacheWrite1hTokens, 1);
     assert.equal(usage?.reasoningTokens, 5);
   });
 

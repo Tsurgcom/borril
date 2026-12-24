@@ -1049,6 +1049,9 @@ impl AnthropicStreamHandler {
         if let Some(v) = fields.cache_write_tokens {
             self.usage.cache_write_tokens = v;
         }
+        if let Some(v) = fields.cache_write_1h_tokens {
+            self.usage.cache_write_1h_tokens = v;
+        }
         if let Some(v) = fields.output_tokens {
             self.usage.output_tokens = v;
         }

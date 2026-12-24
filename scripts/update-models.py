@@ -19,6 +19,7 @@ DOCS = ROOT / "website/content/docs/reference/(configuration)/model-catalog.mdx"
 URL = "https://models.dev/api.json"
 SOURCE_IDS = {"gemini": "google"}
 PRICES = ("input", "output", "cache_read", "cache_write")
+ONE_HOUR_WRITES = {"anthropic": 2}
 LIMITS = {
     "context_window": "context",
     "max_input_tokens": "input",
@@ -57,6 +58,22 @@ def usable(model_id: str, model: dict) -> bool:
     )
 
 
+def tier_prices(cost: dict) -> dict | None:
+    for tier in cost.get("tiers") or []:
+        if tier.get("tier", {}).get("type") == "context":
+            prices = {key: tier[key] for key in PRICES if tier.get(key) is not None}
+            return {"above_input_tokens": tier["tier"]["size"], **prices}
+    return None
+
+
+def state_one_hour_writes(provider_id: str, pricing: dict) -> None:
+    """Adds the price of a one-hour cache write, which models.dev leaves out."""
+    if factor := ONE_HOUR_WRITES.get(provider_id):
+        for prices in (pricing, pricing.get("long_prompt")):
+            if prices:
+                prices["cache_write_1h"] = round(prices["input"] * factor, 6)
+
+
 def new_model(model: dict, sibling: dict) -> dict:
     capabilities = {
         "reasoning": model.get("reasoning", False),
@@ -77,6 +94,8 @@ def new_model(model: dict, sibling: dict) -> dict:
     entry = {"name": model["name"], "family": model["family"]}
     entry |= {key: limit.get(source) for key, source in LIMITS.items()}
     entry["pricing"] = {key: cost[key] for key in PRICES if cost.get(key) is not None}
+    if long := tier_prices(cost):
+        entry["pricing"]["long_prompt"] = long
     entry["capabilities"] = {k: v for k, v in capabilities.items() if v is not None}
     entry["knowledge_cutoff"] = model.get("knowledge")
     entry["release_date"] = model.get("release_date")
@@ -121,6 +140,10 @@ def update(catalog: dict, source: dict, keep: set[str]) -> list[str]:
                     continue
                 target[key] = value
                 report.append(f"~ {name}: {key} {old} -> {value}")
+            old, long = pricing.get("long_prompt") or {}, tier_prices(cost)
+            if long and long != {k: old[k] for k in old if k != "cache_write_1h"}:
+                pricing["long_prompt"] = long
+                report.append(f"~ {name}: long_prompt {old} -> {long}")
             for key, name_there in DATES.items():
                 if key not in model and found.get(name_there):
                     model[key] = found[name_there]
@@ -140,6 +163,9 @@ def update(catalog: dict, source: dict, keep: set[str]) -> list[str]:
                 continue
             models[model_id] = new_model(model, sibling)
             report.append(f"+ {provider_id}/{model_id}: {models[model_id]['pricing']}")
+        for model in models.values():
+            if "pricing" in model:
+                state_one_hour_writes(provider_id, model["pricing"])
         provider["models"] = dict(sorted(models.items()))
     return report
 
@@ -155,6 +181,11 @@ def row(name: str, model: dict, defaults: dict) -> str:
     notes = ["deprecated"] if model.get("deprecated") else []
     if limit := model.get("max_input_tokens"):
         notes.append(f"max input {tokens(limit)}")
+    if long := pricing.get("long_prompt"):
+        size = tokens(long["above_input_tokens"])
+        notes.append(
+            f"above {size}: {long['input']:.10g} in, {long['output']:.10g} out"
+        )
     if aliases := model.get("aliases"):
         notes.append("aliases: " + ", ".join(f"`{alias}`" for alias in aliases))
     cells = [f"`{name}`"]

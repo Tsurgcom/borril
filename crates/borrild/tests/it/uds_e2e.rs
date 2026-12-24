@@ -771,9 +771,8 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
                     usage: TokenUsage {
                         input_tokens: 1_000,
                         cached_read_tokens: 800,
-                        cache_write_tokens: 0,
                         output_tokens: 100,
-                        reasoning_tokens: 0,
+                        ..TokenUsage::default()
                     },
                 },
             ],
@@ -784,9 +783,8 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
                     usage: TokenUsage {
                         input_tokens: 2_000,
                         cached_read_tokens: 1_600,
-                        cache_write_tokens: 0,
                         output_tokens: 200,
-                        reasoning_tokens: 0,
+                        ..TokenUsage::default()
                     },
                 },
             ],

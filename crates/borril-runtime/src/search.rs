@@ -4,7 +4,7 @@
 use crate::context::ActorContext;
 use crate::models::same_model;
 use crate::runtime::RuntimeInner;
-use crate::spend_gate::{Gated, SpendGate};
+use crate::spend_gate::{CallEstimate, Gated, SpendGate};
 use crate::store::{TRACE_WEB_SEARCH_CALL, TraceRecord};
 use crate::time::now_epoch_ms;
 use crate::tools::ToolHandler;
@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use borril_kernel::{
     ConcurrencyClass, ModelRef, SpendLimit, ToolExecutionOutcome, ToolSpec, TrustLevel,
 };
-use borril_providers::{ModelProvider, NativeSearchRequest, SearchSource};
+use borril_providers::{CacheRetention, ModelProvider, NativeSearchRequest, SearchSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
@@ -274,10 +274,14 @@ impl ToolHandler for WebSearchHandler {
         };
         let held = match gate
             .reserve(
-                &model.provider,
-                &model.model,
-                NATIVE_INPUT_ESTIMATE,
-                NATIVE_MAX_OUTPUT_TOKENS,
+                CallEstimate {
+                    provider: &model.provider,
+                    model: &model.model,
+                    input_tokens: NATIVE_INPUT_ESTIMATE,
+                    calls: 1,
+                    max_output_tokens: NATIVE_MAX_OUTPUT_TOKENS,
+                    cache_retention: CacheRetention::None,
+                },
                 &ctx.cancel,
             )
             .await

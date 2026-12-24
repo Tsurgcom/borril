@@ -218,7 +218,7 @@ async fn fixture_runtime(store: Arc<dyn BorrilStore>) -> BorrilRuntime {
             cached_read_per_mtok_usd: 0.3,
             cache_write_per_mtok_usd: 3.75,
             output_per_mtok_usd: 15.0,
-            reasoning_per_mtok_usd: None,
+            ..ModelPricing::FREE
         },
     );
     rt

@@ -39,7 +39,6 @@ This replaces the rule that no request is ever sent only to keep a cache warm.
 
 ## Done when
 
-- One-hour writes are priced and reserved at their own rate. `cache_write_1h` is stored in the catalog today and never used.
 - `CacheRetention::Extended`, which the adapters can send and the runtime never asks for, is used by this rule or deleted, and matches what OpenAI documents now.
 - A replay of recorded pauses costs less than today's rule. An estimator that learns is added only if it beats this rule by 5 percent on them.
 - Tests cover a person who never returns: the money spent keeping warm stays within the limit.

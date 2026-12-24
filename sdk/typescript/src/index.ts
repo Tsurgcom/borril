@@ -317,6 +317,7 @@ export {
   HistoryPage,
   InstanceInspection,
   InstanceState,
+  LongPromptPricing,
   type MediaOptions,
   ModelPolicy,
   ModelPricing,

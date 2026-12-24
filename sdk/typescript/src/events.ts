@@ -22,6 +22,8 @@ export class Usage {
   readonly outputTokens: number;
   /** Output tokens spent on hidden reasoning. */
   readonly reasoningTokens: number;
+  /** The part of `cacheWriteTokens` that the provider keeps for an hour. */
+  readonly cacheWrite1hTokens: number;
 
   /**
    * Creates token counts; a count left out is zero.
@@ -35,6 +37,7 @@ export class Usage {
       cacheWriteTokens?: number;
       outputTokens?: number;
       reasoningTokens?: number;
+      cacheWrite1hTokens?: number;
     } = {},
   ) {
     this.inputTokens = fields.inputTokens ?? 0;
@@ -42,6 +45,7 @@ export class Usage {
     this.cacheWriteTokens = fields.cacheWriteTokens ?? 0;
     this.outputTokens = fields.outputTokens ?? 0;
     this.reasoningTokens = fields.reasoningTokens ?? 0;
+    this.cacheWrite1hTokens = fields.cacheWrite1hTokens ?? 0;
   }
 
   /**
@@ -58,6 +62,7 @@ export class Usage {
       cacheWriteTokens: wireInt(raw.cache_write_tokens),
       outputTokens: wireInt(raw.output_tokens),
       reasoningTokens: wireInt(raw.reasoning_tokens),
+      cacheWrite1hTokens: wireInt(raw.cache_write_1h_tokens),
     });
   }
 }

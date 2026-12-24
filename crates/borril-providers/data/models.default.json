@@ -1,7 +1,7 @@
 {
  "$comment": "Borril built-in model catalog. Curated from a models.dev snapshot plus Claude API capability flags. Override any field with a user file (BORRIL_MODELS) or a remote source.",
  "version": 1,
- "updated": "2026-12-23",
+ "updated": "2026-12-24",
  "model_defaults": {
   "context_window": 128000,
   "max_output_tokens": 16384,
@@ -66,7 +66,8 @@
       "input": 10,
       "output": 50,
       "cache_read": 1,
-      "cache_write": 12.5
+      "cache_write": 12.5,
+      "cache_write_1h": 20
      },
      "capabilities": {
       "reasoning": true,
@@ -103,7 +104,8 @@
       "input": 10,
       "output": 50,
       "cache_read": 0.25,
-      "cache_write": 12.5
+      "cache_write": 12.5,
+      "cache_write_1h": 20
      },
      "capabilities": {
       "reasoning": true,
@@ -140,7 +142,8 @@
       "input": 8,
       "output": 40,
       "cache_read": 0.2,
-      "cache_write": 10
+      "cache_write": 10,
+      "cache_write_1h": 16
      },
      "capabilities": {
       "reasoning": true,
@@ -177,7 +180,8 @@
       "input": 1,
       "output": 5,
       "cache_read": 0.1,
-      "cache_write": 1.25
+      "cache_write": 1.25,
+      "cache_write_1h": 2
      },
      "capabilities": {
       "reasoning": true,
@@ -210,7 +214,16 @@
       "input": 0.1,
       "output": 0.5,
       "cache_read": 0.01,
-      "cache_write": 0.125
+      "cache_write": 0.125,
+      "long_prompt": {
+       "above_input_tokens": 100000,
+       "input": 0.5,
+       "output": 2.5,
+       "cache_read": 0.05,
+       "cache_write": 0.625,
+       "cache_write_1h": 1.0
+      },
+      "cache_write_1h": 0.2
      },
      "capabilities": {
       "reasoning": true,
@@ -247,7 +260,8 @@
       "input": 5,
       "output": 25,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "cache_write_1h": 10
      },
      "capabilities": {
       "reasoning": true,
@@ -286,7 +300,8 @@
       "input": 5,
       "output": 25,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "cache_write_1h": 10
      },
      "capabilities": {
       "reasoning": true,
@@ -322,7 +337,8 @@
       "input": 5,
       "output": 25,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "cache_write_1h": 10
      },
      "capabilities": {
       "reasoning": true,
@@ -359,7 +375,8 @@
       "input": 5,
       "output": 25,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "cache_write_1h": 10
      },
      "capabilities": {
       "reasoning": true,
@@ -396,7 +413,8 @@
       "input": 5,
       "output": 25,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "cache_write_1h": 10
      },
      "capabilities": {
       "reasoning": true,
@@ -433,7 +451,8 @@
       "input": 4,
       "output": 20,
       "cache_read": 0.2,
-      "cache_write": 5
+      "cache_write": 5,
+      "cache_write_1h": 8
      },
      "capabilities": {
       "reasoning": true,
@@ -470,7 +489,8 @@
       "input": 4,
       "output": 20,
       "cache_read": 0.2,
-      "cache_write": 5
+      "cache_write": 5,
+      "cache_write_1h": 8
      },
      "capabilities": {
       "reasoning": true,
@@ -507,7 +527,8 @@
       "input": 3,
       "output": 15,
       "cache_read": 0.3,
-      "cache_write": 3.75
+      "cache_write": 3.75,
+      "cache_write_1h": 6
      },
      "capabilities": {
       "reasoning": true,
@@ -541,7 +562,8 @@
       "input": 3,
       "output": 15,
       "cache_read": 0.3,
-      "cache_write": 3.75
+      "cache_write": 3.75,
+      "cache_write_1h": 6
      },
      "capabilities": {
       "reasoning": true,
@@ -577,7 +599,8 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.2,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "cache_write_1h": 4
      },
      "capabilities": {
       "reasoning": true,
@@ -614,7 +637,8 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.1,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "cache_write_1h": 4
      },
      "capabilities": {
       "reasoning": true,
@@ -651,7 +675,8 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.1,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "cache_write_1h": 4
      },
      "capabilities": {
       "reasoning": true,
@@ -1017,7 +1042,13 @@
      "pricing": {
       "input": 2.5,
       "output": 15,
-      "cache_read": 0.25
+      "cache_read": 0.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 5,
+       "output": 22.5,
+       "cache_read": 0.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1120,7 +1151,12 @@
      "max_input_tokens": 922000,
      "pricing": {
       "input": 30,
-      "output": 180
+      "output": 180,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 60,
+       "output": 270
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1152,7 +1188,13 @@
      "pricing": {
       "input": 5,
       "output": 30,
-      "cache_read": 0.5
+      "cache_read": 0.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 10,
+       "output": 45,
+       "cache_read": 1
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1186,7 +1228,12 @@
      "max_input_tokens": 922000,
      "pricing": {
       "input": 30,
-      "output": 180
+      "output": 180,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 60,
+       "output": 270
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1220,7 +1267,14 @@
       "input": 5,
       "output": 30,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 10,
+       "output": 45,
+       "cache_read": 1,
+       "cache_write": 12.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1257,7 +1311,14 @@
       "input": 0.2,
       "output": 1.2,
       "cache_read": 0.02,
-      "cache_write": 0.25
+      "cache_write": 0.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 0.4,
+       "output": 1.8,
+       "cache_read": 0.04,
+       "cache_write": 0.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1294,7 +1355,14 @@
       "input": 5,
       "output": 30,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 10,
+       "output": 45,
+       "cache_read": 1,
+       "cache_write": 12.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1331,7 +1399,14 @@
       "input": 2,
       "output": 12,
       "cache_read": 0.2,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 18,
+       "cache_read": 0.4,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1368,7 +1443,14 @@
       "input": 10,
       "output": 50,
       "cache_read": 1,
-      "cache_write": 12.5
+      "cache_write": 12.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 20,
+       "output": 75,
+       "cache_read": 2,
+       "cache_write": 25
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1403,7 +1485,13 @@
      "pricing": {
       "input": 10,
       "output": 50,
-      "cache_read": 1
+      "cache_read": 1,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 20,
+       "output": 75,
+       "cache_read": 2
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1439,7 +1527,14 @@
       "input": 0.1,
       "output": 0.5,
       "cache_read": 0.01,
-      "cache_write": 0.125
+      "cache_write": 0.125,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 0.2,
+       "output": 0.75,
+       "cache_read": 0.02,
+       "cache_write": 0.25
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1476,7 +1571,14 @@
       "input": 0.1,
       "output": 0.5,
       "cache_read": 0.01,
-      "cache_write": 0.125
+      "cache_write": 0.125,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 0.2,
+       "output": 0.75,
+       "cache_read": 0.02,
+       "cache_write": 0.25
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1513,7 +1615,14 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.2,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.4,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1550,7 +1659,14 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.1,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.2,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1585,7 +1701,13 @@
      "pricing": {
       "input": 2,
       "output": 10,
-      "cache_read": 0.1
+      "cache_read": 0.1,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.2
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1621,7 +1743,14 @@
       "input": 1,
       "output": 5,
       "cache_read": 0.05,
-      "cache_write": 1.25
+      "cache_write": 1.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 2,
+       "output": 7.5,
+       "cache_read": 0.1,
+       "cache_write": 2.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1658,7 +1787,14 @@
       "input": 1,
       "output": 5,
       "cache_read": 0.05,
-      "cache_write": 1.25
+      "cache_write": 1.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 2,
+       "output": 7.5,
+       "cache_read": 0.1,
+       "cache_write": 2.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1695,7 +1831,14 @@
       "input": 8,
       "output": 40,
       "cache_read": 0.4,
-      "cache_write": 10
+      "cache_write": 10,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 16,
+       "output": 60,
+       "cache_read": 0.8,
+       "cache_write": 20
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1731,7 +1874,14 @@
       "input": 8,
       "output": 40,
       "cache_read": 0.4,
-      "cache_write": 10
+      "cache_write": 10,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 16,
+       "output": 60,
+       "cache_read": 0.8,
+       "cache_write": 20
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1767,7 +1917,14 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.1,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.2,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1803,7 +1960,14 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.1,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.2,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1839,7 +2003,14 @@
       "input": 8,
       "output": 40,
       "cache_read": 0.4,
-      "cache_write": 10
+      "cache_write": 10,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 16,
+       "output": 60,
+       "cache_read": 0.8,
+       "cache_write": 20
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1876,7 +2047,14 @@
       "input": 8,
       "output": 40,
       "cache_read": 0.4,
-      "cache_write": 10
+      "cache_write": 10,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 16,
+       "output": 60,
+       "cache_read": 0.8,
+       "cache_write": 20
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -1913,7 +2091,14 @@
       "input": 5,
       "output": 30,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 10,
+       "output": 45,
+       "cache_read": 1,
+       "cache_write": 12.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -2157,7 +2342,13 @@
      "pricing": {
       "input": 2,
       "output": 12,
-      "cache_read": 0.2
+      "cache_read": 0.2,
+      "long_prompt": {
+       "above_input_tokens": 200000,
+       "input": 4,
+       "output": 18,
+       "cache_read": 0.4
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -2189,7 +2380,13 @@
      "pricing": {
       "input": 2,
       "output": 12,
-      "cache_read": 0.2
+      "cache_read": 0.2,
+      "long_prompt": {
+       "above_input_tokens": 200000,
+       "input": 4,
+       "output": 18,
+       "cache_read": 0.4
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -2613,7 +2810,13 @@
      "pricing": {
       "input": 2,
       "output": 12,
-      "cache_read": 0.2
+      "cache_read": 0.2,
+      "long_prompt": {
+       "above_input_tokens": 200000,
+       "input": 4,
+       "output": 18,
+       "cache_read": 0.4
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -2917,7 +3120,14 @@
       "input": 0.1,
       "output": 0.5,
       "cache_read": 0.01,
-      "cache_write": 0.125
+      "cache_write": 0.125,
+      "long_prompt": {
+       "above_input_tokens": 100000,
+       "input": 0.5,
+       "output": 2.5,
+       "cache_read": 0.05,
+       "cache_write": 0.625
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3392,7 +3602,13 @@
       "output": 12,
       "cache_read": 0.2,
       "cache_write": 0.375,
-      "reasoning": 12
+      "reasoning": 12,
+      "long_prompt": {
+       "above_input_tokens": 200000,
+       "input": 4,
+       "output": 18,
+       "cache_read": 0.4
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3425,7 +3641,13 @@
       "output": 12,
       "cache_read": 0.2,
       "cache_write": 0.375,
-      "reasoning": 12
+      "reasoning": 12,
+      "long_prompt": {
+       "above_input_tokens": 200000,
+       "input": 4,
+       "output": 18,
+       "cache_read": 0.4
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3752,7 +3974,13 @@
      "pricing": {
       "input": 2.5,
       "output": 15,
-      "cache_read": 0.25
+      "cache_read": 0.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 5,
+       "output": 22.5,
+       "cache_read": 0.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3815,7 +4043,12 @@
      "max_input_tokens": 922000,
      "pricing": {
       "input": 30,
-      "output": 180
+      "output": 180,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 60,
+       "output": 270
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3845,7 +4078,13 @@
      "pricing": {
       "input": 5,
       "output": 30,
-      "cache_read": 0.5
+      "cache_read": 0.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 10,
+       "output": 45,
+       "cache_read": 1
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3876,7 +4115,12 @@
      "max_input_tokens": 922000,
      "pricing": {
       "input": 30,
-      "output": 180
+      "output": 180,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 60,
+       "output": 270
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3907,7 +4151,14 @@
       "input": 0.2,
       "output": 1.2,
       "cache_read": 0.02,
-      "cache_write": 0.25
+      "cache_write": 0.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 0.4,
+       "output": 1.8,
+       "cache_read": 0.04,
+       "cache_write": 0.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3941,7 +4192,14 @@
       "input": 5,
       "output": 30,
       "cache_read": 0.5,
-      "cache_write": 6.25
+      "cache_write": 6.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 10,
+       "output": 45,
+       "cache_read": 1,
+       "cache_write": 12.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -3975,7 +4233,14 @@
       "input": 2,
       "output": 12,
       "cache_read": 0.2,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 18,
+       "cache_read": 0.4,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4009,7 +4274,14 @@
       "input": 10,
       "output": 50,
       "cache_read": 1,
-      "cache_write": 12.5
+      "cache_write": 12.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 20,
+       "output": 75,
+       "cache_read": 2,
+       "cache_write": 25
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4042,7 +4314,14 @@
       "input": 0.1,
       "output": 0.5,
       "cache_read": 0.01,
-      "cache_write": 0.125
+      "cache_write": 0.125,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 0.2,
+       "output": 0.75,
+       "cache_read": 0.02,
+       "cache_write": 0.25
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4076,7 +4355,14 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.2,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.4,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4110,7 +4396,14 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.1,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.2,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4143,7 +4436,14 @@
       "input": 1,
       "output": 5,
       "cache_read": 0.05,
-      "cache_write": 1.25
+      "cache_write": 1.25,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 2,
+       "output": 7.5,
+       "cache_read": 0.1,
+       "cache_write": 2.5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4177,7 +4477,14 @@
       "input": 8,
       "output": 40,
       "cache_read": 0.4,
-      "cache_write": 10
+      "cache_write": 10,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 16,
+       "output": 60,
+       "cache_read": 0.8,
+       "cache_write": 20
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4210,7 +4517,14 @@
       "input": 2,
       "output": 10,
       "cache_read": 0.1,
-      "cache_write": 2.5
+      "cache_write": 2.5,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 4,
+       "output": 15,
+       "cache_read": 0.2,
+       "cache_write": 5
+      }
      },
      "capabilities": {
       "reasoning": true,
@@ -4243,7 +4557,14 @@
       "input": 8,
       "output": 40,
       "cache_read": 0.4,
-      "cache_write": 10
+      "cache_write": 10,
+      "long_prompt": {
+       "above_input_tokens": 272000,
+       "input": 16,
+       "output": 60,
+       "cache_read": 0.8,
+       "cache_write": 20
+      }
      },
      "capabilities": {
       "reasoning": true,

@@ -1,7 +1,7 @@
 use crate::actor::EventBus;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, HookHandler};
-use crate::spend_gate::{Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
+use crate::spend_gate::{CallEstimate, Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
 use crate::store::{ArtifactRecord, BorrilStore, LastModelCall, TraceRecord};
 use crate::stream::{FenceScrubber, collect_provider_stream};
 use crate::telemetry::GenAiSpan;
@@ -762,15 +762,16 @@ pub(crate) async fn reserve_compaction_spend(
     attempts: u32,
     cancel: &CancellationToken,
 ) -> CompactionReserveOutcome {
-    let input = estimated_input_tokens
-        .max(window_bound)
-        .saturating_mul(attempts);
     match gate
         .reserve(
-            &model.provider,
-            &model.model,
-            input,
-            OUTPUT_RESERVATION_CAP.saturating_mul(attempts),
+            CallEstimate {
+                provider: &model.provider,
+                model: &model.model,
+                input_tokens: estimated_input_tokens.max(window_bound),
+                calls: attempts,
+                max_output_tokens: OUTPUT_RESERVATION_CAP.saturating_mul(attempts),
+                cache_retention: CacheRetention::Standard,
+            },
             cancel,
         )
         .await

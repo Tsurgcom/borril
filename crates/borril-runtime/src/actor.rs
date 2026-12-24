@@ -5452,6 +5452,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         let provider_id = provider.id().to_string();
         let msg_item_id = format!("msg_{turn_id}_{request_id}");
 
+        let cache_retention = CacheRetention::Standard;
         let existing = session_slot.lock().await.take();
         let mut session = match existing {
             Some(s) => s,
@@ -5459,7 +5460,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 .open_session(SessionConfig {
                     model: model_name.clone(),
                     prompt_cache_key: Some(prompt_cache_key.clone()),
-                    cache_retention: CacheRetention::Standard,
+                    cache_retention,
                 })
                 .await
             {
@@ -5504,10 +5505,14 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         let max_output = session_capabilities_max_output(provider.as_ref(), &model_name);
         let held = match gate
             .reserve(
-                &provider_id,
-                &model_name,
-                request.estimated_input_tokens,
-                max_output,
+                crate::spend_gate::CallEstimate {
+                    provider: &provider_id,
+                    model: &model_name,
+                    input_tokens: request.estimated_input_tokens,
+                    calls: 1,
+                    max_output_tokens: max_output,
+                    cache_retention,
+                },
                 &cancel,
             )
             .await

@@ -2162,7 +2162,7 @@ async fn e2e_model_policy_fallback_failover_and_trace_accounting() {
             cached_read_per_mtok_usd: 0.2,
             cache_write_per_mtok_usd: 2.5,
             output_per_mtok_usd: 8.0,
-            reasoning_per_mtok_usd: None,
+            ..borril_providers::ModelPricing::FREE
         },
     );
 

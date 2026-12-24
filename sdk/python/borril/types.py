@@ -1218,6 +1218,50 @@ class ModelPolicy:
 
 
 @dataclass(frozen=True)
+class LongPromptPricing:
+    """A model's prices for a request with a long prompt.
+
+    They apply to the whole request, in US dollars per million tokens.
+
+    Attributes:
+        above_input_tokens: The largest prompt, cached tokens included, that
+            still costs the normal prices.
+        input_per_mtok_usd: Price per million uncached input tokens.
+        output_per_mtok_usd: Price per million output tokens.
+        cached_read_per_mtok_usd: Price per million input tokens read from the
+            prompt cache; `None` bills them as other input.
+        cache_write_per_mtok_usd: Price per million input tokens written to
+            the prompt cache; `None` bills them as other input.
+        cache_write_1h_per_mtok_usd: Price per million input tokens the
+            provider keeps in its cache for an hour; `None` bills them as other
+            cache writes.
+    """
+
+    above_input_tokens: int
+    input_per_mtok_usd: float
+    output_per_mtok_usd: float
+    cached_read_per_mtok_usd: Optional[float] = None
+    cache_write_per_mtok_usd: Optional[float] = None
+    cache_write_1h_per_mtok_usd: Optional[float] = None
+
+    def to_wire(self) -> dict[str, Any]:
+        """Returns these prices as the wire dictionary sent to the daemon.
+
+        Returns:
+            A dictionary with the size and the prices that are set.
+        """
+        prices = {
+            "above_input_tokens": self.above_input_tokens,
+            "input_per_mtok_usd": self.input_per_mtok_usd,
+            "output_per_mtok_usd": self.output_per_mtok_usd,
+            "cached_read_per_mtok_usd": self.cached_read_per_mtok_usd,
+            "cache_write_per_mtok_usd": self.cache_write_per_mtok_usd,
+            "cache_write_1h_per_mtok_usd": self.cache_write_1h_per_mtok_usd,
+        }
+        return {key: value for key, value in prices.items() if value is not None}
+
+
+@dataclass(frozen=True)
 class ModelPricing:
     """A model's prices in US dollars per million tokens.
 
@@ -1230,6 +1274,11 @@ class ModelPricing:
         output_per_mtok_usd: Price per million output tokens.
         reasoning_per_mtok_usd: Price per million reasoning tokens when billed
             above the output rate; `None` bills them at the output rate.
+        cache_write_1h_per_mtok_usd: Price per million input tokens the
+            provider keeps in its cache for an hour; `None` bills them as other
+            cache writes.
+        long_prompt: The prices of a request with a long prompt; `None` when
+            they are the same.
     """
 
     input_per_mtok_usd: float
@@ -1237,13 +1286,15 @@ class ModelPricing:
     cache_write_per_mtok_usd: float
     output_per_mtok_usd: float
     reasoning_per_mtok_usd: Optional[float] = None
+    cache_write_1h_per_mtok_usd: Optional[float] = None
+    long_prompt: Optional[LongPromptPricing] = None
 
     def to_wire(self) -> dict[str, Any]:
         """Returns these prices as the wire dictionary sent to the daemon.
 
         Returns:
-            A dictionary of per-million-token USD prices, including
-            `reasoning_per_mtok_usd` only when set.
+            A dictionary of per-million-token USD prices. An optional price is
+            included only when set.
         """
         out: dict[str, Any] = {
             "input_per_mtok_usd": self.input_per_mtok_usd,
@@ -1253,6 +1304,10 @@ class ModelPricing:
         }
         if self.reasoning_per_mtok_usd is not None:
             out["reasoning_per_mtok_usd"] = self.reasoning_per_mtok_usd
+        if self.cache_write_1h_per_mtok_usd is not None:
+            out["cache_write_1h_per_mtok_usd"] = self.cache_write_1h_per_mtok_usd
+        if self.long_prompt is not None:
+            out["long_prompt"] = self.long_prompt.to_wire()
         return out
 
 

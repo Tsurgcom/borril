@@ -1,4 +1,4 @@
-use crate::pricing::ModelPricing;
+use crate::pricing::{LongPromptPricing, ModelPricing};
 use crate::{
     AnthropicConfig, AnthropicMessagesProvider, CacheMode, ModelProvider, OpenAiCompatConfig,
     OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider, ProviderError,
@@ -269,14 +269,83 @@ pub struct PricingPatch {
     pub cache_read: Option<f64>,
     #[serde(alias = "cache_write_per_mtok_usd")]
     pub cache_write: Option<f64>,
+    #[serde(alias = "cache_write_1h_per_mtok_usd")]
     pub cache_write_1h: Option<f64>,
     #[serde(alias = "reasoning_per_mtok_usd")]
     pub reasoning: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_prompt: Option<LongPromptPatch>,
+}
+
+/// The prices of a request whose prompt has more than `above_input_tokens` tokens. A layer
+/// that states them replaces those of the layer below as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LongPromptPatch {
+    pub above_input_tokens: u32,
+    #[serde(alias = "input_per_mtok_usd")]
+    pub input: f64,
+    #[serde(alias = "output_per_mtok_usd")]
+    pub output: f64,
+    #[serde(default, alias = "cached_read_per_mtok_usd")]
+    pub cache_read: Option<f64>,
+    #[serde(default, alias = "cache_write_per_mtok_usd")]
+    pub cache_write: Option<f64>,
+    #[serde(default, alias = "cache_write_1h_per_mtok_usd")]
+    pub cache_write_1h: Option<f64>,
+}
+
+impl From<LongPromptPricing> for LongPromptPatch {
+    fn from(p: LongPromptPricing) -> Self {
+        Self {
+            above_input_tokens: p.above_input_tokens,
+            input: p.input_per_mtok_usd,
+            output: p.output_per_mtok_usd,
+            cache_read: Some(p.cached_read_per_mtok_usd),
+            cache_write: Some(p.cache_write_per_mtok_usd),
+            cache_write_1h: p.cache_write_1h_per_mtok_usd,
+        }
+    }
+}
+
+impl From<LongPromptPatch> for LongPromptPricing {
+    fn from(p: LongPromptPatch) -> Self {
+        Self {
+            above_input_tokens: p.above_input_tokens,
+            input_per_mtok_usd: p.input,
+            cached_read_per_mtok_usd: p.cache_read.unwrap_or(p.input),
+            cache_write_per_mtok_usd: p.cache_write.unwrap_or(p.input),
+            cache_write_1h_per_mtok_usd: p.cache_write_1h,
+            output_per_mtok_usd: p.output,
+        }
+    }
+}
+
+fn long_prompt_tier(cost: &Map<String, Value>) -> Option<LongPromptPatch> {
+    let tier = cost
+        .get("tiers")?
+        .as_array()?
+        .iter()
+        .find(|tier| tier.pointer("/tier/type").and_then(Value::as_str) == Some("context"))?;
+    let usd = |key: &str| tier.get(key).and_then(Value::as_f64);
+    Some(LongPromptPatch {
+        above_input_tokens: tier.pointer("/tier/size")?.as_u64()?.try_into().ok()?,
+        input: usd("input")?,
+        output: usd("output")?,
+        cache_read: usd("cache_read"),
+        cache_write: usd("cache_write"),
+        cache_write_1h: None,
+    })
 }
 
 impl PricingPatch {
+    /// Applies the prices `other` states. Another `input` price also drops the long-prompt and
+    /// one-hour prices of this layer, which belong to the old one.
     pub fn merge_from(&mut self, other: &PricingPatch) {
         if other.input.is_some() {
+            if other.input != self.input {
+                self.long_prompt = None;
+                self.cache_write_1h = None;
+            }
             self.input = other.input;
         }
         if other.output.is_some() {
@@ -294,6 +363,9 @@ impl PricingPatch {
         if other.reasoning.is_some() {
             self.reasoning = other.reasoning;
         }
+        if other.long_prompt.is_some() {
+            self.long_prompt = other.long_prompt;
+        }
     }
 
     pub fn from_model_pricing(p: ModelPricing) -> Self {
@@ -302,8 +374,9 @@ impl PricingPatch {
             output: Some(p.output_per_mtok_usd),
             cache_read: Some(p.cached_read_per_mtok_usd),
             cache_write: Some(p.cache_write_per_mtok_usd),
-            cache_write_1h: None,
+            cache_write_1h: p.cache_write_1h_per_mtok_usd,
             reasoning: p.reasoning_per_mtok_usd,
+            long_prompt: p.long_prompt.map(LongPromptPatch::from),
         }
     }
 
@@ -314,8 +387,10 @@ impl PricingPatch {
             input_per_mtok_usd: input,
             cached_read_per_mtok_usd: self.cache_read.unwrap_or(input),
             cache_write_per_mtok_usd: self.cache_write.unwrap_or(input),
+            cache_write_1h_per_mtok_usd: self.cache_write_1h,
             output_per_mtok_usd: output,
             reasoning_per_mtok_usd: self.reasoning,
+            long_prompt: self.long_prompt.map(LongPromptPricing::from),
         })
     }
 }
@@ -1476,6 +1551,7 @@ pub fn parse_models_dev(raw: &str) -> Result<CatalogDocument, CatalogError> {
                         cache_write: c.get("cache_write").and_then(Value::as_f64),
                         cache_write_1h: None,
                         reasoning: c.get("reasoning").and_then(Value::as_f64),
+                        long_prompt: long_prompt_tier(c),
                     });
 
                 let reasoning_efforts = mobj
@@ -1588,6 +1664,28 @@ pub fn parse_models_dev(raw: &str) -> Result<CatalogDocument, CatalogError> {
     Ok(doc)
 }
 
+fn openrouter_long_prompt(
+    pricing: &Map<String, Value>,
+    input: f64,
+    output: f64,
+) -> Option<LongPromptPatch> {
+    let (min_tokens, long) = pricing
+        .get("overrides")?
+        .as_array()?
+        .iter()
+        .filter_map(|o| Some((o.get("min_prompt_tokens")?.as_u64()?, o)))
+        .min_by_key(|(min_tokens, _)| *min_tokens)?;
+    let usd = |key: &str| parse_per_token_to_mtok(long.get(key));
+    Some(LongPromptPatch {
+        above_input_tokens: min_tokens.saturating_sub(1).try_into().ok()?,
+        input: usd("prompt").unwrap_or(input),
+        output: usd("completion").unwrap_or(output),
+        cache_read: usd("input_cache_read"),
+        cache_write: usd("input_cache_write"),
+        cache_write_1h: usd("input_cache_write_1h"),
+    })
+}
+
 pub fn parse_openrouter_models(
     raw: &str,
     provider_id: &str,
@@ -1628,8 +1726,9 @@ pub fn parse_openrouter_models(
                 output: Some(output),
                 cache_read,
                 cache_write,
-                cache_write_1h: None,
+                cache_write_1h: parse_per_token_to_mtok(p.get("input_cache_write_1h")),
                 reasoning: None,
+                long_prompt: openrouter_long_prompt(p, input, output),
             })
         });
 
@@ -2147,7 +2246,14 @@ mod tests {
                     "pricing": {
                         "prompt": "0.000003",
                         "completion": "0.000015",
-                        "input_cache_read": "0.0000003"
+                        "input_cache_read": "0.0000003",
+                        "input_cache_write_1h": "0.000006",
+                        "overrides": [{
+                            "min_prompt_tokens": 100000,
+                            "prompt": "0.000006",
+                            "completion": "0.00003",
+                            "input_cache_read": "0.0000006"
+                        }]
                     }
                 }]
             }"#,
@@ -2156,6 +2262,18 @@ mod tests {
         )
         .unwrap();
         let orm = &or_doc.providers["openrouter"].models["vendor/smart-model"];
+        assert_eq!(orm.pricing.as_ref().unwrap().cache_write_1h, Some(6.0));
+        assert_eq!(
+            orm.pricing.as_ref().unwrap().long_prompt,
+            Some(LongPromptPatch {
+                above_input_tokens: 99_999,
+                input: 6.0,
+                output: 30.0,
+                cache_read: Some(0.6),
+                cache_write: None,
+                cache_write_1h: None,
+            })
+        );
         assert_eq!(orm.context_window, Some(200_000));
         assert_eq!(orm.max_output_tokens, Some(16_384));
         assert_eq!(orm.pricing.as_ref().unwrap().input, Some(3.0));

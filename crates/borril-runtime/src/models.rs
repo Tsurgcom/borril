@@ -304,7 +304,9 @@ pub(crate) fn cold_prefix_cost(
     model: &ModelRef,
     tokens: u32,
 ) -> Option<u64> {
-    let price = pricing.lookup(&model.provider, &model.model)?;
+    let price = pricing
+        .lookup(&model.provider, &model.model)?
+        .for_prompt(u64::from(tokens));
     let per_token = price.input_per_mtok_usd.max(price.cache_write_per_mtok_usd);
     Some((f64::from(tokens) * per_token).round() as u64)
 }

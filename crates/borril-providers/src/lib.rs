@@ -11,14 +11,14 @@ pub mod sse;
 pub use anthropic::{AnthropicConfig, AnthropicMessagesProvider};
 pub use catalog::{
     CapabilitiesPatch, CatalogDocument, CatalogError, DEFAULT_ALLOWED_API_KEY_BASE_URLS,
-    DEFAULT_ALLOWED_API_KEY_ENVS, ModelCapabilities, ModelCatalog, ModelInfo, ModelPatch,
-    PricingPatch, ProviderApi, ProviderInfo, ProviderPatch, RefreshOutcome, RemoteCatalogFormat,
-    RemoteCatalogSource, build_provider, build_provider_from_env,
+    DEFAULT_ALLOWED_API_KEY_ENVS, LongPromptPatch, ModelCapabilities, ModelCatalog, ModelInfo,
+    ModelPatch, PricingPatch, ProviderApi, ProviderInfo, ProviderPatch, RefreshOutcome,
+    RemoteCatalogFormat, RemoteCatalogSource, build_provider, build_provider_from_env,
 };
 pub use http_common::HttpTransportConfig;
 pub use openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
-pub use pricing::{CostBreakdown, ModelPricing, PricingEntry, PricingRegistry};
+pub use pricing::{CostBreakdown, LongPromptPricing, ModelPricing, PricingEntry, PricingRegistry};
 pub use search::{NativeSearchRequest, NativeSearchResponse, SearchSource};
 
 use async_trait::async_trait;

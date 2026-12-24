@@ -191,8 +191,9 @@ Prices are US dollars per million tokens.
 | `output` | `output_per_mtok_usd` | `0` | Output tokens. |
 | `cache_read` | `cached_read_per_mtok_usd` | the `input` price | Prompt tokens read from the cache. |
 | `cache_write` | `cache_write_per_mtok_usd` | the `input` price | Prompt tokens written to the cache. |
-| `cache_write_1h` |  | — | The price of a one-hour cache write. Accepted and stored. Spend is counted with `cache_write`. |
+| `cache_write_1h` | `cache_write_1h_per_mtok_usd` | the `cache_write` price | Prompt tokens the provider keeps in its cache for an hour. |
 | `reasoning` | `reasoning_per_mtok_usd` | — | Reasoning tokens, when they cost more than output. Only the difference from `output` is added. |
+| `long_prompt` |  | — | The prices of a request with a long prompt. See [Long prompts](#long-prompts). |
 
 A turn's cost is:
 
@@ -202,6 +203,34 @@ uncached input × input + cache reads × cache_read + cache writes × cache_writ
 ```
 
 Spend limits count in micro-dollars.
+
+### Long prompts
+
+Some models charge more for the whole request once its prompt passes a size. `long_prompt` states that size and the higher prices:
+
+```json
+"pricing": {
+  "input": 0.1,
+  "output": 0.5,
+  "cache_read": 0.01,
+  "cache_write": 0.125,
+  "long_prompt": {
+    "above_input_tokens": 100000,
+    "input": 0.5,
+    "output": 2.5,
+    "cache_read": 0.05,
+    "cache_write": 0.625
+  }
+}
+```
+
+`above_input_tokens`, `input` and `output` are required. The cache prices are optional and work as they do above.
+
+The prompt includes cached tokens. A `long_prompt` in your own catalog replaces the built-in one as a whole. An `input` price that differs from the built-in one drops the built-in `long_prompt` and `cache_write_1h`, so state yours if you have them.
+
+The `cost` of a finished turn, which adds up several requests, is an estimate at the normal prices. Spend limits and traces price each request on its own.
+
+Borril doesn't ask OpenAI for its 12-hour cache lifetime. If you set it in `extra_body`, also set `cache_write` to 2.5 times the `input` price, which is what OpenAI charges for it. Otherwise spend limits count those writes at half their cost.
 
 ### Prices in code
 
@@ -234,7 +263,7 @@ A failed fetch keeps the catalog as it was and reports a warning. See the [provi
 
 ## Built-in models
 
-This table is generated from the built-in catalog. Context and output are in tokens (K = 1,000, M = 1,000,000), with K values rounded down. Prices are dollars per million tokens.
+This table is generated from the built-in catalog. Context and output are in tokens (K = 1,000, M = 1,000,000), with K values rounded down. Prices are dollars per million tokens. A note such as "above 100K: 0.5 in, 2.5 out" gives the prices of a [long prompt](#long-prompts).
 
 `ollama`, `llama_cpp` and `vllm` list no models: any model your server serves runs as `ollama/NAME` (and so on) with the catalog defaults and a price of zero. Their default URLs and variables are in [Environment variables](/docs/reference/environment#provider-credentials-and-endpoints).
 
@@ -246,7 +275,7 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `anthropic/claude-fable-5-1` | 1M | 128K | 10 | 50 | 0.25 | 12.5 |  |
 | `anthropic/claude-fable-5-2` | 1M | 128K | 8 | 40 | 0.2 | 10 |  |
 | `anthropic/claude-haiku-4-5` | 200K | 64K | 1 | 5 | 0.1 | 1.25 | aliases: `claude-haiku-4-5-20251001` |
-| `anthropic/claude-haiku-5-5` | 1M | 128K | 0.1 | 0.5 | 0.01 | 0.125 |  |
+| `anthropic/claude-haiku-5-5` | 1M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | above 100K: 0.5 in, 2.5 out |
 | `anthropic/claude-opus-4-5` | 200K | 64K | 5 | 25 | 0.5 | 6.25 | deprecated; aliases: `claude-opus-4-5-20251101` |
 | `anthropic/claude-opus-4-6` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
 | `anthropic/claude-opus-4-7` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
@@ -274,32 +303,32 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `openai/gpt-5.2` | 400K | 128K | 1.75 | 14 | 0.175 | 1.75 | max input 272K |
 | `openai/gpt-5.2-pro` | 400K | 128K | 21 | 168 | 21 | 21 | max input 272K |
 | `openai/gpt-5.3-codex` | 400K | 128K | 1.75 | 14 | 0.175 | 1.75 | deprecated; max input 272K |
-| `openai/gpt-5.4` | 1.05M | 128K | 2.5 | 15 | 0.25 | 2.5 | max input 922K |
+| `openai/gpt-5.4` | 1.05M | 128K | 2.5 | 15 | 0.25 | 2.5 | max input 922K; above 272K: 5 in, 22.5 out |
 | `openai/gpt-5.4-mini` | 400K | 128K | 0.75 | 4.5 | 0.075 | 0.75 | max input 272K |
 | `openai/gpt-5.4-nano` | 400K | 128K | 0.2 | 1.25 | 0.02 | 0.2 | deprecated; max input 272K |
-| `openai/gpt-5.4-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
-| `openai/gpt-5.5` | 1.05M | 128K | 5 | 30 | 0.5 | 5 | max input 922K |
-| `openai/gpt-5.5-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
-| `openai/gpt-5.6` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K |
-| `openai/gpt-5.6-luna` | 1.05M | 128K | 0.2 | 1.2 | 0.02 | 0.25 | max input 922K |
-| `openai/gpt-5.6-sol` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K |
-| `openai/gpt-5.6-terra` | 1.05M | 128K | 2 | 12 | 0.2 | 2.5 | max input 922K |
-| `openai/gpt-6-astra` | 1.05M | 128K | 10 | 50 | 1 | 12.5 | max input 922K |
-| `openai/gpt-6-astra-healthcare` | 1.05M | 128K | 10 | 50 | 1 | 10 | max input 922K |
-| `openai/gpt-6-luna` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K |
-| `openai/gpt-6-luna-healthcare` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K |
-| `openai/gpt-6-sol` | 1.05M | 128K | 2 | 10 | 0.2 | 2.5 | max input 922K |
-| `openai/gpt-6.1-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
-| `openai/gpt-6.1-sol-healthcare` | 1.05M | 128K | 2 | 10 | 0.1 | 2 | max input 922K |
-| `openai/gpt-6.1-terra` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K |
-| `openai/gpt-6.1-terra-healthcare` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K |
-| `openai/gpt-6.2-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
-| `openai/gpt-6.2-astra-healthcare` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
-| `openai/gpt-6.2-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
-| `openai/gpt-6.2-sol-healthcare` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
-| `openai/gpt-6.3-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
-| `openai/gpt-6.3-astra-healthcare` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
-| `openai/gpt-daybreak-blue-latest` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | deprecated; max input 922K |
+| `openai/gpt-5.4-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K; above 272K: 60 in, 270 out |
+| `openai/gpt-5.5` | 1.05M | 128K | 5 | 30 | 0.5 | 5 | max input 922K; above 272K: 10 in, 45 out |
+| `openai/gpt-5.5-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K; above 272K: 60 in, 270 out |
+| `openai/gpt-5.6` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K; above 272K: 10 in, 45 out |
+| `openai/gpt-5.6-luna` | 1.05M | 128K | 0.2 | 1.2 | 0.02 | 0.25 | max input 922K; above 272K: 0.4 in, 1.8 out |
+| `openai/gpt-5.6-sol` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K; above 272K: 10 in, 45 out |
+| `openai/gpt-5.6-terra` | 1.05M | 128K | 2 | 12 | 0.2 | 2.5 | max input 922K; above 272K: 4 in, 18 out |
+| `openai/gpt-6-astra` | 1.05M | 128K | 10 | 50 | 1 | 12.5 | max input 922K; above 272K: 20 in, 75 out |
+| `openai/gpt-6-astra-healthcare` | 1.05M | 128K | 10 | 50 | 1 | 10 | max input 922K; above 272K: 20 in, 75 out |
+| `openai/gpt-6-luna` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K; above 272K: 0.2 in, 0.75 out |
+| `openai/gpt-6-luna-healthcare` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K; above 272K: 0.2 in, 0.75 out |
+| `openai/gpt-6-sol` | 1.05M | 128K | 2 | 10 | 0.2 | 2.5 | max input 922K; above 272K: 4 in, 15 out |
+| `openai/gpt-6.1-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K; above 272K: 4 in, 15 out |
+| `openai/gpt-6.1-sol-healthcare` | 1.05M | 128K | 2 | 10 | 0.1 | 2 | max input 922K; above 272K: 4 in, 15 out |
+| `openai/gpt-6.1-terra` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K; above 272K: 2 in, 7.5 out |
+| `openai/gpt-6.1-terra-healthcare` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K; above 272K: 2 in, 7.5 out |
+| `openai/gpt-6.2-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K; above 272K: 16 in, 60 out |
+| `openai/gpt-6.2-astra-healthcare` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K; above 272K: 16 in, 60 out |
+| `openai/gpt-6.2-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K; above 272K: 4 in, 15 out |
+| `openai/gpt-6.2-sol-healthcare` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K; above 272K: 4 in, 15 out |
+| `openai/gpt-6.3-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K; above 272K: 16 in, 60 out |
+| `openai/gpt-6.3-astra-healthcare` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K; above 272K: 16 in, 60 out |
+| `openai/gpt-daybreak-blue-latest` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | deprecated; max input 922K; above 272K: 10 in, 45 out |
 | `openai/gpt-daybreak-red-latest` | 400K | 128K | 12.5 | 75 | 1.25 | 15.625 | deprecated; max input 272K |
 
 ### Google Gemini (`gemini`)
@@ -311,8 +340,8 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `gemini/gemini-2.5-pro` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 | deprecated |
 | `gemini/gemini-3-flash-preview` | 1.04858M | 65K | 0.5 | 3 | 0.05 | 0.5 |  |
 | `gemini/gemini-3.1-flash-lite` | 1.04858M | 65K | 0.25 | 1.5 | 0.025 | 0.25 | deprecated |
-| `gemini/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
-| `gemini/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
+| `gemini/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 | above 200K: 4 in, 18 out |
+| `gemini/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 | above 200K: 4 in, 18 out |
 | `gemini/gemini-3.5-flash` | 1.04858M | 65K | 1.5 | 9 | 0.15 | 1.5 | deprecated |
 | `gemini/gemini-3.5-flash-lite` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 |  |
 | `gemini/gemini-3.6-flash` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 |  |
@@ -325,7 +354,7 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `gemini/gemini-flash-latest` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 |  |
 | `gemini/gemini-flash-lite-latest` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 |  |
 | `gemini/gemini-helium` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 1.5 |  |
-| `gemini/gemini-pro-latest` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
+| `gemini/gemini-pro-latest` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 | above 200K: 4 in, 18 out |
 
 ### DeepSeek (`deepseek`)
 
@@ -344,7 +373,7 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `openrouter/anthropic/claude-fable-5.1` | 1M | 128K | 10 | 50 | 0.25 | 12.5 |  |
 | `openrouter/anthropic/claude-fable-5.2` | 1M | 128K | 8 | 40 | 0.2 | 10 |  |
 | `openrouter/anthropic/claude-haiku-4.5` | 200K | 64K | 1 | 5 | 0.1 | 1.25 |  |
-| `openrouter/anthropic/claude-haiku-5.5` | 1M | 128K | 0.1 | 0.5 | 0.01 | 0.125 |  |
+| `openrouter/anthropic/claude-haiku-5.5` | 1M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | above 100K: 0.5 in, 2.5 out |
 | `openrouter/anthropic/claude-opus-4.6` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
 | `openrouter/anthropic/claude-opus-4.7` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
 | `openrouter/anthropic/claude-opus-4.8` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
@@ -359,8 +388,8 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `openrouter/deepseek/deepseek-v4-pro-0813` | 1.04858M | 393K | 0.66 | 1.98 | 0.022 | 0.66 |  |
 | `openrouter/google/gemini-2.5-flash-lite` | 1.04858M | 65K | 0.1 | 0.4 | 0.01 | 0.083333 |  |
 | `openrouter/google/gemini-3-flash-preview` | 1.04858M | 65K | 0.5 | 3 | 0.05 | 0.083333 |  |
-| `openrouter/google/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 |  |
-| `openrouter/google/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 |  |
+| `openrouter/google/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 | above 200K: 4 in, 18 out |
+| `openrouter/google/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 | above 200K: 4 in, 18 out |
 | `openrouter/google/gemini-3.5-flash-lite` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.083333 |  |
 | `openrouter/google/gemini-3.6-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.041667 | deprecated |
 | `openrouter/google/gemini-3.8-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.041667 |  |
@@ -370,22 +399,22 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `openrouter/google/gemini-helium` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 1.5 |  |
 | `openrouter/openai/gpt-5.2` | 400K | 128K | 1.75 | 14 | 0.175 | 1.75 | max input 272K |
 | `openrouter/openai/gpt-5.2-pro` | 400K | 128K | 21 | 168 | 21 | 21 | max input 272K |
-| `openrouter/openai/gpt-5.4` | 1.05M | 128K | 2.5 | 15 | 0.25 | 2.5 | max input 922K |
+| `openrouter/openai/gpt-5.4` | 1.05M | 128K | 2.5 | 15 | 0.25 | 2.5 | max input 922K; above 272K: 5 in, 22.5 out |
 | `openrouter/openai/gpt-5.4-mini` | 400K | 128K | 0.75 | 4.5 | 0.075 | 0.75 | max input 272K |
-| `openrouter/openai/gpt-5.4-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
-| `openrouter/openai/gpt-5.5` | 1.05M | 128K | 5 | 30 | 0.5 | 5 | max input 922K |
-| `openrouter/openai/gpt-5.5-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
-| `openrouter/openai/gpt-5.6-luna` | 1.05M | 128K | 0.2 | 1.2 | 0.02 | 0.25 | max input 922K |
-| `openrouter/openai/gpt-5.6-sol` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K |
-| `openrouter/openai/gpt-5.6-terra` | 1.05M | 128K | 2 | 12 | 0.2 | 2.5 | max input 922K |
-| `openrouter/openai/gpt-6-astra` | 1.05M | 128K | 10 | 50 | 1 | 12.5 | max input 922K |
-| `openrouter/openai/gpt-6-luna` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K |
-| `openrouter/openai/gpt-6-sol` | 1.05M | 128K | 2 | 10 | 0.2 | 2.5 | max input 922K |
-| `openrouter/openai/gpt-6.1-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
-| `openrouter/openai/gpt-6.1-terra` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K |
-| `openrouter/openai/gpt-6.2-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
-| `openrouter/openai/gpt-6.2-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
-| `openrouter/openai/gpt-6.3-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
+| `openrouter/openai/gpt-5.4-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K; above 272K: 60 in, 270 out |
+| `openrouter/openai/gpt-5.5` | 1.05M | 128K | 5 | 30 | 0.5 | 5 | max input 922K; above 272K: 10 in, 45 out |
+| `openrouter/openai/gpt-5.5-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K; above 272K: 60 in, 270 out |
+| `openrouter/openai/gpt-5.6-luna` | 1.05M | 128K | 0.2 | 1.2 | 0.02 | 0.25 | max input 922K; above 272K: 0.4 in, 1.8 out |
+| `openrouter/openai/gpt-5.6-sol` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K; above 272K: 10 in, 45 out |
+| `openrouter/openai/gpt-5.6-terra` | 1.05M | 128K | 2 | 12 | 0.2 | 2.5 | max input 922K; above 272K: 4 in, 18 out |
+| `openrouter/openai/gpt-6-astra` | 1.05M | 128K | 10 | 50 | 1 | 12.5 | max input 922K; above 272K: 20 in, 75 out |
+| `openrouter/openai/gpt-6-luna` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K; above 272K: 0.2 in, 0.75 out |
+| `openrouter/openai/gpt-6-sol` | 1.05M | 128K | 2 | 10 | 0.2 | 2.5 | max input 922K; above 272K: 4 in, 15 out |
+| `openrouter/openai/gpt-6.1-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K; above 272K: 4 in, 15 out |
+| `openrouter/openai/gpt-6.1-terra` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K; above 272K: 2 in, 7.5 out |
+| `openrouter/openai/gpt-6.2-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K; above 272K: 16 in, 60 out |
+| `openrouter/openai/gpt-6.2-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K; above 272K: 4 in, 15 out |
+| `openrouter/openai/gpt-6.3-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K; above 272K: 16 in, 60 out |
 
 ### Groq (`groq`)
 

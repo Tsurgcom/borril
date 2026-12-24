@@ -73,22 +73,44 @@ fn update(raw: &str, today: &str, path: &Path, dry_run: bool) -> Result<String, 
     })
 }
 
-fn prices(model: &ModelInfo) -> Option<[f64; 4]> {
-    model.pricing.map(|p| {
-        [
+#[derive(PartialEq)]
+struct Prices {
+    normal: [f64; 4],
+    long_prompt: Option<(u32, [f64; 4])>,
+}
+
+fn prices(model: &ModelInfo) -> Option<Prices> {
+    model.pricing.map(|p| Prices {
+        normal: [
             p.input_per_mtok_usd,
             p.output_per_mtok_usd,
             p.cached_read_per_mtok_usd,
             p.cache_write_per_mtok_usd,
-        ]
+        ],
+        long_prompt: p.long_prompt.map(|long| {
+            let prices = [
+                long.input_per_mtok_usd,
+                long.output_per_mtok_usd,
+                long.cached_read_per_mtok_usd,
+                long.cache_write_per_mtok_usd,
+            ];
+            (long.above_input_tokens, prices)
+        }),
     })
 }
 
-fn describe(prices: Option<[f64; 4]>) -> String {
+fn describe(prices: Option<Prices>) -> String {
+    let list = |prices: [f64; 4]| {
+        let [input, output, read, write] = prices.map(per_million);
+        format!("{input} in, {output} out, {read} cache read, {write} cache write")
+    };
     match prices {
         Some(prices) => {
-            let [input, output, read, write] = prices.map(per_million);
-            format!("{input} in, {output} out, {read} cache read, {write} cache write")
+            let mut text = list(prices.normal);
+            if let Some((tokens, long)) = prices.long_prompt {
+                let _ = write!(text, "; {} above {tokens} prompt tokens", list(long));
+            }
+            text
         }
         None => "no price".into(),
     }
@@ -174,6 +196,25 @@ mod tests {
             "claude-opus-9": model("claude-opus"),
         }}})
         .to_string()
+    }
+
+    #[test]
+    fn an_update_reports_a_new_price_for_long_prompts() {
+        let dir = std::env::temp_dir().join(format!("borril-models-{}", uuid::Uuid::new_v4()));
+        let mut tiered: serde_json::Value = serde_json::from_str(&list(4.0)).unwrap();
+        tiered["anthropic"]["models"]["claude-opus-5-5"]["cost"]["tiers"] = json!([{
+            "input": 8, "output": 30, "cache_read": 0.4, "cache_write": 10,
+            "tier": {"type": "context", "size": 200_000},
+        }]);
+        let path = dir.join("models-update.json");
+        let preview = update(&tiered.to_string(), "2999-01-01", &path, true).unwrap();
+        assert!(
+            preview.contains(
+                "$5 cache write; $8 in, $30 out, $0.4 cache read, $10 cache write above 200000 \
+                 prompt tokens"
+            ),
+            "{preview}"
+        );
     }
 
     #[test]

@@ -14,8 +14,10 @@ from borril import (
     BorrilRpcError,
     BudgetPolicy,
     DailySpend,
+    LongPromptPricing,
     ModelPricing,
     ProviderSpec,
+    Usage,
 )
 
 CATALOG = """
@@ -40,6 +42,48 @@ def production_agent(tmp: str) -> Agent:
         db=str(Path(tmp) / "prod.db"),
         daemon_args=["--config", str(config), "--no-sandbox"],
     )
+
+
+class TestPriceWireFormat(unittest.TestCase):
+    def test_optional_prices_are_sent_only_when_set(self) -> None:
+        wire = {
+            "input_per_mtok_usd": 1.5,
+            "cached_read_per_mtok_usd": 0.1,
+            "cache_write_per_mtok_usd": 1.25,
+            "output_per_mtok_usd": 5.0,
+        }
+        self.assertEqual(ModelPricing(1.5, 0.1, 1.25, 5.0).to_wire(), wire)
+        priced = ModelPricing(
+            1.5,
+            0.1,
+            1.25,
+            5.0,
+            cache_write_1h_per_mtok_usd=3.0,
+            long_prompt=LongPromptPricing(
+                100_000, 3.0, 10.0, cached_read_per_mtok_usd=0.0
+            ),
+        )
+        self.assertEqual(
+            priced.to_wire(),
+            {
+                **wire,
+                "cache_write_1h_per_mtok_usd": 3.0,
+                "long_prompt": {
+                    "above_input_tokens": 100_000,
+                    "input_per_mtok_usd": 3.0,
+                    "output_per_mtok_usd": 10.0,
+                    "cached_read_per_mtok_usd": 0.0,
+                },
+            },
+        )
+
+    def test_usage_reads_the_tokens_cached_for_an_hour(self) -> None:
+        raw = {"cache_write_tokens": 9, "cache_write_1h_tokens": 4}
+        usage = Usage.from_wire(raw)
+        self.assertEqual(
+            (usage.cache_write_tokens, usage.cache_write_1h_tokens), (9, 4)
+        )
+        self.assertEqual(Usage.from_wire({}).cache_write_1h_tokens, 0)
 
 
 class TestProductionPricing(unittest.IsolatedAsyncioTestCase):

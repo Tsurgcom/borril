@@ -16,6 +16,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Client tokens, each limited to one session: `session.client_token()` issues one and `session.revoke_client_tokens()` revokes them (`clientToken()` and `revokeClientTokens()` in TypeScript, `issue_client_token` in Rust). A token allows reading, sending or approving, expires after 15 minutes unless you say otherwise, and is stored only as a hash. No interface of `borrild` accepts one yet; a Rust host can check one with `client_grant`.
 - `max_per_file` on `grep`, for project files and the notebook, caps the matching lines of each file in `content` mode, so that one noisy file can't hide the matches in others. `capped_files` in the result names the files with more.
 - `output_path` on `spawn_subagent` and `resume_subagent`, for an agent with a notebook: the subagent's full reply is saved to the notebook, and the agent gets its path, revision, size and a short preview. Permission rules on the tool that writes the notebook apply to that path. In Rust, a `FileRoot` whose tool isn't called `write` names it with `write_tool`.
+- `ModelPricing` takes prices for long prompts and for tokens cached for an hour: `long_prompt` and `cache_write_1h_per_mtok_usd` in Python, `longPrompt` and `cacheWrite1hPerMtokUsd` in TypeScript. In a model catalog they are `long_prompt` and `cache_write_1h`. `Usage` reports the tokens cached for an hour.
 
 ### Changed
 
@@ -91,6 +92,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Background review saves memories for agents with typed output. It used to be held to the agent's output schema, so nothing was ever saved.
 - `prompt_cache_expires_at_ms` is empty after a switch to another model, which has nothing cached yet.
 - The context estimate no longer counts the last reply twice, so a conversation with long replies is not compacted too early and its reported context size is right.
+- Requests with a long prompt are priced at the higher rate the provider charges for them: over 100,000 tokens on Claude Haiku 5.5, over 272,000 on most GPT models and over 200,000 on Gemini 3.1 Pro. They were counted at the normal rate, up to five times too low, in spend limits and traces. This includes the same models on OpenRouter, and through provider-soup when it says that long prompts cost more.
+- Tokens that OpenAI models write to the prompt cache are counted and priced as cache writes instead of plain input.
 
 ## [0.4.1] - 2026-12-24
 

@@ -47,6 +47,7 @@ import {
   HistoryPage,
   InstanceInspection,
   InstanceState,
+  LongPromptPricing,
   ModelPricing,
   ModelRef,
   member,
@@ -1554,6 +1555,18 @@ function registeredPlugin(raw: Wire): RegisteredPlugin {
   };
 }
 
+function longPromptPricing(raw: unknown): LongPromptPricing | null {
+  if (!isObject(raw)) return null;
+  return new LongPromptPricing({
+    aboveInputTokens: number(raw, "above_input_tokens"),
+    inputPerMtokUsd: number(raw, "input_per_mtok_usd"),
+    outputPerMtokUsd: number(raw, "output_per_mtok_usd"),
+    cachedReadPerMtokUsd: numberOrNull(raw, "cached_read_per_mtok_usd"),
+    cacheWritePerMtokUsd: numberOrNull(raw, "cache_write_per_mtok_usd"),
+    cacheWrite1hPerMtokUsd: numberOrNull(raw, "cache_write_1h_per_mtok_usd"),
+  });
+}
+
 function registeredPricing(raw: Wire): RegisteredPricing {
   const pricing = object(raw, "pricing");
   return {
@@ -1564,6 +1577,8 @@ function registeredPricing(raw: Wire): RegisteredPricing {
       cacheWritePerMtokUsd: number(pricing, "cache_write_per_mtok_usd"),
       outputPerMtokUsd: number(pricing, "output_per_mtok_usd"),
       reasoningPerMtokUsd: numberOrNull(pricing, "reasoning_per_mtok_usd"),
+      cacheWrite1hPerMtokUsd: numberOrNull(pricing, "cache_write_1h_per_mtok_usd"),
+      longPrompt: longPromptPricing(pricing.long_prompt),
     }),
   };
 }

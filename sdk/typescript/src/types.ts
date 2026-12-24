@@ -68,6 +68,16 @@ const PRICING_NAMES: OptionNames<ConstructorOptions<typeof ModelPricing>> = {
   cacheWritePerMtokUsd: true,
   outputPerMtokUsd: true,
   reasoningPerMtokUsd: true,
+  cacheWrite1hPerMtokUsd: true,
+  longPrompt: true,
+};
+const LONG_PROMPT_NAMES: OptionNames<ConstructorOptions<typeof LongPromptPricing>> = {
+  aboveInputTokens: true,
+  inputPerMtokUsd: true,
+  outputPerMtokUsd: true,
+  cachedReadPerMtokUsd: true,
+  cacheWritePerMtokUsd: true,
+  cacheWrite1hPerMtokUsd: true,
 };
 const PROVIDER_NAMES: OptionNames<ConstructorOptions<typeof ProviderSpec>> = {
   id: true,
@@ -1856,6 +1866,75 @@ export class ModelPolicy {
   }
 }
 
+/**
+ * A model's prices for a request with a long prompt. They apply to the whole request, in US
+ * dollars per million tokens.
+ */
+export class LongPromptPricing {
+  /** The largest prompt, cached tokens included, that still costs the normal prices. */
+  readonly aboveInputTokens: number;
+  /** Price per million uncached input tokens. */
+  readonly inputPerMtokUsd: number;
+  /** Price per million output tokens. */
+  readonly outputPerMtokUsd: number;
+  /**
+   * Price per million input tokens read from the prompt cache; `null` bills them as other input.
+   */
+  readonly cachedReadPerMtokUsd: number | null;
+  /**
+   * Price per million input tokens written to the prompt cache; `null` bills them as other input.
+   */
+  readonly cacheWritePerMtokUsd: number | null;
+  /**
+   * Price per million input tokens the provider keeps in its cache for an hour; `null` bills them
+   * as other cache writes.
+   */
+  readonly cacheWrite1hPerMtokUsd: number | null;
+
+  /**
+   * Creates the prices of a model's long prompts.
+   *
+   * @param options The size and the prices, in US dollars per million tokens.
+   */
+  constructor(
+    options: Init<
+      LongPromptPricing,
+      "aboveInputTokens" | "inputPerMtokUsd" | "outputPerMtokUsd",
+      "cachedReadPerMtokUsd" | "cacheWritePerMtokUsd" | "cacheWrite1hPerMtokUsd"
+    >,
+  ) {
+    refuseUnknownOptions("LongPromptPricing", options, LONG_PROMPT_NAMES);
+    this.aboveInputTokens = options.aboveInputTokens;
+    this.inputPerMtokUsd = options.inputPerMtokUsd;
+    this.outputPerMtokUsd = options.outputPerMtokUsd;
+    this.cachedReadPerMtokUsd = options.cachedReadPerMtokUsd ?? null;
+    this.cacheWritePerMtokUsd = options.cacheWritePerMtokUsd ?? null;
+    this.cacheWrite1hPerMtokUsd = options.cacheWrite1hPerMtokUsd ?? null;
+  }
+
+  /**
+   * Returns these prices as the wire object sent to the daemon.
+   *
+   * @returns An object with the size and the prices that are set.
+   */
+  toWire(): Record<string, unknown> {
+    return {
+      above_input_tokens: this.aboveInputTokens,
+      input_per_mtok_usd: this.inputPerMtokUsd,
+      output_per_mtok_usd: this.outputPerMtokUsd,
+      ...(this.cachedReadPerMtokUsd === null
+        ? {}
+        : { cached_read_per_mtok_usd: this.cachedReadPerMtokUsd }),
+      ...(this.cacheWritePerMtokUsd === null
+        ? {}
+        : { cache_write_per_mtok_usd: this.cacheWritePerMtokUsd }),
+      ...(this.cacheWrite1hPerMtokUsd === null
+        ? {}
+        : { cache_write_1h_per_mtok_usd: this.cacheWrite1hPerMtokUsd }),
+    };
+  }
+}
+
 /** A model's prices in US dollars per million tokens. */
 export class ModelPricing {
   /** Price per million uncached input tokens. */
@@ -1871,6 +1950,13 @@ export class ModelPricing {
    * output rate.
    */
   readonly reasoningPerMtokUsd: number | null;
+  /**
+   * Price per million input tokens the provider keeps in its cache for an hour; `null` bills them
+   * as other cache writes.
+   */
+  readonly cacheWrite1hPerMtokUsd: number | null;
+  /** The prices of a request with a long prompt; `null` when they are the same. */
+  readonly longPrompt: LongPromptPricing | null;
 
   /**
    * Creates a price list for one model.
@@ -1881,7 +1967,7 @@ export class ModelPricing {
     options: Init<
       ModelPricing,
       "inputPerMtokUsd" | "cachedReadPerMtokUsd" | "cacheWritePerMtokUsd" | "outputPerMtokUsd",
-      "reasoningPerMtokUsd"
+      "reasoningPerMtokUsd" | "cacheWrite1hPerMtokUsd" | "longPrompt"
     >,
   ) {
     refuseUnknownOptions("ModelPricing", options, PRICING_NAMES);
@@ -1890,13 +1976,15 @@ export class ModelPricing {
     this.cacheWritePerMtokUsd = options.cacheWritePerMtokUsd;
     this.outputPerMtokUsd = options.outputPerMtokUsd;
     this.reasoningPerMtokUsd = options.reasoningPerMtokUsd ?? null;
+    this.cacheWrite1hPerMtokUsd = options.cacheWrite1hPerMtokUsd ?? null;
+    this.longPrompt = options.longPrompt ?? null;
   }
 
   /**
    * Returns these prices as the wire object sent to the daemon.
    *
-   * @returns An object of per-million-token USD prices, including `reasoning_per_mtok_usd` only
-   *   when set.
+   * @returns An object of per-million-token USD prices. An optional price is included only when
+   *   set.
    */
   toWire(): Record<string, unknown> {
     return {
@@ -1907,6 +1995,10 @@ export class ModelPricing {
       ...(this.reasoningPerMtokUsd === null
         ? {}
         : { reasoning_per_mtok_usd: this.reasoningPerMtokUsd }),
+      ...(this.cacheWrite1hPerMtokUsd === null
+        ? {}
+        : { cache_write_1h_per_mtok_usd: this.cacheWrite1hPerMtokUsd }),
+      ...(this.longPrompt === null ? {} : { long_prompt: this.longPrompt.toWire() }),
     };
   }
 }

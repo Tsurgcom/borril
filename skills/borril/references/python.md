@@ -389,7 +389,7 @@ if __name__ == "__main__":
 | Events | `TextDelta`, `ReasoningDelta`, `ToolCall`, `ToolArgsDelta`, `ToolProgress`, `ToolResult`, `ToolJudged`, `CallUsage`, `Retrying`, `Compaction`, `FileSent`, `Suspended`, `TurnCompleted`, `TurnFailed`, `Gap`, `RawEvent` |
 | Answers | `ResumeDecision`, `DialogAnswer`, `PermissionMode`, `Confirmation` |
 | Errors | `BorrilSuspendedError`, `BorrilTurnError`, `BorrilRpcError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired`, `BorrilConnectionLost` |
-| Models | `ProviderSpec` (`.scripted`), `ReasoningEffort`, `ModelPricing` |
+| Models | `ProviderSpec` (`.scripted`), `ReasoningEffort`, `ModelPricing`, `LongPromptPricing` |
 | Time | `TimeSettings`, `Proactive`, `Schedule`, `Reply`, `ProactiveEvent` |
 | Extensions | `Skill`, `Plugin`, `McpServer`, `WasmPlugin`, `Command`, `command`, `Sandbox`, `Subagent` |
 | Limits | `Profile`, `UNLIMITED` |

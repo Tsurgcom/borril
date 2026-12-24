@@ -19,7 +19,7 @@ fn pricing() -> ModelPricing {
         cached_read_per_mtok_usd: 0.1,
         cache_write_per_mtok_usd: 1.25,
         output_per_mtok_usd: 5.0,
-        reasoning_per_mtok_usd: None,
+        ..ModelPricing::FREE
     }
 }
 
@@ -29,7 +29,7 @@ fn steep_pricing() -> ModelPricing {
         cached_read_per_mtok_usd: 0.1,
         cache_write_per_mtok_usd: 1.0,
         output_per_mtok_usd: 100.0,
-        reasoning_per_mtok_usd: None,
+        ..ModelPricing::FREE
     }
 }
 

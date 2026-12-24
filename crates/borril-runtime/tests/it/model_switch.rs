@@ -23,7 +23,7 @@ fn pricing() -> ModelPricing {
         cached_read_per_mtok_usd: 0.2,
         cache_write_per_mtok_usd: 2.5,
         output_per_mtok_usd: 10.0,
-        reasoning_per_mtok_usd: None,
+        ..ModelPricing::FREE
     }
 }
 

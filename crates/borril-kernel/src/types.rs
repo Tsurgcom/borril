@@ -120,8 +120,15 @@ pub struct TokenUsage {
     pub input_tokens: u32,
     pub cached_read_tokens: u32,
     pub cache_write_tokens: u32,
+    /// The part of `cache_write_tokens` that the provider keeps for an hour.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u32,
     pub output_tokens: u32,
     pub reasoning_tokens: u32,
+}
+
+fn is_zero(tokens: &u32) -> bool {
+    *tokens == 0
 }
 
 impl TokenUsage {
@@ -133,6 +140,9 @@ impl TokenUsage {
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(other.cache_write_tokens);
+        self.cache_write_1h_tokens = self
+            .cache_write_1h_tokens
+            .saturating_add(other.cache_write_1h_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
     }

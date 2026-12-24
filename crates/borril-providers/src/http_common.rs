@@ -599,6 +599,7 @@ pub(crate) struct AnthropicUsageFields {
     pub input_tokens: Option<u32>,
     pub cached_read_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
+    pub cache_write_1h_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
     pub reasoning_tokens: Option<u32>,
 }
@@ -609,6 +610,7 @@ impl AnthropicUsageFields {
             input_tokens: json_opt_u32(u, "/input_tokens"),
             cached_read_tokens: json_opt_u32(u, "/cache_read_input_tokens"),
             cache_write_tokens: json_opt_u32(u, "/cache_creation_input_tokens"),
+            cache_write_1h_tokens: json_opt_u32(u, "/cache_creation/ephemeral_1h_input_tokens"),
             output_tokens: json_opt_u32(u, "/output_tokens"),
             reasoning_tokens: json_opt_u32(u, "/output_tokens_details/thinking_tokens"),
         }
@@ -640,6 +642,7 @@ impl AnthropicUsageFields {
             input_tokens,
             cached_read_tokens,
             cache_write_tokens,
+            cache_write_1h_tokens: self.cache_write_1h_tokens.unwrap_or(0),
             output_tokens: self.output_tokens.unwrap_or(0),
             reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
         }
@@ -650,6 +653,7 @@ impl AnthropicUsageFields {
 pub(crate) struct OpenAiUsageFields {
     pub input_tokens: Option<u32>,
     pub cached_read_tokens: Option<u32>,
+    pub cache_write_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
     pub reasoning_tokens: Option<u32>,
 }
@@ -663,6 +667,7 @@ impl OpenAiUsageFields {
                 .or_else(|| u.get("prompt_cache_hit_tokens"))
                 .and_then(Value::as_u64)
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            cache_write_tokens: json_opt_u32(u, "/prompt_tokens_details/cache_write_tokens"),
             output_tokens: json_opt_u32(u, "/completion_tokens"),
             reasoning_tokens: json_opt_u32(u, "/completion_tokens_details/reasoning_tokens"),
         }
@@ -672,6 +677,7 @@ impl OpenAiUsageFields {
         Self {
             input_tokens: json_opt_u32(u, "/input_tokens"),
             cached_read_tokens: json_opt_u32(u, "/input_tokens_details/cached_tokens"),
+            cache_write_tokens: json_opt_u32(u, "/input_tokens_details/cache_write_tokens"),
             output_tokens: json_opt_u32(u, "/output_tokens"),
             reasoning_tokens: json_opt_u32(u, "/output_tokens_details/reasoning_tokens"),
         }
@@ -681,7 +687,8 @@ impl OpenAiUsageFields {
         TokenUsage {
             input_tokens: self.input_tokens.unwrap_or(0),
             cached_read_tokens: self.cached_read_tokens.unwrap_or(0),
-            cache_write_tokens: 0,
+            cache_write_tokens: self.cache_write_tokens.unwrap_or(0),
+            cache_write_1h_tokens: 0,
             output_tokens: self.output_tokens.unwrap_or(0),
             reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
         }
@@ -2292,6 +2299,25 @@ pub(crate) fn lowest_reasoning_effort(supported: &[String]) -> &'static str {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[test]
+    fn written_cache_tokens_are_read_from_both_openai_formats() {
+        let details = json!({ "cached_tokens": 4_000, "cache_write_tokens": 7_000 });
+        let expected = TokenUsage {
+            input_tokens: 12_000,
+            cached_read_tokens: 4_000,
+            cache_write_tokens: 7_000,
+            ..TokenUsage::default()
+        };
+        let chat = json!({ "prompt_tokens": 12_000, "prompt_tokens_details": details });
+        let responses = json!({ "input_tokens": 12_000, "input_tokens_details": details });
+        for usage in [
+            OpenAiUsageFields::from_chat_usage(&chat),
+            OpenAiUsageFields::from_responses_usage(&responses),
+        ] {
+            assert_eq!(usage.total_input_usage(), expected);
+        }
+    }
 
     #[test]
     fn audio_types_that_python_guesses_from_file_names_are_sent() {

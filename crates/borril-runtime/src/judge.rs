@@ -1,4 +1,4 @@
-use crate::spend_gate::{Gated, SpendGate};
+use crate::spend_gate::{CallEstimate, Gated, SpendGate};
 use crate::store::{BorrilStore, TRACE_JUDGE_CALL, TraceRecord};
 use crate::stream::{FenceScrubber, collect_provider_stream};
 use crate::time::now_epoch_ms;
@@ -283,10 +283,14 @@ pub(crate) async fn judge_within_budget(
     let pricing = gate.pricing.clone();
     let held = match gate
         .reserve(
-            &model.provider,
-            &model.model,
-            judge_projection(request, guidance).estimated_input_tokens,
-            JUDGE_MAX_OUTPUT_TOKENS,
+            CallEstimate {
+                provider: &model.provider,
+                model: &model.model,
+                input_tokens: judge_projection(request, guidance).estimated_input_tokens,
+                calls: 1,
+                max_output_tokens: JUDGE_MAX_OUTPUT_TOKENS,
+                cache_retention: CacheRetention::None,
+            },
             cancel,
         )
         .await

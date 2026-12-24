@@ -418,7 +418,7 @@ test("a refund waits for approval", async (t) => {
 | Events | `AgentEvent`: `TextDelta`, `ReasoningDelta`, `ToolCall`, `ToolArgsDelta`, `ToolProgress`, `ToolResult`, `ToolJudged`, `CallUsage`, `Retrying`, `Compaction`, `FileSent`, `Suspended`, `TurnCompleted`, `TurnFailed`, `Gap`, `RawEvent` |
 | Answers | `ResumeDecision`, `DialogAnswer`, `PermissionMode`, `Confirmation` |
 | Errors | `BorrilError`, `BorrilSuspendedError`, `BorrilTurnError`, `BorrilRpcError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired`, `BorrilConnectionLost`, `BorrilValueError`, `BorrilTimeoutError`, `BorrilPermissionError`, `BorrilNotFoundError` |
-| Models | `ProviderSpec` (`.scripted`), `ReasoningEffort`, `ModelPricing` |
+| Models | `ProviderSpec` (`.scripted`), `ReasoningEffort`, `ModelPricing`, `LongPromptPricing` |
 | Time | `TimeSettings`, `Proactive`, `Duration`, `Schedule`, `Reply`, `ProactiveEvent` |
 | Extensions | `Skill`, `Plugin`, `McpServer`, `WasmPlugin`, `Command`, `command`, `Sandbox`, `Subagent` |
 | Limits | `Profile`, `UNLIMITED` |

@@ -282,7 +282,7 @@ The file format is in [Model catalog](/docs/reference/model-catalog).
 | --- | --- |
 | `ProviderInfo` | `id`, `name`, `api` (`ProviderApi::AnthropicMessages`, `OpenAiResponses` or `OpenAiChat`), `base_url`, `base_url_env`, `api_key_env`, `headers`, `options`, `model_defaults` and `models` |
 | `ModelInfo` | `id`, `provider`, `name`, `context_window`, `max_input_tokens`, `max_output_tokens`, `pricing: Option<ModelPricing>`, `capabilities`, `deprecated` and `known`, among others |
-| `ModelPricing` | US dollars per million tokens: `input_per_mtok_usd`, `cached_read_per_mtok_usd`, `cache_write_per_mtok_usd`, `output_per_mtok_usd` and `reasoning_per_mtok_usd` |
+| `ModelPricing` | US dollars per million tokens: `input_per_mtok_usd`, `cached_read_per_mtok_usd`, `cache_write_per_mtok_usd`, `cache_write_1h_per_mtok_usd`, `output_per_mtok_usd` and `reasoning_per_mtok_usd`. `long_prompt` holds the prices of a request with a [long prompt](/docs/reference/model-catalog#long-prompts). |
 
 ### Remote catalogs
 

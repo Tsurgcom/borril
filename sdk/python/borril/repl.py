@@ -116,6 +116,7 @@ def _add_usage(total: Usage, extra: Optional[Usage]) -> Usage:
         cache_write_tokens=total.cache_write_tokens + extra.cache_write_tokens,
         output_tokens=total.output_tokens + extra.output_tokens,
         reasoning_tokens=total.reasoning_tokens + extra.reasoning_tokens,
+        cache_write_1h_tokens=total.cache_write_1h_tokens + extra.cache_write_1h_tokens,
     )
 
 

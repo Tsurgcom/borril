@@ -39,6 +39,7 @@ import {
   HistoryPage,
   InstanceInspection,
   InstanceState,
+  LongPromptPricing,
   ModelPolicy,
   ModelPricing,
   ModelRef,
@@ -362,6 +363,23 @@ describe("models and providers", () => {
     assert.deepEqual(new ModelPricing({ ...prices, reasoningPerMtokUsd: 0 }).toWire(), {
       ...wire,
       reasoning_per_mtok_usd: 0,
+    });
+    const longPrompt = new LongPromptPricing({
+      aboveInputTokens: 100_000,
+      inputPerMtokUsd: 3,
+      outputPerMtokUsd: 10,
+      cachedReadPerMtokUsd: 0,
+    });
+    const priced = new ModelPricing({ ...prices, cacheWrite1hPerMtokUsd: 2, longPrompt });
+    assert.deepEqual(priced.toWire(), {
+      ...wire,
+      cache_write_1h_per_mtok_usd: 2,
+      long_prompt: {
+        above_input_tokens: 100_000,
+        input_per_mtok_usd: 3,
+        output_per_mtok_usd: 10,
+        cached_read_per_mtok_usd: 0,
+      },
     });
   });
 

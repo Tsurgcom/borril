@@ -12,8 +12,59 @@ pub struct ModelPricing {
     pub input_per_mtok_usd: f64,
     pub cached_read_per_mtok_usd: f64,
     pub cache_write_per_mtok_usd: f64,
+    /// What writing tokens that the provider keeps for an hour costs. Without it, they cost
+    /// as much as other cache writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_mtok_usd: Option<f64>,
     pub output_per_mtok_usd: f64,
     pub reasoning_per_mtok_usd: Option<f64>,
+    /// The prices of a request with a long prompt, when they differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_prompt: Option<LongPromptPricing>,
+}
+
+/// What a request costs once its prompt passes a size, in US dollars per million tokens. The
+/// prices apply to the whole request.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StatedLongPrompt")]
+pub struct LongPromptPricing {
+    /// The largest prompt, cached tokens included, that still costs the normal price.
+    pub above_input_tokens: u32,
+    pub input_per_mtok_usd: f64,
+    pub cached_read_per_mtok_usd: f64,
+    pub cache_write_per_mtok_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_mtok_usd: Option<f64>,
+    pub output_per_mtok_usd: f64,
+}
+
+#[derive(Deserialize)]
+struct StatedLongPrompt {
+    above_input_tokens: u32,
+    #[serde(alias = "input")]
+    input_per_mtok_usd: f64,
+    #[serde(alias = "cache_read")]
+    cached_read_per_mtok_usd: Option<f64>,
+    #[serde(alias = "cache_write")]
+    cache_write_per_mtok_usd: Option<f64>,
+    #[serde(alias = "cache_write_1h")]
+    cache_write_1h_per_mtok_usd: Option<f64>,
+    #[serde(alias = "output")]
+    output_per_mtok_usd: f64,
+}
+
+impl From<StatedLongPrompt> for LongPromptPricing {
+    fn from(stated: StatedLongPrompt) -> Self {
+        let input = stated.input_per_mtok_usd;
+        Self {
+            above_input_tokens: stated.above_input_tokens,
+            input_per_mtok_usd: input,
+            cached_read_per_mtok_usd: stated.cached_read_per_mtok_usd.unwrap_or(input),
+            cache_write_per_mtok_usd: stated.cache_write_per_mtok_usd.unwrap_or(input),
+            cache_write_1h_per_mtok_usd: stated.cache_write_1h_per_mtok_usd,
+            output_per_mtok_usd: stated.output_per_mtok_usd,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -26,8 +77,11 @@ struct StatedPricing {
     cache_write_per_mtok_usd: Option<f64>,
     #[serde(alias = "output")]
     output_per_mtok_usd: f64,
+    #[serde(alias = "cache_write_1h")]
+    cache_write_1h_per_mtok_usd: Option<f64>,
     #[serde(alias = "reasoning")]
     reasoning_per_mtok_usd: Option<f64>,
+    long_prompt: Option<LongPromptPricing>,
 }
 
 impl From<StatedPricing> for ModelPricing {
@@ -37,8 +91,10 @@ impl From<StatedPricing> for ModelPricing {
             input_per_mtok_usd: input,
             cached_read_per_mtok_usd: stated.cached_read_per_mtok_usd.unwrap_or(input),
             cache_write_per_mtok_usd: stated.cache_write_per_mtok_usd.unwrap_or(input),
+            cache_write_1h_per_mtok_usd: stated.cache_write_1h_per_mtok_usd,
             output_per_mtok_usd: stated.output_per_mtok_usd,
             reasoning_per_mtok_usd: stated.reasoning_per_mtok_usd,
+            long_prompt: stated.long_prompt,
         }
     }
 }
@@ -48,20 +104,52 @@ impl ModelPricing {
         input_per_mtok_usd: 0.0,
         cached_read_per_mtok_usd: 0.0,
         cache_write_per_mtok_usd: 0.0,
+        cache_write_1h_per_mtok_usd: None,
         output_per_mtok_usd: 0.0,
         reasoning_per_mtok_usd: Some(0.0),
+        long_prompt: None,
     };
 
+    /// Returns the prices of a request whose prompt is `input_tokens` long, cached tokens
+    /// included.
+    pub fn for_prompt(&self, input_tokens: u64) -> Self {
+        let normal = Self {
+            long_prompt: None,
+            ..*self
+        };
+        match self.long_prompt {
+            Some(long) if input_tokens > u64::from(long.above_input_tokens) => Self {
+                input_per_mtok_usd: long.input_per_mtok_usd,
+                cached_read_per_mtok_usd: long.cached_read_per_mtok_usd,
+                cache_write_per_mtok_usd: long.cache_write_per_mtok_usd,
+                cache_write_1h_per_mtok_usd: long.cache_write_1h_per_mtok_usd,
+                output_per_mtok_usd: long.output_per_mtok_usd,
+                ..normal
+            },
+            _ => normal,
+        }
+    }
+
+    /// Returns what one request cost.
     pub fn calculate(&self, usage: &TokenUsage) -> CostBreakdown {
+        self.for_prompt(u64::from(usage.input_tokens)).cost(usage)
+    }
+
+    fn cost(&self, usage: &TokenUsage) -> CostBreakdown {
         let uncached_in = usage.uncached_input_tokens() as f64;
         let cached_read = usage.cached_read_tokens as f64;
-        let cache_write = usage.cache_write_tokens as f64;
+        let cache_write_1h = usage.cache_write_1h_tokens.min(usage.cache_write_tokens) as f64;
+        let cache_write = usage.cache_write_tokens as f64 - cache_write_1h;
         let output = usage.output_tokens as f64;
         let reasoning = usage.reasoning_tokens as f64;
 
         let input_usd = (uncached_in / 1_000_000.0) * self.input_per_mtok_usd;
         let cached_read_usd = (cached_read / 1_000_000.0) * self.cached_read_per_mtok_usd;
-        let cache_write_usd = (cache_write / 1_000_000.0) * self.cache_write_per_mtok_usd;
+        let cache_write_usd = (cache_write / 1_000_000.0) * self.cache_write_per_mtok_usd
+            + (cache_write_1h / 1_000_000.0)
+                * self
+                    .cache_write_1h_per_mtok_usd
+                    .unwrap_or(self.cache_write_per_mtok_usd);
         let output_usd = (output / 1_000_000.0) * self.output_per_mtok_usd;
         let reasoning_rate = self
             .reasoning_per_mtok_usd
@@ -196,9 +284,24 @@ impl PricingRegistry {
         resolved.pricing
     }
 
+    /// Returns what one request cost.
     pub fn calculate(&self, provider_id: &str, model: &str, usage: &TokenUsage) -> CostBreakdown {
         match self.lookup(provider_id, model) {
             Some(pricing) => pricing.calculate(usage),
+            None => CostBreakdown::default(),
+        }
+    }
+
+    /// Returns what several requests cost from the sum of their usage. The sum doesn't say
+    /// which of them had a long prompt, so all count at the normal price.
+    pub fn calculate_sum(
+        &self,
+        provider_id: &str,
+        model: &str,
+        usage: &TokenUsage,
+    ) -> CostBreakdown {
+        match self.lookup(provider_id, model) {
+            Some(pricing) => pricing.for_prompt(0).cost(usage),
             None => CostBreakdown::default(),
         }
     }
@@ -237,7 +340,7 @@ mod tests {
             cached_read_tokens: 800_000,
             cache_write_tokens: 100_000,
             output_tokens: 100_000,
-            reasoning_tokens: 0,
+            ..TokenUsage::default()
         };
         let cost = reg.calculate("anthropic", "claude-sonnet-4-5-20250929", &usage);
         assert!(cost.pricing_known);
@@ -274,7 +377,16 @@ mod tests {
 
         let gpt6 = reg.calculate("openai", "gpt-6-luna", &usage);
         assert!(gpt6.pricing_known);
-        assert_eq!(gpt6.cost_microdollars, 80_500);
+        assert_eq!(gpt6.cost_microdollars, 136_000);
+        let short = TokenUsage {
+            input_tokens: 100_000,
+            cached_read_tokens: 80_000,
+            cache_write_tokens: 10_000,
+            output_tokens: 10_000,
+            ..TokenUsage::default()
+        };
+        let gpt6 = reg.calculate("openai", "gpt-6-luna", &short);
+        assert_eq!(gpt6.cost_microdollars, 8_050);
 
         let gem4 = reg.calculate("gemini", "gemini-4-hydrogen", &usage);
         assert!(gem4.pricing_known);
@@ -291,13 +403,91 @@ mod tests {
             ModelPricing {
                 input_per_mtok_usd: 1.0,
                 cached_read_per_mtok_usd: 0.1,
-                cache_write_per_mtok_usd: 1.0,
                 output_per_mtok_usd: 2.0,
-                reasoning_per_mtok_usd: None,
+                ..ModelPricing::FREE
             },
         );
         let override_cost = reg.calculate("ollama", "deepseek-v4-pro:8b", &usage);
         assert!(override_cost.cost_microdollars > 0);
+    }
+
+    #[test]
+    fn tokens_written_for_an_hour_cost_the_one_hour_price() {
+        let reg = PricingRegistry::with_builtin_defaults();
+        let usage = TokenUsage {
+            input_tokens: 30_000,
+            cache_write_tokens: 30_000,
+            cache_write_1h_tokens: 20_000,
+            ..TokenUsage::default()
+        };
+        let cost = reg.calculate("anthropic", "claude-opus-5-6", &usage);
+        assert_eq!(cost.cost_microdollars, 50_000 + 160_000);
+        let unstated = ModelPricing {
+            cache_write_per_mtok_usd: 5.0,
+            ..ModelPricing::FREE
+        };
+        assert_eq!(unstated.calculate(&usage).cost_microdollars, 150_000);
+
+        let anthropic = ModelCatalog::with_builtin_defaults()
+            .provider("anthropic")
+            .unwrap();
+        for (id, model) in &anthropic.models {
+            let p = model.pricing.unwrap();
+            let twice_the_input = Some(p.input_per_mtok_usd * 2.0);
+            assert_eq!(p.cache_write_1h_per_mtok_usd, twice_the_input, "{id}");
+        }
+    }
+
+    #[test]
+    fn another_input_price_replaces_the_dearer_prices_that_belonged_to_the_old_one() {
+        let pricing = |stated: &str| {
+            let catalog = ModelCatalog::with_builtin_defaults();
+            let layer = format!(
+                r#"{{"providers":{{"anthropic":{{"models":{{"claude-haiku-5-5":{{"pricing":{stated}}}}}}}}}}}"#
+            );
+            catalog.merge_json_str(&layer).unwrap();
+            let info = catalog.resolve_model(Some("anthropic"), "claude-haiku-5-5");
+            info.pricing.unwrap()
+        };
+        let listed = pricing("{}");
+        assert!(listed.long_prompt.is_some());
+        assert_eq!(pricing(r#"{"input": 0.1}"#), listed);
+
+        let own = pricing(r#"{"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}"#);
+        assert_eq!(own.long_prompt, None);
+        assert_eq!(own.cache_write_1h_per_mtok_usd, None);
+        let long =
+            r#"{"input": 0.2, "long_prompt": {"above_input_tokens": 5, "input": 1, "output": 2}}"#;
+        assert_eq!(pricing(long).long_prompt.unwrap().above_input_tokens, 5);
+    }
+
+    #[test]
+    fn a_long_prompt_costs_its_own_price_for_the_whole_request() {
+        let reg = PricingRegistry::with_builtin_defaults();
+        let usage = TokenUsage {
+            input_tokens: 100_000,
+            cached_read_tokens: 60_000,
+            cache_write_tokens: 40_000,
+            output_tokens: 1_000,
+            ..TokenUsage::default()
+        };
+        let cost = |model: &str, usage: &TokenUsage| {
+            reg.calculate("anthropic", model, usage).cost_microdollars
+        };
+        assert_eq!(cost("claude-haiku-5-5", &usage), 600 + 5_000 + 500);
+        let longer = TokenUsage {
+            input_tokens: 110_000,
+            cached_read_tokens: 70_000,
+            ..usage
+        };
+        assert_eq!(cost("claude-haiku-5-5", &longer), 3_500 + 25_000 + 2_500);
+        assert_eq!(
+            cost("claude-opus-5-6", &longer),
+            14_000 + 200_000 + 20_000,
+            "a model with one price keeps it"
+        );
+        let sum = reg.calculate_sum("anthropic", "claude-haiku-5-5", &longer);
+        assert_eq!(sum.cost_microdollars, 700 + 5_000 + 500);
     }
 
     #[test]

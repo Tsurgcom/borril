@@ -60,10 +60,15 @@ pub fn models_dev_update(raw: &str, updated: &str) -> Result<CatalogDocument, Ca
             .models
             .iter()
             .filter_map(|(model, patch)| {
-                let patch = match provider.models.get(model) {
+                let mut patch = match provider.models.get(model) {
                     Some(known) => refreshed(known, patch),
                     None => added(provider, model, patch)?,
                 };
+                if id == "anthropic"
+                    && let Some(pricing) = &mut patch.pricing
+                {
+                    state_one_hour_writes(pricing);
+                }
                 Some((model.clone(), patch))
             })
             .collect();
@@ -83,13 +88,27 @@ pub fn models_dev_update(raw: &str, updated: &str) -> Result<CatalogDocument, Ca
     Ok(update)
 }
 
+/// Adds the price of a one-hour cache write, which models.dev leaves out. Anthropic charges
+/// twice the input price for it on every model.
+fn state_one_hour_writes(pricing: &mut PricingPatch) {
+    pricing.cache_write_1h = pricing.input.map(|input| input * 2.0);
+    if let Some(long) = &mut pricing.long_prompt {
+        long.cache_write_1h = Some(long.input * 2.0);
+    }
+}
+
 fn priced(pricing: &PricingPatch) -> bool {
+    let long = pricing.long_prompt.as_ref();
     let amounts = [
         pricing.input,
         pricing.output,
         pricing.cache_read,
         pricing.cache_write,
         pricing.reasoning,
+        long.map(|p| p.input),
+        long.map(|p| p.output),
+        long.and_then(|p| p.cache_read),
+        long.and_then(|p| p.cache_write),
     ];
     pricing.input.is_some()
         && pricing.output.is_some()
@@ -239,6 +258,10 @@ mod tests {
         let known = after.resolve_model(Some("anthropic"), "claude-opus-5-5");
         assert_eq!(known.pricing.unwrap().output_per_mtok_usd, 35.0);
         assert_eq!(known.pricing.unwrap().cache_write_per_mtok_usd, 5.0);
+        assert_eq!(
+            known.pricing.unwrap().cache_write_1h_per_mtok_usd,
+            Some(14.0)
+        );
         assert_eq!(known.context_window, 2_000_000);
         assert_eq!(known.name, "Claude Opus 5.5");
 
@@ -250,6 +273,27 @@ mod tests {
         assert_eq!(new.api, old.api);
         assert_eq!(new.api_key_env, old.api_key_env);
         assert_eq!(after.providers().len(), before.providers().len());
+    }
+
+    #[test]
+    fn an_update_reads_the_prices_of_long_prompts() {
+        let mut tiered = model("claude-opus-9", 1.0, 5.0);
+        tiered["cost"]["tiers"] = json!([{
+            "input": 2.0, "output": 7.5, "cache_read": 0.2,
+            "tier": {"type": "context", "size": 200_000},
+        }]);
+        let new = updated(&[tiered.clone()]).resolve_model(Some("anthropic"), "claude-opus-9");
+        let long = new.pricing.unwrap().long_prompt.unwrap();
+        assert_eq!(long.above_input_tokens, 200_000);
+        assert_eq!(long.input_per_mtok_usd, 2.0);
+        assert_eq!(long.cached_read_per_mtok_usd, 0.2);
+        assert_eq!(long.cache_write_per_mtok_usd, 2.0);
+        assert_eq!(long.cache_write_1h_per_mtok_usd, Some(4.0));
+        assert_eq!(long.output_per_mtok_usd, 7.5);
+
+        tiered["cost"]["tiers"][0]["input"] = json!(-1.0);
+        let provider = updated(&[tiered]).provider("anthropic").unwrap();
+        assert!(!provider.models.contains_key("claude-opus-9"));
     }
 
     #[test]
