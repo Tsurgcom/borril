@@ -1546,3 +1546,62 @@ async fn a_summary_that_failed_is_billed_with_the_one_that_replaced_it() {
     assert_eq!(summaries, [40, 3_000]);
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn each_attempt_at_a_summary_is_priced_by_its_own_length() {
+    let long = borril_providers::LongPromptPricing {
+        above_input_tokens: 5_000,
+        input_per_mtok_usd: 10.0,
+        cached_read_per_mtok_usd: 10.0,
+        cache_write_per_mtok_usd: 10.0,
+        cache_write_1h_per_mtok_usd: None,
+        output_per_mtok_usd: 10.0,
+    };
+    let overflowed = vec![
+        ProviderEvent::Usage(TokenUsage {
+            input_tokens: 3_000,
+            ..Default::default()
+        }),
+        ProviderEvent::Error(borril_providers::ProviderError::ContextOverflow {
+            detail: "too long".into(),
+            limit_tokens: None,
+        }),
+    ];
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            long_priced_answer(),
+            priced_answer("Yes.", 100),
+            overflowed.clone(),
+            overflowed,
+            priced_answer("The user asks about pendulums.", 4_000),
+        ],
+    ));
+    let rt = capped_runtime(&provider, unattended_spender()).await;
+    let session = rt.session("assistant", "alice");
+    session.run("Explain pendulums").await.unwrap();
+    session.run("Is that all?").await.unwrap();
+    rt.register_pricing(
+        "demo-1",
+        ModelPricing {
+            input_per_mtok_usd: 1.0,
+            long_prompt: Some(long),
+            ..ModelPricing::FREE
+        },
+    );
+    rt.compact(session.instance_id(), None).await.unwrap();
+    let summaries: Vec<i64> = rt
+        .query_traces(&borril_runtime::store::TraceQuery {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .iter()
+        .filter(|t| t.event_type == "compaction_call")
+        .map(|t| t.cost_microdollars)
+        .collect();
+    assert_eq!(summaries.len(), 3, "{summaries:?}");
+    assert_eq!(summaries.iter().sum::<i64>(), 10_000, "{summaries:?}");
+    rt.shutdown().await;
+}

@@ -862,28 +862,60 @@ struct CompactionCall {
     fallback_digest: bool,
 }
 
+/// What one request of a summary used.
+struct SummaryAttempt {
+    usage: TokenUsage,
+    latency_ms: u64,
+}
+
+impl SummaryAttempt {
+    fn since(started: Instant, usage: TokenUsage) -> Self {
+        Self {
+            usage,
+            latency_ms: started.elapsed().as_millis() as u64,
+        }
+    }
+}
+
 impl CompactionBill {
-    fn answered(&mut self, out: &CompactionSummaryOutput, started: Instant) {
+    fn answered(&mut self, out: &CompactionSummaryOutput, attempt: SummaryAttempt) {
         self.calls.push(CompactionCall {
             provider_id: out.provider_id.clone(),
             model: out.model.clone(),
-            usage: out.usage,
-            latency_ms: started.elapsed().as_millis() as u64,
+            usage: attempt.usage,
+            latency_ms: attempt.latency_ms,
             failed: false,
             fallback_digest: out.used_fallback_digest,
         });
     }
 
-    fn failed(&mut self, provider_id: &str, model: &str, usage: TokenUsage, started: Instant) {
-        if usage != TokenUsage::default() {
+    fn failed(&mut self, provider_id: &str, model: &str, attempt: SummaryAttempt) {
+        if attempt.usage != TokenUsage::default() {
             self.calls.push(CompactionCall {
                 provider_id: provider_id.to_string(),
                 model: model.to_string(),
-                usage,
-                latency_ms: started.elapsed().as_millis() as u64,
+                usage: attempt.usage,
+                latency_ms: attempt.latency_ms,
                 failed: true,
                 fallback_digest: false,
             });
+        }
+    }
+
+    /// Bills each request of a transcript summary on its own, because its length decides its
+    /// price. The last one gave the summary that is used.
+    fn transcript(&mut self, out: &CompactionSummaryOutput, mut attempts: Vec<SummaryAttempt>) {
+        let last = attempts.pop().unwrap_or(SummaryAttempt {
+            usage: TokenUsage::default(),
+            latency_ms: 0,
+        });
+        self.all_failed(out, attempts);
+        self.answered(out, last);
+    }
+
+    fn all_failed(&mut self, out: &CompactionSummaryOutput, attempts: Vec<SummaryAttempt>) {
+        for attempt in attempts {
+            self.failed(&out.provider_id, &out.model, attempt);
         }
     }
 }
@@ -921,15 +953,14 @@ pub(crate) async fn run_compaction_pipeline(
         .await;
         match cached {
             Ok(out) => {
-                bill.answered(&out, started);
+                bill.answered(&out, SummaryAttempt::since(started, out.usage));
                 Some(out)
             }
             Err(FailedCachedCompaction { error, usage }) => {
                 bill.failed(
                     pipeline.conversation_provider.id(),
                     &pipeline.conversation_model.model,
-                    usage,
-                    started,
+                    SummaryAttempt::since(started, usage),
                 );
                 if error == CachedCompactionError::Cancelled {
                     return Err(CompactionPipelineError::Cancelled);
@@ -957,8 +988,7 @@ pub(crate) async fn run_compaction_pipeline(
                 (None, Some(manifest)) => Some(manifest.to_string()),
                 (None, None) => None,
             };
-            let started = Instant::now();
-            let out = run_compaction_summary(
+            let (out, attempts) = summarize_transcript(
                 pipeline.transcript_provider,
                 &pipeline.transcript_model,
                 pipeline.transcript_window,
@@ -978,9 +1008,8 @@ pub(crate) async fn run_compaction_pipeline(
                         utility_model = %pipeline.transcript_model.model,
                         "utility model could not summarize; using the conversation model"
                     );
-                    bill.failed(&out.provider_id, &out.model, out.usage, started);
-                    let started = Instant::now();
-                    let out = run_compaction_summary(
+                    bill.all_failed(&out, attempts);
+                    let (out, attempts) = summarize_transcript(
                         provider,
                         &model,
                         window,
@@ -991,11 +1020,11 @@ pub(crate) async fn run_compaction_pipeline(
                         pipeline.cancel.clone(),
                     )
                     .await;
-                    bill.answered(&out, started);
+                    bill.transcript(&out, attempts);
                     out
                 }
                 _ => {
-                    bill.answered(&out, started);
+                    bill.transcript(&out, attempts);
                     out
                 }
             }
@@ -1118,12 +1147,38 @@ pub async fn run_compaction_summary(
     max_output_tokens: Option<u32>,
     cancel: CancellationToken,
 ) -> CompactionSummaryOutput {
+    summarize_transcript(
+        provider,
+        model_ref,
+        context_window,
+        entries_to_summarize,
+        previous_summary,
+        instructions,
+        max_output_tokens,
+        cancel,
+    )
+    .await
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn summarize_transcript(
+    provider: Arc<dyn ModelProvider>,
+    model_ref: &ModelRef,
+    context_window: Option<u32>,
+    entries_to_summarize: &[FrameEntry],
+    previous_summary: Option<&str>,
+    instructions: Option<&str>,
+    max_output_tokens: Option<u32>,
+    cancel: CancellationToken,
+) -> (CompactionSummaryOutput, Vec<SummaryAttempt>) {
     let provider_id = provider.id().to_string();
     let model = model_ref.model.clone();
 
     let mut slice = entries_to_summarize;
     let mut prompt_cap = transcript_prompt_cap(context_window);
     let mut total_usage = TokenUsage::default();
+    let mut attempts = Vec::new();
 
     for attempt in 0..MAX_OVERFLOW_RETRIES {
         if cancel.is_cancelled() {
@@ -1175,6 +1230,7 @@ pub async fn run_compaction_summary(
             max_output_tokens,
             ..Default::default()
         };
+        let started = Instant::now();
         let mut stream = match session
             .stream_with_overrides(request, overrides, cancel.clone())
             .await
@@ -1195,6 +1251,7 @@ pub async fn run_compaction_summary(
         let mut scrubber = FenceScrubber::with_reasoning_tags();
         let collected = collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
         total_usage.accumulate(&collected.usage);
+        attempts.push(SummaryAttempt::since(started, collected.usage));
         let overflowed = matches!(
             collected.error,
             Some(borril_providers::ProviderError::ContextOverflow { .. })
@@ -1211,24 +1268,26 @@ pub async fn run_compaction_summary(
 
         let trimmed = collected.text.trim();
         if !had_error && !trimmed.is_empty() {
-            return CompactionSummaryOutput {
+            let out = CompactionSummaryOutput {
                 summary: trimmed.to_string(),
                 provider_id,
                 model,
                 usage: total_usage,
                 used_fallback_digest: false,
             };
+            return (out, attempts);
         }
         break;
     }
 
-    CompactionSummaryOutput {
+    let out = CompactionSummaryOutput {
         summary: deterministic_fallback_digest(entries_to_summarize, previous_summary),
         provider_id,
         model,
         usage: total_usage,
         used_fallback_digest: true,
-    }
+    };
+    (out, attempts)
 }
 
 pub fn deterministic_fallback_digest(
