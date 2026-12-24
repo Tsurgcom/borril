@@ -68,10 +68,24 @@ fn partial_line_limit(len: usize) -> usize {
     (len / 8).clamp(64, MAX_PARTIAL_LINE)
 }
 
+fn repeat_marker(bytes: &[u8]) -> usize {
+    let line = &bytes[..after_newline(bytes, 0)];
+    let repeats = line.strip_prefix(b"[repeated ").and_then(|rest| {
+        rest.strip_suffix(b" more times]\n")
+            .or_else(|| rest.strip_suffix(b" more time]\n"))
+    });
+    match repeats {
+        Some(n) if !n.is_empty() && n.iter().all(u8::is_ascii_digit) => line.len(),
+        _ => 0,
+    }
+}
+
 pub(crate) fn clean_start(bytes: &[u8]) -> usize {
     let limit = partial_line_limit(bytes.len());
     match bytes.iter().position(|b| *b == b'\n') {
-        Some(at) if at < limit || bytes.len() - at > limit => at + 1,
+        Some(at) if at < limit || bytes.len() - at > limit => {
+            at + 1 + repeat_marker(&bytes[at + 1..])
+        }
         None if bytes.len() <= limit => bytes.len(),
         _ => after_partial_token(bytes),
     }
@@ -93,7 +107,7 @@ pub(crate) fn tail(text: &str, max: usize) -> String {
     let cut = text.len() - max;
     let kept = &text.as_bytes()[cut..];
     let start = match clean_start(kept) {
-        start if start < kept.len() => cut + start,
+        start if start < kept.len() || kept.contains(&b'\n') => cut + start,
         _ => cut + after_partial_token(kept),
     };
     format!("[{} earlier bytes not shown]\n{}", start, &text[start..])
@@ -753,6 +767,36 @@ mod tests {
             assert!(text.starts_with("word word"), "{max}: {text}");
             assert!(text.ends_with("word word "), "{max}: {text}");
             assert!(text.len() > max * 9 / 10, "{max}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_repeat_marker_never_stands_without_its_line() {
+        let before: String = (0..100)
+            .map(|i| format!("before {i:04} filler text\n"))
+            .collect();
+        let repeated = "connection refused, retrying\n".repeat(500);
+        for pad in 0..80 {
+            let input = format!("{before}{repeated}{}\n", "y ".repeat(320 + pad / 2));
+            let input = format!("{input}{}", "z".repeat(pad % 2));
+            for shown in [
+                collect_output(input.as_bytes(), 1024, &[], |_| {}).0,
+                tail(&collapse_repeats(&input), 717),
+            ] {
+                let marker = shown.find("[repeated 499 more times]\n");
+                let line = shown.find("connection refused, retrying\n");
+                assert!(marker.is_none() || line.is_some(), "{pad}: {shown}");
+            }
+        }
+        for max in 1..60 {
+            let shown = tail("connection refused\n[repeated 5 more times]\n", max);
+            let kept = shown
+                .split_once("not shown]\n")
+                .map_or("", |(_, kept)| kept);
+            assert!(
+                !kept.contains("times]") || kept.contains("refused"),
+                "{shown}"
+            );
         }
     }
 

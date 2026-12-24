@@ -82,7 +82,7 @@ An escape sequence with no end stops at the next newline, or after 4096 bytes. C
 
 Cut output starts and ends on a line boundary, unless that would drop more than an eighth of the kept head or tail (at most 4096 bytes) and leave less than that. Then the cut falls between two tokens of the line.
 
-A line repeated in a row is kept once, followed by `[repeated N more times]`, when that is shorter, before the head and tail are cut. Lines of 40 or more base64 characters are never collapsed, because the masker finds a private key whose `BEGIN` line was cut off by the unbroken run of such lines before its `END`. A background command keeps its last 1 MiB of masked, uncollapsed output, and `bash_output` collapses repeats in what it returns, so there a loop can still push older lines out of the buffer.
+A line repeated in a row is kept once, followed by `[repeated N more times]`, when that is shorter, before the head and tail are cut. When the cut drops the line, it drops the marker too. Lines of 40 or more base64 characters are never collapsed, because the masker finds a private key whose `BEGIN` line was cut off by the unbroken run of such lines before its `END`. A background command keeps its last 1 MiB of masked, uncollapsed output, and `bash_output` collapses repeats in what it returns, so there a loop can still push older lines out of the buffer.
 
 `glob` sorts every match before it cuts to 1000, and `grep` names the text files it skips for being over 16 MiB. In `content` mode `max_per_file` caps the matching lines of each file, and `capped_files` names the files with more, apart from `truncated`, which still means that the result limit was reached.
 
