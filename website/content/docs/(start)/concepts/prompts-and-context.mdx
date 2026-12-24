@@ -180,6 +180,8 @@ Compaction runs in two stages, keeping every pruned tool observation recoverable
 - Superseded file and directory reads are pruned first, followed by older large outputs. Loaded skills and the recent verbatim tail are never touched.
 - Every pruned output is saved verbatim as a durable multiline artifact (`art_bk_...`) and replaced in context by a compact stub with its `artifact_id`.
 - Stage 1 never runs while the context is small, preserving prompt-cache prefix hits on normal turns.
+- Results with images or files stay whole, because `read_artifact` returns only text.
+- An agent without `read_artifact` can't read the results back, so it goes straight to Stage 2. Its old results are shortened to a preview only when no summary could keep a running turn within the model's window.
 
 **Stage 2: rolling summary.** When Stage 1 can't reclaim enough room, Borril summarizes older history into a structured handoff:
 

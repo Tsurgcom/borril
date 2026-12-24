@@ -2,10 +2,8 @@
 
 use borril_kernel::{Recovery, ToolSpec};
 
-pub use borril_kernel::{CALL_TOOL_NAME, SEARCH_TOOLS_NAME};
+pub use borril_kernel::{CALL_TOOL_NAME, READ_ARTIFACT_TOOL, SEARCH_TOOLS_NAME};
 
-/// Name of the built-in tool that reads a spilled artifact back from the store.
-pub const READ_ARTIFACT_TOOL: &str = "read_artifact";
 /// Name of the built-in tool that searches an instance's Vault memory.
 pub const RECALL_VAULT_TOOL: &str = "recall_vault";
 /// Name of the built-in tool that loads an on-demand skill.

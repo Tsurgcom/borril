@@ -121,6 +121,17 @@ fn new_instance(budget_steps: usize, is_child: bool) -> InstanceState {
     state
 }
 
+fn read_artifact_spec() -> ToolSpec {
+    ToolSpec {
+        name: borril_kernel::READ_ARTIFACT_TOOL.into(),
+        description: "Read a stored tool result".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    }
+}
+
 fn allow_every_tool(state: &mut InstanceState) {
     state.permissions.tools = state
         .template
@@ -7272,6 +7283,7 @@ fn dialog_validation_caps_what_the_model_writes() {
 #[test]
 fn invariant_20_stage1_mechanical_pruning_avoids_llm_summary_and_preserves_recent_tail() {
     let mut tpl = (*sample_template()).clone();
+    tpl.tools.push(read_artifact_spec());
     tpl.tools.push(ToolSpec {
         name: "read".into(),
         description: "Read a file".into(),
@@ -7962,6 +7974,7 @@ fn a_refused_message_fails_its_turn_without_a_model_call_or_a_history_entry() {
 #[test]
 fn invariant_21_stage1_pruning_failure_and_overflow_escalate_to_stage2_compaction() {
     let mut tpl = (*sample_template()).clone();
+    tpl.tools.push(read_artifact_spec());
     tpl.budget_policy = BudgetPolicy {
         max_context_tokens: 8_000,
         compact_reserve_tokens: 1_500,
@@ -9234,9 +9247,10 @@ fn invariant_15f_a_turn_with_every_result_stored_resumes_with_a_model_call() {
 
 fn instance_with_old_tool_results(budget: impl FnOnce(&mut BudgetPolicy)) -> InstanceState {
     let (mut s, overhead) = idle_compaction_instance(false, None);
-    let policy = &mut Arc::make_mut(&mut s.template).budget_policy;
-    policy.max_context_tokens = overhead + 20_000;
-    budget(policy);
+    let template = Arc::make_mut(&mut s.template);
+    template.tools.push(read_artifact_spec());
+    template.budget_policy.max_context_tokens = overhead + 20_000;
+    budget(&mut template.budget_policy);
     for n in 0..4 {
         let call_id = format!("old{n}");
         s.frame.push(
@@ -9484,4 +9498,144 @@ fn the_context_estimate_counts_hidden_reasoning_that_is_sent_again() {
         (first + 50..first + 200).contains(&next),
         "reasoning that isn't sent again takes no room: {first} {next}"
     );
+}
+
+fn without_read_artifact(mut s: InstanceState) -> InstanceState {
+    Arc::make_mut(&mut s.template)
+        .tools
+        .retain(|t| t.name != borril_kernel::READ_ARTIFACT_TOOL);
+    s
+}
+
+#[test]
+fn between_turns_an_agent_that_cannot_read_results_back_gets_a_summary() {
+    let mut s = without_read_artifact(instance_with_old_tool_results(|b| {
+        b.compact_ahead_percent = 40;
+    }));
+    let e = complete_turn(&mut s, "t1", "short");
+    assert_eq!(summary_reason(&e), Some(CompactionReason::Background));
+
+    let mut s = without_read_artifact(instance_with_old_tool_results(|b| {
+        b.idle_compaction_min_tokens = Some(b.max_context_tokens - 14_000);
+    }));
+    complete_turn(&mut s, "t1", "short");
+    let e = idle_compaction_due(&mut s, false);
+    assert_eq!(summary_reason(&e), Some(CompactionReason::Idle));
+
+    let mut s = without_read_artifact(instance_with_old_tool_results(|_| {}));
+    complete_turn(&mut s, "t1", "short");
+    let e = compact_requested(&mut s, None);
+    assert_eq!(summary_reason(&e), Some(CompactionReason::Manual));
+}
+
+fn instance_with_one_large_batch(budget: impl FnOnce(&mut BudgetPolicy)) -> InstanceState {
+    let (mut s, overhead) = idle_compaction_instance(false, None);
+    let template = Arc::make_mut(&mut s.template);
+    template.budget_policy.max_context_tokens = overhead + 10_000;
+    template.budget_policy.compact_keep_recent_tokens = 3_000;
+    budget(&mut template.budget_policy);
+    let ids: Vec<String> = (0..4).map(|n| format!("old{n}")).collect();
+    s.frame.push(
+        "t0",
+        FrameEntryKind::AssistantToolCalls {
+            text: None,
+            reasoning_blocks: vec![],
+            calls: ids
+                .iter()
+                .map(|id| PendingToolCall::new(id.clone(), "lookup", json!({"q": id})))
+                .collect(),
+        },
+        EntryMetadata::default(),
+    );
+    for id in ids {
+        s.frame.push(
+            "t0",
+            FrameEntryKind::ToolResult(ToolCallResult::new(
+                id,
+                "lookup",
+                json!({"content": "x".repeat(14_000)}),
+                false,
+                TrustLevel::Trusted,
+                None,
+            )),
+            EntryMetadata::default(),
+        );
+    }
+    s
+}
+
+#[test]
+fn inside_a_turn_an_agent_that_cannot_read_results_back_is_pruned_only_as_a_last_resort() {
+    let start = |s: &mut InstanceState| step(s, pop(sample_envelope("t1", "ask")));
+
+    let mut s = instance_with_old_tool_results(|b| b.max_context_tokens -= 10_000);
+    assert!(pruning(&start(&mut s)).is_some());
+    let mut s = without_read_artifact(instance_with_old_tool_results(|b| {
+        b.max_context_tokens -= 10_000;
+    }));
+    assert_eq!(
+        summary_reason(&start(&mut s)),
+        Some(CompactionReason::Threshold)
+    );
+
+    let mut s = instance_with_one_large_batch(|_| {});
+    let (reason, ..) = pruning(&start(&mut s)).expect("no summary can cover the batch");
+    assert_eq!(reason, CompactionReason::Threshold);
+
+    let mut s = instance_with_one_large_batch(|b| {
+        b.compact_at_tokens = Some(b.max_context_tokens - 5_000);
+        b.max_context_tokens += 40_000;
+    });
+    let e = start(&mut s);
+    assert_eq!(pruning(&e), None, "the window has room left");
+    first_call_model_id(&e);
+}
+
+#[test]
+fn after_an_overflow_an_agent_that_cannot_read_results_back_is_summarized_first() {
+    let overflow = |s: &mut InstanceState| {
+        let e = step(s, pop(sample_envelope("t1", "ask")));
+        step(
+            s,
+            KernelEvent::ModelFailed {
+                request_id: first_call_model_id(&e),
+                error: ModelError::ContextOverflow {
+                    detail: "too many tokens".into(),
+                },
+                now_ms: 1_000,
+            },
+        )
+    };
+    let mut s = without_read_artifact(instance_with_old_tool_results(|_| {}));
+    assert_eq!(
+        summary_reason(&overflow(&mut s)),
+        Some(CompactionReason::Overflow)
+    );
+
+    let mut s = instance_with_one_large_batch(|b| b.max_context_tokens += 40_000);
+    let (reason, ..) = pruning(&overflow(&mut s)).expect("no summary can cover the batch");
+    assert_eq!(reason, CompactionReason::Overflow);
+}
+
+#[test]
+fn a_result_with_attachments_is_never_pruned() {
+    let mut s = instance_with_old_tool_results(|_| {});
+    complete_turn(&mut s, "t1", "short");
+    let (_, targets, _) = pruning(&compact_requested(&mut s, None)).unwrap();
+    let with_image = targets[0];
+
+    let mut s = instance_with_old_tool_results(|_| {});
+    let mut entries = s.frame.entries().to_vec();
+    let entry = entries.iter_mut().find(|e| e.seq == with_image).unwrap();
+    let FrameEntryKind::ToolResult(result) = &mut entry.kind else {
+        panic!("a pruned entry is a tool result: {entry:?}");
+    };
+    result.attachments = vec![ContentPart::Image {
+        media_type: "image/png".into(),
+        data_or_url: "aGk=".into(),
+    }];
+    s.frame = borril_kernel::FrameLog::from_persisted(entries);
+    complete_turn(&mut s, "t1", "short");
+    let (_, targets, _) = pruning(&compact_requested(&mut s, None)).unwrap();
+    assert!(!targets.contains(&with_image), "{targets:?}");
 }

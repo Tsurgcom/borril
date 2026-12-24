@@ -559,3 +559,89 @@ fn deterministic_fallback_digest_emits_structured_sections_and_bookmarks() {
     assert!(digest.contains("old_string not found"), "{digest}");
     assert!(digest.contains("## Recent Activity"), "{digest}");
 }
+
+fn chunk_agent(max_context_tokens: u32, keep_recent_tokens: u32) -> AgentDef {
+    AgentDef::new("coder")
+        .model("mock/demo")
+        .with_tool(tool_fn("fetch_chunk", fetch_chunk))
+        .budget_policy(BudgetPolicy {
+            max_context_tokens,
+            compact_reserve_tokens: 1_500,
+            compact_keep_recent_tokens: keep_recent_tokens,
+            ..BudgetPolicy::default()
+        })
+}
+
+#[tokio::test]
+async fn a_requested_compaction_summarizes_for_an_agent_without_read_artifact() {
+    let fetch = |id: &str, marker: &str| {
+        tool_call_events(id, "fetch_chunk", json!({"name": id, "marker": marker}))
+    };
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            fetch("c1", "ALPHA_41"),
+            fetch("c2", "BETA_42"),
+            text_events("Fetched."),
+            text_events("<summary>c1 holds ALPHA_41</summary>"),
+            text_events("ALPHA_41."),
+        ],
+    ));
+    let rt = RuntimeBuilder::new()
+        .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+        .provider(provider.clone())
+        .agent(chunk_agent(200_000, 1))
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("coder", "u1");
+    session.run("Fetch two chunks").await.unwrap();
+    let report = session.compact(None).await.unwrap();
+    assert_eq!(report.status, CompactionStatus::Compacted, "{report:?}");
+    session.run("What did c1 find?").await.unwrap();
+    let requests = provider.seen_requests();
+    assert_eq!(requests.len(), 5, "a model wrote the summary");
+    let last = serde_json::to_string(&requests[4]).unwrap();
+    assert!(last.contains("c1 holds ALPHA_41"), "{last}");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stub_names_no_tool_that_the_agent_does_not_have() {
+    let mut batch: Vec<ProviderEvent> = (0..4)
+        .map(|index| ProviderEvent::ToolCallReady {
+            index,
+            call_id: format!("c{index}"),
+            name: "fetch_chunk".into(),
+            args: json!({"name": format!("chunk_{index}")}),
+        })
+        .collect();
+    batch.push(ProviderEvent::Completed {
+        stop_reason: StopReason::ToolUse,
+        usage: TokenUsage::default(),
+    });
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![batch, text_events("Done.")],
+    ));
+    let rt = RuntimeBuilder::new()
+        .store(Arc::new(SqliteStore::open_in_memory().unwrap()))
+        .provider(provider.clone())
+        .agent(chunk_agent(12_000, 900))
+        .build()
+        .await
+        .unwrap();
+    let result = rt
+        .session("coder", "u1")
+        .run("Fetch four chunks")
+        .await
+        .unwrap();
+    assert_eq!(result.text, "Done.");
+    let requests = provider.seen_requests();
+    assert_eq!(requests.len(), 2, "no summary could cover the batch");
+    let stub = find_tool_result(&requests[1], "c0").unwrap();
+    assert_eq!(stub["compacted_observation"], true, "{stub}");
+    let messages = serde_json::to_string(&requests[1].layer3_messages).unwrap();
+    assert!(!messages.contains("read_artifact"), "{stub}");
+    rt.shutdown().await;
+}

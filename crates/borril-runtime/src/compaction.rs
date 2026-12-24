@@ -114,6 +114,7 @@ pub(crate) async fn bookmark_pruned_candidates(
     store: &dyn BorrilStore,
     instance_id: &InstanceId,
     candidates: &[PruneCandidate],
+    can_read_back: bool,
     now_ms: u64,
 ) -> Vec<ContextEditReplacement> {
     let mut edits = Vec::with_capacity(candidates.len());
@@ -158,8 +159,12 @@ pub(crate) async fn bookmark_pruned_candidates(
             "reason": reason_str,
             "original_bytes": cand.original_bytes,
             "head_preview": preview_for_stub(&cand.content),
-            "read_hint": format!("read_artifact(artifact_id=\"{artifact_id}\", query=\"...\")"),
         });
+        if can_read_back {
+            stub["read_hint"] = json!(format!(
+                "read_artifact(artifact_id=\"{artifact_id}\", query=\"...\")"
+            ));
+        }
         if let Some(target) = &cand.target {
             stub["target"] = json!(target);
         }

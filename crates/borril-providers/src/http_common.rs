@@ -1108,9 +1108,14 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
         if let Some(target) = map.get("target").and_then(Value::as_str) {
             line.push_str(&format!(" target={target}"));
         }
-        line.push_str(&format!(
-            " status={status} reason={reason} bytes={bytes} | load verbatim: read_artifact(artifact_id=\"{artifact_id}\")]"
-        ));
+        line.push_str(&format!(" status={status} reason={reason} bytes={bytes}"));
+        if map.contains_key("read_hint") {
+            line.push_str(&format!(
+                " | load verbatim: read_artifact(artifact_id=\"{artifact_id}\")]"
+            ));
+        } else {
+            line.push_str(" | the rest was removed to save space]");
+        }
         if let Some(preview) = map
             .get("head_preview")
             .and_then(Value::as_str)
@@ -2532,18 +2537,24 @@ mod tests {
             "src/a.rs:12:let x = 1;\nsrc/b.rs:44:let y = 2;"
         );
 
-        let stub_val = serde_json::json!({
+        let mut stub_val = serde_json::json!({
             "compacted_observation": true,
             "tool": "read",
             "target": "src/lib.rs",
             "status": "ok",
             "reason": "superseded",
             "original_bytes": 8192,
-            "artifact_id": "art-123"
+            "artifact_id": "art-123",
+            "read_hint": "read_artifact(artifact_id=\"art-123\", query=\"...\")"
         });
         let stub_rendered = format_value_text(&stub_val);
         assert!(stub_rendered.contains("[compacted observation: tool=read target=src/lib.rs"));
         assert!(stub_rendered.contains("read_artifact(artifact_id=\"art-123\")"));
+
+        stub_val.as_object_mut().unwrap().remove("read_hint");
+        let unreadable = format_value_text(&stub_val);
+        assert!(!unreadable.contains("read_artifact"), "{unreadable}");
+        assert!(unreadable.contains("the rest was removed"), "{unreadable}");
 
         let injected = serde_json::json!({
             "path": "evil.txt",

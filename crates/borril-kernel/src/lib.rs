@@ -78,7 +78,8 @@ pub use time::{
     render_message_stamp,
 };
 pub use tool_call::{
-    CALL_TOOL_NAME, ResolvedToolCall, SEARCH_TOOLS_NAME, closest_name, edit_distance,
+    CALL_TOOL_NAME, READ_ARTIFACT_TOOL, ResolvedToolCall, SEARCH_TOOLS_NAME, closest_name,
+    edit_distance,
 };
 pub use types::{
     BudgetPolicy, CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContentPart,

@@ -214,7 +214,17 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
     let mut head_moves = [0usize; 3];
     for seed in 1..=300u64 {
         let mut rng = SplitMix64::new(seed);
-        let tpl = if seed % 2 == 0 { &timed } else { &untimed };
+        let mut tpl = if seed % 2 == 0 { &timed } else { &untimed }.clone();
+        if seed % 4 < 2 {
+            Arc::make_mut(&mut tpl).tools.push(ToolSpec {
+                name: borril_kernel::READ_ARTIFACT_TOOL.into(),
+                description: "Read a stored result".into(),
+                params_schema: json!({"type": "object"}),
+                concurrency: ConcurrencyClass::ReadOnlyParallel,
+                trust: TrustLevel::Trusted,
+                deferred: false,
+            });
+        }
         let budget_ms = tpl.time.turn_budget.map(|b| b.as_millis() as u64);
         let mut state = InstanceState::new(
             InstanceId::new("fuzz_tutor", format!("u_{seed}")),

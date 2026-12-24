@@ -35,7 +35,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Rust: `ProviderCapabilities` has a new field, `extended_cache_ttl_secs`, for how long a provider keeps a prompt when asked for its longer cache lifetime. Code that builds the struct field by field needs it.
 - Rust: `TurnFinished` in `AgentEvent` and `HostEvent` has a new field, `cost`, and `BorrilStore::commit_turn_fenced` takes the cost to store with it.
 - Rust: the OpenAI Responses adapter no longer sends `prompt_cache_retention: "24h"` when a host asks for `CacheRetention::Extended`. GPT-5.6 and later replaced that parameter. For an older model, set it in `extra_body`.
-- Compaction between turns first replaces old tool results with stubs that `read_artifact` can expand, as compaction inside a turn already did, and asks a model for a summary only when that doesn't free enough. This covers background and idle compaction, and a request to compact without instructions.
+- Compaction between turns first replaces old tool results with stubs that `read_artifact` can expand, as compaction inside a turn already did, and asks a model for a summary only when that doesn't free enough. This covers background and idle compaction, and a request to compact without instructions, for agents that have `read_artifact`. Other agents get a summary.
 - Rust: `TokenUsage` has the new field `cache_write_1h_tokens`, `ModelPricing` has `cache_write_1h_per_mtok_usd` and `long_prompt`, and `PricingPatch` has `long_prompt`. A store you wrote yourself fills in `HydratedInstance::last_model_call`, which replaces `last_active_at_ms`. `run_cached_compaction` returns what a failed attempt used beside its error.
 
 ### Fixed
@@ -101,6 +101,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - The `cost` of a finished turn is what its calls cost, each priced on its own: long prompts, cache writes, calls to a fallback model, subagents, the permission judge, web searches and compaction. It used to be an estimate from the turn's summed tokens at the main model's normal price, up to five times too low. The SDKs, `borril run --json` and Rust's `TurnResult` report the same figure, also for a turn that waited for an approval.
 - Tokens that OpenAI models write to the prompt cache are counted and priced as cache writes instead of plain input.
 - A background or idle summary stops when the tool results it would remove can't be stored. They used to disappear from the context with no way to read them again.
+- Compaction inside a turn writes a summary for an agent without `read_artifact`, which can't read old tool results back. It shortens them to previews only when no summary could make room, and the previews no longer mention the tool.
+- Compaction never replaces a tool result that has images or files with a stub, because `read_artifact` returns only text.
 
 ## [0.4.1] - 2026-12-24
 

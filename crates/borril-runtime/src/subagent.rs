@@ -2686,6 +2686,7 @@ impl ChildLoop {
                         self.rt.store.as_ref(),
                         &self.instance_id,
                         &candidates,
+                        state.template.reads_artifacts(),
                         now_epoch_ms(),
                     )
                     .await;

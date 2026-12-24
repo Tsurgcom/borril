@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 pub const CALL_TOOL_NAME: &str = "call_tool";
 pub const SEARCH_TOOLS_NAME: &str = "search_tools";
+/// Name of the built-in tool that reads a stored tool result back.
+pub const READ_ARTIFACT_TOOL: &str = "read_artifact";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedToolCall<'a> {
@@ -19,6 +21,11 @@ impl ResolvedToolCall<'_> {
 }
 
 impl TemplateSpec {
+    /// Whether the agent can read back a tool result that compaction took out of its context.
+    pub fn reads_artifacts(&self) -> bool {
+        self.tool(READ_ARTIFACT_TOOL).is_some()
+    }
+
     pub fn has_tool_bridge(&self) -> bool {
         self.tools.iter().any(|t| t.deferred)
     }

@@ -791,6 +791,9 @@ fn prune_between_turns(
     pruning: PruningBetweenTurns,
     compact_above: u32,
 ) -> Option<Vec<Effect>> {
+    if !state.template.reads_artifacts() {
+        return None;
+    }
     let window = state.context_window_for(pruning.use_fallback);
     let candidates = select_mechanical_pruning(
         &state.frame,
@@ -803,6 +806,12 @@ fn prune_between_turns(
     let effects = begin_pruning(state, pruning.reason, candidates, pruning.estimated_before);
     state.pruning_between_turns = Some(pruning);
     Some(effects)
+}
+
+fn cut_tokens(cut: Option<&(u64, Vec<FrameEntry>)>) -> u32 {
+    cut.map_or(0, |(_, slice)| {
+        slice.iter().map(estimate_entry_tokens).sum()
+    })
 }
 
 /// The compaction threshold at which Stage 1 is enough only if it frees half of the context.
@@ -1903,14 +1912,25 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
                 return effects;
             }
             None => {
-                if let Some(candidates) = select_mechanical_pruning(
-                    &state.frame,
-                    state.checkpoint_seq,
-                    budget.keep_recent_tokens(state.context_window_for(using_fallback)),
-                    estimated_tokens,
-                    threshold,
-                    false,
-                ) {
+                let window = state.context_window_for(using_fallback);
+                let keep_recent = budget.keep_recent_tokens(window);
+                let cut = select_compaction_cut(&state.frame, state.checkpoint_seq, keep_recent);
+                let window_limit = budget
+                    .effective_context_window(window)
+                    .saturating_sub(budget.compact_reserve_tokens);
+                let left_by_summary = estimated_tokens.saturating_sub(cut_tokens(cut.as_ref()));
+                let may_prune = state.template.reads_artifacts()
+                    || (estimated_tokens > window_limit && left_by_summary > window_limit);
+                if may_prune
+                    && let Some(candidates) = select_mechanical_pruning(
+                        &state.frame,
+                        state.checkpoint_seq,
+                        keep_recent,
+                        estimated_tokens,
+                        threshold,
+                        false,
+                    )
+                {
                     effects.extend(begin_pruning(
                         state,
                         CompactionReason::Threshold,
@@ -1919,11 +1939,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
                     ));
                     return effects;
                 }
-                if let Some((cut_seq, slice)) = select_compaction_cut(
-                    &state.frame,
-                    state.checkpoint_seq,
-                    budget.keep_recent_tokens(state.context_window_for(using_fallback)),
-                ) {
+                if let Some((cut_seq, slice)) = cut {
                     effects.extend(begin_compaction(
                         state,
                         CompactionReason::Threshold,
@@ -4636,15 +4652,27 @@ fn handle_model_failed(
                         )
                     })
                     .unwrap_or_else(|| (String::new(), true, true, false));
-            if budget.compaction_enabled && !already_overflow_compacted {
+            if budget.compaction_enabled {
                 let estimated_before = estimate_current_tokens(state, &port_id);
-                let threshold =
-                    budget.effective_compaction_threshold(state.context_window_for(using_fallback));
-                if !already_overflow_pruned
+                let window = state.context_window_for(using_fallback);
+                let threshold = budget.effective_compaction_threshold(window);
+                let keep_recent = budget.keep_recent_tokens(window);
+                let cut = if already_overflow_compacted {
+                    None
+                } else {
+                    select_compaction_cut(&state.frame, state.checkpoint_seq, keep_recent)
+                };
+                let may_prune = if state.template.reads_artifacts() {
+                    !already_overflow_compacted
+                } else {
+                    already_overflow_compacted || cut_tokens(cut.as_ref()) < estimated_before / 4
+                };
+                if may_prune
+                    && !already_overflow_pruned
                     && let Some(candidates) = select_mechanical_pruning(
                         &state.frame,
                         state.checkpoint_seq,
-                        budget.keep_recent_tokens(state.context_window_for(using_fallback)),
+                        keep_recent,
                         estimated_before,
                         threshold,
                         true,
@@ -4662,11 +4690,7 @@ fn handle_model_failed(
                     ));
                     return effects;
                 }
-                if let Some((cut_seq, slice)) = select_compaction_cut(
-                    &state.frame,
-                    state.checkpoint_seq,
-                    budget.keep_recent_tokens(state.context_window_for(using_fallback)),
-                ) {
+                if let Some((cut_seq, slice)) = cut {
                     let mut effects = Vec::new();
                     if state.background_compaction.take().is_some() {
                         effects.push(Effect::CancelBackgroundCompaction);

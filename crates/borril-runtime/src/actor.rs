@@ -3241,6 +3241,7 @@ impl<'a> ActorDriver<'a> {
                     self.handles.store.as_ref(),
                     &state.id,
                     &candidates,
+                    state.template.reads_artifacts(),
                     now_epoch_ms(),
                 )
                 .await;

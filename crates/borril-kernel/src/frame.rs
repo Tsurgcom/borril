@@ -1147,11 +1147,12 @@ pub fn select_mechanical_pruning(
             || res.tool_name == "load_skill"
             || is_already_stubbed(&res.content)
             || referenced.contains(res.call_id.as_str())
+            || !res.attachments.is_empty()
         {
             continue;
         }
         let raw_bytes = json_byte_len(&res.content);
-        if raw_bytes < PRUNE_MIN_BYTES && res.attachments.is_empty() {
+        if raw_bytes < PRUNE_MIN_BYTES {
             continue;
         }
         let est_tokens = estimate_entry_tokens(entry);

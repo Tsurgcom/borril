@@ -128,7 +128,7 @@ Compaction runs in two stages. Stage 1 reclaims bulky tool outputs cheaply, befo
 
 Stage 1 runs before every summary: when a model call would cross the compaction threshold, on a first `ContextOverflow`, and before a background, idle or requested summary. A request with instructions goes straight to Stage 2. Nothing is pruned before one of these, so normal turns keep their prompt-cache hits.
 
-`select_mechanical_pruning` (`borril-kernel/src/frame.rs`) inspects tool results strictly before the `compact_keep_recent_tokens` verbatim tail. It never touches `load_skill` results or entries already stubbed. It ranks candidates:
+`select_mechanical_pruning` (`borril-kernel/src/frame.rs`) inspects tool results strictly before the `compact_keep_recent_tokens` verbatim tail. It never touches `load_skill` results, results with attachments or entries already stubbed. It ranks candidates:
 
 1. Superseded `read`, `list` and `glob` results.
 2. Older large observations, of 1024 bytes or more.
@@ -143,6 +143,13 @@ It selects candidates only when pruning frees enough budget to avoid thrashing:
 | A requested summary | At most half of the context |
 
 After an overflow, pruning has to free at least a quarter of the context.
+
+An agent whose template lacks `read_artifact` can't read a pruned result back, so Stage 2 goes first for it. Between turns, nothing is pruned. Inside a turn, Stage 1 is the last resort:
+
+- At the threshold, it runs when the context is larger than the window minus `compact_reserve_tokens`, and would be even without the entries a summary could replace.
+- After an overflow, it runs when a summary could replace less than a quarter of the context, or was already written.
+
+The stubs of such an agent have no `read_hint`, and the providers don't mention the tool when they render one.
 
 ```mermaid
 sequenceDiagram
