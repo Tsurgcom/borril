@@ -333,10 +333,12 @@ class TestToolDescriptions(unittest.TestCase):
         found = paint.validate_and_coerce({"color": "red", "coats": 2})
         self.assertIs(found["color"], Color.RED)
         self.assertEqual(found["coats"], 2)
+        coats = paint.validate_and_coerce({"color": "red", "coats": 1.0})["coats"]
+        self.assertIs(type(coats), int)
         for args, message in (
             ({"color": "blue"}, r"'color' must be one of \['red'\], got 'blue'"),
             ({"color": "red", "coats": True}, r"one of \[1, 2\], got True"),
-            ({"color": "red", "coats": 1.0}, r"one of \[1, 2\], got 1.0"),
+            ({"color": "red", "coats": 1.5}, r"one of \[1, 2\], got 1.5"),
         ):
             with self.assertRaisesRegex(ToolArgumentError, message):
                 paint.validate_and_coerce(args)

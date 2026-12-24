@@ -58,7 +58,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - `upsert_template` and `register_template` (`upsertTemplate` and `registerTemplate`) register a tool given as an object when another one holds its name. The new tool was ignored without an error and the old one kept running. If an agent on the client has a different tool of that name, the call is an error. A template added before connecting registers the tools it is given as objects too, instead of being rejected.
 - A request that waits for a lost connection to come back fails at its own timeout, with `BorrilConnectionLost` and a message that it was not sent. It waited for as long as the reconnect took and then claimed to have had no reply.
 - Python: two agents on one client may both use the same bound method, such as `db.lookup`, as a tool. The second agent was refused.
-- Python: a tool parameter typed as a `Literal` of `Enum` members, such as `Literal[Color.RED]`, works: the model sees the values and the tool gets the member. `Literal[1]` no longer accepts `true` or `1.0`.
+- Python: a tool parameter typed as a `Literal` of `Enum` members, such as `Literal[Color.RED]`, works: the model sees the values and the tool gets the member. `Literal[1]` no longer accepts `true`.
 - Python: requests held back by the daemon's limit on requests in flight are sent after a reconnect, as in TypeScript. They failed with "BorrilClient is not connected".
 
 ## [0.4.1] - 2026-12-24

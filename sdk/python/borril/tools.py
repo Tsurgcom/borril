@@ -546,7 +546,8 @@ def _validate_value(
     if origin is Literal:
         for member in get_args(ann):
             allowed = _literal_value(member)
-            if member is value or (type(allowed) is type(value) and allowed == value):
+            same_kind = isinstance(allowed, bool) == isinstance(value, bool)
+            if member is value or (same_kind and allowed == value):
                 return member
         choices = [_literal_value(member) for member in get_args(ann)]
         raise ToolArgumentError(
