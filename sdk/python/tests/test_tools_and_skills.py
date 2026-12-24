@@ -318,6 +318,29 @@ class TestToolDescriptions(unittest.TestCase):
         with self.assertRaisesRegex(ToolArgumentError, "did not match"):
             find.validate_and_coerce({"y": 1.5, "query": {"key": 1}, "tags": {}})
 
+    def test_a_literal_takes_its_exact_values_and_enum_members(self) -> None:
+        class Color(Enum):
+            RED = "red"
+            BLUE = "blue"
+
+        @tool
+        def paint(color: Literal[Color.RED], coats: Literal[1, 2] = 1) -> str:
+            """Paint."""
+            return ""
+
+        properties = json.loads(json.dumps(paint.params_schema))["properties"]
+        self.assertEqual(properties["color"], {"enum": ["red"], "type": "string"})
+        found = paint.validate_and_coerce({"color": "red", "coats": 2})
+        self.assertIs(found["color"], Color.RED)
+        self.assertEqual(found["coats"], 2)
+        for args, message in (
+            ({"color": "blue"}, r"'color' must be one of \['red'\], got 'blue'"),
+            ({"color": "red", "coats": True}, r"one of \[1, 2\], got True"),
+            ({"color": "red", "coats": 1.0}, r"one of \[1, 2\], got 1.0"),
+        ):
+            with self.assertRaisesRegex(ToolArgumentError, message):
+                paint.validate_and_coerce(args)
+
     def test_null_is_accepted_from_a_described_or_literal_variant(self) -> None:
         @tool
         def find(

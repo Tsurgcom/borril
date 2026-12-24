@@ -269,6 +269,10 @@ def _accepts_none(ann: Any) -> bool:
     return get_origin(ann) in _UNION_TYPES and any(map(_accepts_none, get_args(ann)))
 
 
+def _literal_value(member: Any) -> Any:
+    return member.value if isinstance(member, Enum) else member
+
+
 def _is_fixed_tuple(ann: Any) -> bool:
     args = get_args(ann)
     return (
@@ -360,7 +364,7 @@ def _schema(
     origin = get_origin(ann)
 
     if origin is Literal:
-        vals = list(get_args(ann))
+        vals = [_literal_value(member) for member in get_args(ann)]
         schema: dict[str, Any] = {"enum": vals}
         if vals:
             if all(isinstance(v, bool) for v in vals):
@@ -540,12 +544,14 @@ def _validate_value(
 
     origin = get_origin(ann)
     if origin is Literal:
-        allowed = get_args(ann)
-        if value not in allowed:
-            raise ToolArgumentError(
-                f"argument '{name}' must be one of {list(allowed)!r}, got {value!r}"
-            )
-        return value
+        for member in get_args(ann):
+            allowed = _literal_value(member)
+            if member is value or (type(allowed) is type(value) and allowed == value):
+                return member
+        choices = [_literal_value(member) for member in get_args(ann)]
+        raise ToolArgumentError(
+            f"argument '{name}' must be one of {choices!r}, got {value!r}"
+        )
 
     if origin in _UNION_TYPES:
         errors: list[str] = []
