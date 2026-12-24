@@ -721,6 +721,7 @@ fn overlap_at(
         let next = if double { pi + 2 } else { pi + 1 };
         (double && p.get(next) == Some(&'/') && overlap_at(p, t, next + 1, ti, false, memo))
             || overlap_at(p, t, next, ti, taken, memo)
+            || (ti < t.len() && t[ti] == '*' && !taken && overlap_at(p, t, next, ti, true, memo))
             || (ti < t.len()
                 && (double || t[ti] != '/')
                 && overlap_at(p, t, pi, ti + text_unit(t, ti), false, memo))

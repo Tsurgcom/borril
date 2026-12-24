@@ -1368,6 +1368,26 @@ fn a_command_after_a_background_list_starts_where_the_list_did() {
     assert!(!matches!(decision, Decision::Deny(_)), "{decision:?}");
 }
 
+#[test]
+fn a_file_pattern_that_can_name_a_denied_file_is_denied() {
+    let pem = "read(**/*.pem)=deny";
+    let ran = runs_past_a_deny_rule(&[
+        ("cat *", pem),
+        ("cat certs/*", pem),
+        ("cat certs/*m", pem),
+        ("cat certs/s*", pem),
+        ("cat */*", pem),
+        ("cat certs/*", "read(certs/*-key.*)=deny"),
+    ]);
+    assert!(ran.is_empty(), "{}", ran.join("\n"));
+
+    let settings = ruled_shell(&[pem, "read(**/.env*)=deny"]);
+    for command in ["cat src/*.rs", "cat *.md", "cat certs/*.crt"] {
+        let decision = in_mode(&settings, PermissionMode::Ask, command);
+        assert_eq!(decision, Decision::Run, "{command}");
+    }
+}
+
 fn large_shell_commands() -> Vec<(&'static str, String, &'static str)> {
     let nested = |wrapper: &str, times: usize, inner: &str| {
         (0..times).fold(inner.to_string(), |inner, _| {
