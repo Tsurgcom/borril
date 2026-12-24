@@ -667,7 +667,13 @@ docker compose -p borril-deploy up -d --build
 Compose bind-mounts these files with their own modes, so the daemon, which runs as UID 65532, needs them readable. A platform with real secrets, such as Docker Swarm or Kubernetes, mounts them with the owner and mode you give.
 
 - To run the stack offline, set `BORRIL_MODEL=mock/canned` in `.env` and add `--profile test` to the last command, which starts a mock model server.
-- To use the published image instead of building one, set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:0.4.1` in `.env`.
+- To use the published image instead of building one, set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:0.4.1` in `.env` and replace the last command, whose `--build` compiles Borril, with these. The first downloads the image, and the second builds only the sample app:
+
+  ```bash
+  docker compose -p borril-deploy pull borrild
+  docker compose -p borril-deploy build app
+  docker compose -p borril-deploy up -d
+  ```
 
 The daemon's config reads the Postgres password, the TLS files and the token from Docker secrets, so they stay out of the config file, the environment and the process list:
 

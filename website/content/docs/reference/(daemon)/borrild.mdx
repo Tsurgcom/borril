@@ -228,7 +228,9 @@ These are the defaults for every plugin. A host can override them per plugin in 
 
 ## `borrild health`
 
-Use `borrild health` as a container health check. It connects to the socket, found as in [Unix socket](#unix-socket), and calls `daemon.health`.
+Use `borrild health` as a container health check. It connects to the socket and calls `daemon.health`.
+
+It doesn't read the config file. Pass `--socket` when the daemon's socket comes from `[daemon] socket`; without the flag, it looks at `BORRIL_SOCKET` and then at the other default paths in [Unix socket](#unix-socket).
 
 ```bash
 borrild health --socket /run/borril/borril.sock

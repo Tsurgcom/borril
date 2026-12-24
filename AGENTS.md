@@ -72,7 +72,7 @@ Memory is limited: build with `CARGO_BUILD_JOBS=2`, or 1 when several agents wor
 | `website/` | `bun run types:check` and `bun run lint` in `website/` |
 | A shell script, a workflow, the version, or a constant shared with the SDKs | `.github/scripts/check.sh scripts` |
 
-Before a commit, push or release, or when the user asks, run `.github/scripts/check.sh` with no arguments. It runs everything CI runs on Linux except the website, the older Python and Node.js versions, and the Postgres tests.
+Before a commit, push or release, or when the user asks, run `.github/scripts/check.sh` with no arguments. It runs everything CI runs on Linux except the website, the older Python and Node.js versions, the Postgres tests, the image build and the checks of the systemd unit and the compose file.
 
 ## Git
 

@@ -79,14 +79,17 @@ The built-in `model_defaults` are a context window of 128,000 tokens, 16,384 out
 
 The built-in file also carries `aliases`, `requires_api_key` and `local` on some providers. The catalog reader ignores them, and the config file's `[catalog]` table rejects them.
 
-A provider is registered, and its models usable, under these conditions:
+A provider needs a key when `api_key_env` is set and either `api` is `anthropic_messages` or `openai_responses`, or `base_url_env` is empty. In `borrild` and the `borril` command, a provider is registered, and its models usable, under these conditions:
 
 | Provider | Registered |
 | --- | --- |
-| `api_key_env` empty, including a local `openai_responses` server or proxy with a `base_url` | Always: it needs no key |
-| One you add with a `base_url` and no key requirement | Always |
-| `api` is `anthropic_messages` or `openai_responses`, or `api_key_env` set with no `base_url_env` | Only when a key is set |
-| Any other | When a key or URL variable is set |
+| Needs a key | Only when a key is set |
+| Needs no key, and you add it with a `base_url` | Always |
+| Needs no key and is built in, such as `ollama` | When a key or a base URL is set |
+
+A key or base URL is set by its environment variable. The `borril` command takes both from [`borril connect`](/docs/cli/connect) instead, and still reads the variables for base URLs.
+
+In a Rust host, `providers_from_catalog()` registers a provider only when one of its variables is set. An `anthropic_messages` or `openai_responses` provider always needs a key there. Register any other with `provider(...)`.
 
 ### Model
 
