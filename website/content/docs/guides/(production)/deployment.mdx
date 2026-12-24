@@ -210,7 +210,7 @@ Node.js exits at once on `SIGTERM` unless you handle it. The handler above stops
 </Language>
 
 - **A turn** keeps running in the daemon after your application disconnects. Its reply is stored in the session.
-- **A tool** runs in your application, so its call fails when the application goes away. The model reads the error `host peer disconnected before completing callback` and carries on.
+- **A tool** runs in your application, so its call fails when the application goes away. The model reads that the host disconnected and that the call may already have run, and carries on. [Make a tool that must not act twice idempotent](/docs/concepts/durability#handling-a-turn-that-needs-recovery).
 
 Only one process at a time can register agents with a daemon, unless every process joins a [host pool](/docs/guides/web-apps#every-worker-as-a-host). Without a pool, stop the old version of your application before you start the new one, or the new one fails with error `-32005`. A web server with several worker processes either keeps the tools in one of them, as [Several worker processes](/docs/guides/web-apps#several-worker-processes) shows, or lets every worker host the agent in a pool.
 

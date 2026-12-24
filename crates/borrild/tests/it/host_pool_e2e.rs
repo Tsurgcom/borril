@@ -399,9 +399,9 @@ async fn a_member_killed_mid_turn_fails_only_its_calls_and_the_next_calls_run_on
     let disconnected = requests[SESSIONS..2 * SESSIONS]
         .iter()
         .filter(|r| {
-            serde_json::to_string(r)
-                .unwrap()
-                .contains("host peer disconnected")
+            serde_json::to_string(r).unwrap().contains(
+                "host peer disconnected before completing callback. The call may already have run",
+            )
         })
         .count();
     assert_eq!(disconnected, held_by_victim.len());

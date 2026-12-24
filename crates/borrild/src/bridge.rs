@@ -1,11 +1,12 @@
 use crate::pool::{HostPools, PoolItem, PoolLoad};
-use crate::wire::{RpcError, WireFrame};
+use crate::wire::{HOST_DISCONNECTED_CODE, RpcError, WireFrame};
 use async_trait::async_trait;
 use borril_kernel::{
     ContentPart, GateVerdict, OnSteerPolicy, PendingInteraction, ProfilePatch,
     ToolExecutionOutcome, TrustLevel,
 };
 use borril_providers::ProviderRequestOverrides;
+use borril_runtime::tools::MAY_HAVE_RUN;
 use borril_runtime::{
     ActorContext, AfterCompactInput, AfterToolInput, BeforeCompactDecision, BeforeCompactInput,
     BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision,
@@ -1233,11 +1234,16 @@ impl ToolHandler for RemoteHostTool {
                     cb_guard.mark_settled();
                     return match res {
                         Ok(Ok(val)) => parse_tool_reply(val),
+                        Ok(Err(rpc_err)) if rpc_err.code == HOST_DISCONNECTED_CODE => {
+                            ToolExecutionOutcome::Error {
+                                message: format!("{}. {MAY_HAVE_RUN}", rpc_err.message),
+                            }
+                        }
                         Ok(Err(rpc_err)) => ToolExecutionOutcome::Error {
                             message: rpc_err.message,
                         },
                         Err(_) => ToolExecutionOutcome::Error {
-                            message: "host tool callback channel dropped".into(),
+                            message: format!("host tool callback channel dropped. {MAY_HAVE_RUN}"),
                         },
                     };
                 }
@@ -1251,7 +1257,7 @@ impl ToolHandler for RemoteHostTool {
                         return parse_tool_reply(val);
                     }
                     return ToolExecutionOutcome::Error {
-                        message: "Cancelled during execution".into(),
+                        message: format!("Cancelled during execution. {MAY_HAVE_RUN}"),
                     };
                 }
 
@@ -1259,7 +1265,7 @@ impl ToolHandler for RemoteHostTool {
                     cb_guard.cancel_and_notify();
                     return ToolExecutionOutcome::Error {
                         message: format!(
-                            "tool '{}' timed out after {}ms without progress heartbeat",
+                            "tool '{}' timed out after {}ms without progress heartbeat. {MAY_HAVE_RUN}",
                             self.tool_name, timeout_ms
                         ),
                     };
@@ -1269,7 +1275,7 @@ impl ToolHandler for RemoteHostTool {
                     cb_guard.cancel_and_notify();
                     return ToolExecutionOutcome::Error {
                         message: format!(
-                            "tool '{}' exceeded hard wall-clock ceiling ({}ms)",
+                            "tool '{}' exceeded hard wall-clock ceiling ({}ms). {MAY_HAVE_RUN}",
                             self.tool_name, max_wall_ms
                         ),
                     };

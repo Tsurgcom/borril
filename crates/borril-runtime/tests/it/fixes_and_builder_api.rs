@@ -1850,7 +1850,10 @@ async fn m4_per_call_tool_timeout_and_error_output_cap() {
 
     let rt = BorrilRuntime::builder()
         .provider(provider.clone())
-        .tool(SlowTool)
+        .tool(tool_fn("slow_tool", |_: EmptyArgs, _: ToolCx| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok::<_, ToolError>("done")
+        }))
         .tool_timeout(Duration::from_millis(80))
         .agent(
             AgentDef::new("timeout_agent")
@@ -1869,6 +1872,8 @@ async fn m4_per_call_tool_timeout_and_error_output_cap() {
         .unwrap();
     assert_eq!(res.text, "handled timeout");
     assert!(start.elapsed() < Duration::from_secs(2));
+    let seen = serde_json::to_string(&provider.seen_requests()[1]).unwrap();
+    assert!(seen.contains(borril_runtime::tools::MAY_HAVE_RUN), "{seen}");
 
     let hygiene = OutputHygiene {
         max_inline_bytes: 1024,

@@ -506,7 +506,7 @@ export async function chat(userId: string, message: string): Promise<string> {
 The same works across machines: give the daemon a [TCP listener](/docs/guides/deployment#connecting-over-tcp) and connect the tool host with `address` and the workers with <Language only="python">`BorrilClient.connect_tcp`</Language><Language only="typescript">`BorrilClient.connectTcp`</Language>.
 
 - **Restarting workers** never touches tools, so a recycled or crashed worker costs nothing but its open streams.
-- **Restarting the tool host** fails the tool calls it was running, with the error `host peer disconnected before completing callback`, which the model reads. Turns that call a tool while it is down fail the same way, so restart it quickly, under a supervisor.
+- **Restarting the tool host** fails the tool calls it was running, with an error telling the model that the call may already have run. Tool calls made while it is down fail too, so restart it quickly, under a supervisor.
 - **Tools run in one process**, so a slow tool holds up the others only if it blocks that process's event loop.
 
 ### Every worker as a host
@@ -556,7 +556,7 @@ process.once("SIGTERM", () => agent.close());
 Run it with <Language only="python">`gunicorn -w 4 -k uvicorn.workers.UvicornWorker app:app`</Language><Language only="typescript">`node:cluster` or several containers</Language>. With `address` instead of `socket`, the workers can be pods on other machines.
 
 - **Calls spread.** Each tool call goes to the worker with the fewest calls in flight, taking turns among idle ones. Gates, hooks and <Language only="python">`on_reply`</Language><Language only="typescript">`onReply`</Language> callbacks go to one worker the same way, not to all of them.
-- **A worker that exits** fails only the tool calls it was running, with `host peer disconnected before completing callback`, which the model reads. A call is never sent to a second worker, since the first may already have acted. New calls go to the others.
+- **A worker that exits** fails only the tool calls it was running, with an error telling the model that the call may already have run. A call is never sent to a second worker, since the first may already have acted. New calls go to the others.
 - **Every worker runs the same code.** A worker whose tools, agents or hooks differ from the pool's fails to start with error `-32005`, which names the difference, such as `tools: +refund`.
 - **A worker gets calls once its agent is registered**, so a worker that is still starting up gets none.
 - **Deploy by restarting all workers**, or roll: start the new release's workers with a client that joins with `takeover`, then stop the old ones. Old workers then get no new calls for anything the new release changed. A worker takes over only when it first connects; if it reconnects later, it joins the pool as it then is. Let the deploy set `takeover`, for example through an environment variable, so a worker your process manager restarts later does not replace the pool's definitions.

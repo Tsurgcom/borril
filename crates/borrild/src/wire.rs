@@ -29,6 +29,9 @@ pub const INTERACTION_NOT_PENDING_CODE: i32 = -32012;
 /// JSON-RPC error code for a method the connection's role may not call.
 pub const ROLE_FORBIDDEN_CODE: i32 = -32013;
 
+/// JSON-RPC error code for a callback whose host is not connected, or left before it replied.
+pub const HOST_DISCONNECTED_CODE: i32 = -32001;
+
 /// JSON-RPC error code for a request outside the keys a scoped connection declared at hello.
 pub const OUT_OF_SCOPE_CODE: i32 = -32014;
 
@@ -127,7 +130,7 @@ impl RpcError {
 
     pub fn host_disconnected() -> Self {
         Self {
-            code: -32001,
+            code: HOST_DISCONNECTED_CODE,
             message: "host peer disconnected before completing callback".into(),
             data: None,
         }

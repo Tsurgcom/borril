@@ -1426,6 +1426,11 @@ fn safe_utf8_suffix(s: &str, max_bytes: usize) -> &str {
 
 const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(350);
 
+/// What the model reads after the reason a call ended without its result: a host that went
+/// away, a timeout or a cancellation.
+pub const MAY_HAVE_RUN: &str =
+    "The call may already have run, so check what it did before calling it again.";
+
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2083,7 +2088,7 @@ pub async fn run_cancellable_tool_with_timeout(
             match tokio::time::timeout(TOOL_CANCEL_GRACE, &mut fut).await {
                 Ok(res) => res,
                 Err(_) => ToolExecutionOutcome::Error {
-                    message: "Cancelled during execution".into(),
+                    message: format!("Cancelled during execution. {MAY_HAVE_RUN}"),
                 },
             }
         }
@@ -2093,7 +2098,7 @@ pub async fn run_cancellable_tool_with_timeout(
                 Ok(res) => res,
                 Err(_) => ToolExecutionOutcome::Error {
                     message: format!(
-                        "tool '{tool_name}' timed out after {}ms",
+                        "tool '{tool_name}' timed out after {}ms. {MAY_HAVE_RUN}",
                         tool_timeout.as_millis()
                     ),
                 },
