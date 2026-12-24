@@ -3181,6 +3181,39 @@ async fn a_stop_that_cannot_read_the_receipts_keeps_them() {
     rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_failed_read_does_not_hide_the_end_of_a_turn_another_owner_ran() {
+    let store = faulty_store(None);
+    let owner = greeter(store.inner.clone(), "answered by the owner").await;
+    let other = greeter(store.clone(), "never used").await;
+    let id = owner.session("greeter", "ada").instance_id().clone();
+    owner.prewarm(&id).await.unwrap();
+
+    let turn = other.session("greeter", "ada").send("hello").await.unwrap();
+    within("the owner stores the end of the turn", async {
+        while store.pending_mailbox_count(&id).await.unwrap() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    store.refuse_reads.store(true, Ordering::SeqCst);
+    let result = tokio::spawn(turn.collect_result());
+    within("the sender's first read", async {
+        while store.refused_reads.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    store.refuse_reads.store(false, Ordering::SeqCst);
+    let result = within("the sender sees the end", result)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.text, "answered by the owner");
+    other.shutdown().await;
+    owner.shutdown().await;
+}
+
 async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await

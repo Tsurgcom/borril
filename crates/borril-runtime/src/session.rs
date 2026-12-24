@@ -5,7 +5,7 @@ use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::schedules::{NewSchedule, ScheduleAt};
 use crate::store::{
     DurableEventRecord, InstanceDeletion, InstanceExport, NotebookDoc, NotebookEntry,
-    NotebookUsage, Schedule, SubagentRecord,
+    NotebookUsage, Schedule, StoreError, SubagentRecord,
 };
 use crate::subagent::SubagentResult;
 use borril_kernel::{
@@ -98,37 +98,53 @@ async fn recover_turn_terminal(
     runtime: &BorrilRuntime,
     instance_id: &InstanceId,
     turn_id: &str,
-) -> Option<AgentEvent> {
+) -> Result<Option<AgentEvent>, StoreError> {
     const PAGE: usize = 256;
-    let info = runtime
-        .store()
-        .inspect_instance(instance_id)
-        .await
-        .ok()
-        .flatten()?;
+    let Some(info) = runtime.store().inspect_instance(instance_id).await? else {
+        return Ok(None);
+    };
     let mut end_exclusive = info.latest_event_seq.saturating_add(1);
     while end_exclusive > 1 {
         let after_seq = end_exclusive.saturating_sub(PAGE as u64 + 1);
         let records = runtime
             .store()
             .events_since(instance_id, after_seq, PAGE)
-            .await
-            .ok()?;
-        let oldest = records
-            .iter()
-            .filter(|rec| rec.event_seq < end_exclusive)
-            .map(|rec| rec.event_seq)
-            .min()?;
+            .await?;
         let earlier = records.iter().filter(|rec| rec.event_seq < end_exclusive);
+        let Some(oldest) = earlier.clone().map(|rec| rec.event_seq).min() else {
+            break;
+        };
         if let Some(progress) = last_progress(earlier, turn_id) {
-            return ending(progress);
-        }
-        if oldest <= 1 {
-            return None;
+            return Ok(ending(progress));
         }
         end_exclusive = oldest;
     }
-    None
+    Ok(None)
+}
+
+/// How the turn ended after event `seen`, with the last event read. A failed read returns
+/// nothing, so that the next one starts from `seen` again.
+async fn ending_since(
+    runtime: &BorrilRuntime,
+    instance_id: &InstanceId,
+    turn_id: &str,
+    mut seen: u64,
+) -> Result<(u64, Option<AgentEvent>), StoreError> {
+    const PAGE: usize = 256;
+    let mut ended = None;
+    loop {
+        let records = runtime
+            .store()
+            .events_since(instance_id, seen, PAGE)
+            .await?;
+        seen = records.last().map_or(seen, |rec| rec.event_seq);
+        if let Some(progress) = last_progress(records.iter(), turn_id) {
+            ended = ending(progress);
+        }
+        if records.len() < PAGE {
+            return Ok((seen, ended));
+        }
+    }
 }
 
 /// The last stored event that says where a turn stands: ended, waiting or answered.
@@ -186,7 +202,6 @@ impl StoreFollower {
         instance_id: &InstanceId,
         turn_id: &str,
     ) -> Stored {
-        const PAGE: usize = 256;
         self.next_poll = tokio::time::Instant::now() + STORE_POLL;
         let stopping = runtime.inner().is_shutting_down();
         let info = match runtime.store().inspect_instance(instance_id).await {
@@ -194,26 +209,19 @@ impl StoreFollower {
             Err(_) if !stopping => return Stored::Pending,
             _ => return Stored::Gone,
         };
-        let ended = match self.seen_seq {
-            None => {
-                self.seen_seq = Some(info.latest_event_seq);
-                recover_turn_terminal(runtime, instance_id, turn_id).await
-            }
-            Some(mut seen) => {
-                let mut ended = None;
-                while let Ok(records) = runtime.store().events_since(instance_id, seen, PAGE).await
-                {
-                    seen = records.last().map_or(seen, |rec| rec.event_seq);
-                    if let Some(progress) = last_progress(records.iter(), turn_id) {
-                        ended = ending(progress);
-                    }
-                    if records.len() < PAGE {
-                        break;
-                    }
-                }
+        let read = match self.seen_seq {
+            None => recover_turn_terminal(runtime, instance_id, turn_id)
+                .await
+                .map(|ended| (info.latest_event_seq, ended)),
+            Some(seen) => ending_since(runtime, instance_id, turn_id, seen).await,
+        };
+        let ended = match read {
+            Ok((seen, ended)) => {
                 self.seen_seq = Some(seen);
                 ended
             }
+            Err(_) if !stopping => return Stored::Pending,
+            Err(_) => return Stored::Gone,
         };
         match ended {
             Some(event) => Stored::Ended(Box::new(event)),
@@ -282,8 +290,11 @@ impl TurnStream {
                 };
                 match received {
                     Some(AgentEvent::Gap { missed, channel }) => {
-                        st.pending_recovery =
-                            recover_turn_terminal(&st.runtime, &st.instance_id, &st.turn_id).await;
+                        match recover_turn_terminal(&st.runtime, &st.instance_id, &st.turn_id).await
+                        {
+                            Ok(ended) => st.pending_recovery = ended,
+                            Err(_) => st.store = Some(StoreFollower::new()),
+                        }
                         return Some((AgentEvent::Gap { missed, channel }, st));
                     }
                     Some(ev) => {
