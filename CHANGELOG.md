@@ -30,6 +30,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A line that a command prints many times in a row is shown to the model once, followed by `[repeated N more times]`, in `bash` and `bash_output`.
 - `NotebookGrep` in Rust has a new field, `max_per_file`.
 - In Rust, `borril_kernel::Decision` has two new variants, `AskSave` and `DenySave`, and `PermissionSettings` has a new field, `saves`. A `match` without a wildcard arm and a struct literal without `..` need them.
+- Rust: `EntryMetadata` has a new public field, `carried`, for what a compaction keeps of the messages it dropped. Code that builds the struct field by field needs it.
 
 ### Fixed
 
@@ -79,6 +80,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Command output that ends in a very long line, up to 1 MiB, shows both ends of that line instead of nothing, and is no longer cut inside a character. A longer line is replaced by a note with its size.
 - An unfinished terminal escape sequence no longer hides the rest of a command's output.
 - `glob` returns the newest 1000 files instead of the first 1000 it found, stops after 20 seconds in a very large tree and says that the list is truncated, and `grep` says when it skipped text files over 16 MiB.
+- In `auto` mode, the judge still knows what the user asked for after a long turn was compacted. It used to be told that the user had asked for nothing, so it refused or escalated calls the user wanted, and a call that needed a person was refused as if nobody were there.
 
 ## [0.4.1] - 2026-12-24
 

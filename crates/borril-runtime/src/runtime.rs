@@ -4901,6 +4901,7 @@ impl BorrilRuntime {
     pub fn redact_user_messages(&self, entries: &mut [FrameEntry]) {
         let hygiene = &self.inner.hygiene;
         for entry in entries {
+            entry.metadata.carried = None;
             match &mut entry.kind {
                 borril_kernel::FrameEntryKind::UserInput {
                     payload,

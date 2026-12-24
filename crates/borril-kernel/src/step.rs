@@ -6,9 +6,9 @@ use crate::events::{
     ModelError, ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 use crate::frame::{
-    BudgetNotice, ContextEditReplacement, EntryMetadata, FrameEntry, FrameEntryKind,
-    ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, PruneCandidate,
-    compute_host_truth_diff, dedup_reference_visible, deduplicate_read_observation,
+    BudgetNotice, CarriedContext, CarriedTurn, ContextEditReplacement, EntryMetadata, FrameEntry,
+    FrameEntryKind, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
+    PruneCandidate, compute_host_truth_diff, dedup_reference_visible, deduplicate_read_observation,
     estimate_entry_tokens, estimate_static_overhead_tokens, project_request, select_compaction_cut,
     select_mechanical_pruning,
 };
@@ -387,7 +387,7 @@ fn start_turn(
 
     if !already_has_user_input
         && state.epoch_is_fresh()
-        && let Some(entry) = push_epoch_context(state, &env.turn_id, epoch)
+        && let Some(entry) = push_epoch_context(state, &env.turn_id, epoch, None)
     {
         new_entries.push(entry);
     }
@@ -1091,6 +1091,7 @@ fn apply_compaction(
     epoch: Option<EpochFacts>,
 ) -> Vec<FrameEntry> {
     let old_checkpoint_seq = state.checkpoint_seq;
+    let context = carry_context(state, new_checkpoint_seq);
     let (host_truth_baseline, core_profile_baseline) =
         state.baselines_after_compaction(new_checkpoint_seq);
     state.host_truth_baseline = host_truth_baseline;
@@ -1103,12 +1104,84 @@ fn apply_compaction(
     state.frame.invalidate_usage_anchor();
     let mut carried = carry_loaded_skills(state, old_checkpoint_seq);
     if let Some(turn_id) = epoch_turn_id(state)
-        && let Some(entry) = push_epoch_context(state, &turn_id, epoch)
+        && let Some(entry) = push_epoch_context(state, &turn_id, epoch, context)
     {
         carried.push(entry);
     }
     state.frame.forget_before(new_checkpoint_seq);
     carried
+}
+
+const CARRIED_REQUEST_EDGE_BYTES: usize = 4 * 1024;
+const CARRIED_REQUEST_MAX_BYTES: usize = 2 * CARRIED_REQUEST_EDGE_BYTES + 256;
+
+fn carried_request(text: String) -> String {
+    if text.len() <= CARRIED_REQUEST_MAX_BYTES {
+        return text;
+    }
+    let mut head = CARRIED_REQUEST_EDGE_BYTES;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - CARRIED_REQUEST_EDGE_BYTES;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n[{} bytes left out]\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
+}
+
+fn carry_context(state: &InstanceState, new_checkpoint_seq: u64) -> Option<Box<CarriedContext>> {
+    let dropped = |e: &&FrameEntry| e.seq <= new_checkpoint_seq;
+    let requests = |origin| {
+        requests_from(state, origin, new_checkpoint_seq)
+            .into_iter()
+            .map(carried_request)
+            .collect()
+    };
+    let before = state.frame.carried_context(state.checkpoint_seq);
+    let turn_id = state
+        .active_turn
+        .as_ref()
+        .map(|t| &t.turn_id)
+        .or(state.suspended.as_ref().map(|s| &s.turn_id));
+    let turn = turn_id.and_then(|turn_id| {
+        let known = before
+            .and_then(|b| b.turn.as_ref())
+            .filter(|t| t.turn_id == *turn_id);
+        let message_dropped =
+            state.frame.entries().iter().filter(dropped).any(|e| {
+                e.turn_id == *turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. })
+            });
+        if known.is_none() && !message_dropped {
+            return None;
+        }
+        let steps = state
+            .frame
+            .entries()
+            .iter()
+            .filter(dropped)
+            .filter(|e| known.is_none() || e.seq > state.checkpoint_seq)
+            .filter(|e| {
+                e.turn_id == *turn_id && matches!(e.kind, FrameEntryKind::AssistantToolCalls { .. })
+            })
+            .count() as u32;
+        Some(CarriedTurn {
+            turn_id: turn_id.clone(),
+            attended: turn_attended(state, turn_id),
+            steps: steps.saturating_add(known.map_or(0, |t| t.steps)),
+        })
+    });
+    let carried = CarriedContext {
+        user_requests: requests(InputOrigin::Host),
+        parent_requests: requests(InputOrigin::Parent),
+        turn,
+    };
+    (carried != CarriedContext::default()).then(|| Box::new(carried))
 }
 
 const EPOCH_CONTEXT_NOTE: &str =
@@ -1148,6 +1221,7 @@ fn push_epoch_context(
     state: &mut InstanceState,
     turn_id: &str,
     epoch: Option<EpochFacts>,
+    carried: Option<Box<CarriedContext>>,
 ) -> Option<FrameEntry> {
     let facts = epoch?;
     if state.frame.epoch_context(state.checkpoint_seq).is_some() {
@@ -1163,6 +1237,7 @@ fn push_epoch_context(
         EntryMetadata {
             timestamp_ms: Some(facts.now_ms),
             stamp_zone: (state.checkpoint_seq > 0).then_some(facts.zone),
+            carried,
             ..Default::default()
         },
     );
@@ -3500,6 +3575,16 @@ pub fn turn_attended(state: &InstanceState, turn_id: &str) -> bool {
             e.metadata.origin.is_host()
                 || (e.metadata.attended && e.metadata.origin == InputOrigin::Parent)
         })
+        || carried_turn(state, turn_id).is_some_and(|t| t.attended)
+}
+
+fn carried_turn<'a>(state: &'a InstanceState, turn_id: &str) -> Option<&'a CarriedTurn> {
+    state
+        .frame
+        .carried_context(state.checkpoint_seq)?
+        .turn
+        .as_ref()
+        .filter(|t| t.turn_id == turn_id)
 }
 
 fn payload_text(payload: &Value) -> String {
@@ -3514,25 +3599,33 @@ fn payload_text(payload: &Value) -> String {
 }
 
 pub fn host_requests(state: &InstanceState) -> Vec<String> {
-    requests_from(state, InputOrigin::Host)
+    requests_from(state, InputOrigin::Host, u64::MAX)
 }
 
 pub fn parent_requests(state: &InstanceState) -> Vec<String> {
-    requests_from(state, InputOrigin::Parent)
+    requests_from(state, InputOrigin::Parent, u64::MAX)
 }
 
-fn requests_from(state: &InstanceState, origin: InputOrigin) -> Vec<String> {
+fn requests_from(state: &InstanceState, origin: InputOrigin, up_to_seq: u64) -> Vec<String> {
+    let carried = state.frame.carried_context(state.checkpoint_seq);
+    let after = carried.map_or(0, |_| state.checkpoint_seq);
+    let earlier: &[String] = match (carried, origin) {
+        (Some(c), InputOrigin::Host) => &c.user_requests,
+        (Some(c), InputOrigin::Parent) => &c.parent_requests,
+        _ => &[],
+    };
     let mut requests: Vec<String> = state
         .frame
         .entries()
         .iter()
         .rev()
-        .filter(|e| e.metadata.origin == origin)
+        .filter(|e| e.seq > after && e.seq <= up_to_seq && e.metadata.origin == origin)
         .filter_map(|e| match &e.kind {
             FrameEntryKind::UserInput { payload, .. } => Some(payload_text(payload)),
             FrameEntryKind::SystemNotice { text } if e.metadata.is_steer => Some(text.clone()),
             _ => None,
         })
+        .chain(earlier.iter().rev().cloned())
         .take(USER_REQUESTS_FOR_JUDGE)
         .collect();
     requests.reverse();

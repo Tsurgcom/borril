@@ -33,12 +33,12 @@ pub use events::{
     ModelError, ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 pub use frame::{
-    BudgetNotice, ContextEditReplacement, EntryMetadata, FrameEntry, FrameEntryKind, FrameLog,
-    HiddenRanges, PRUNE_MIN_BYTES, ProjectedBlock, ProjectedMessage, ProjectedRequest,
-    ProjectedRole, PruneCandidate, PruneReason, RedoStash, WRAPPER_TAGS, compute_host_truth_diff,
-    deterministic_repair_id, estimate_static_overhead_tokens, neutralise_tags,
-    neutralise_wrapper_tags, project_request, select_compaction_cut, select_mechanical_pruning,
-    system_notice, unmark_untrusted,
+    BudgetNotice, CarriedContext, CarriedTurn, ContextEditReplacement, EntryMetadata, FrameEntry,
+    FrameEntryKind, FrameLog, HiddenRanges, PRUNE_MIN_BYTES, ProjectedBlock, ProjectedMessage,
+    ProjectedRequest, ProjectedRole, PruneCandidate, PruneReason, RedoStash, WRAPPER_TAGS,
+    compute_host_truth_diff, deterministic_repair_id, estimate_static_overhead_tokens,
+    neutralise_tags, neutralise_wrapper_tags, project_request, select_compaction_cut,
+    select_mechanical_pruning, system_notice, unmark_untrusted,
 };
 pub use guardrails::{
     GuardrailState, OutcomeObservation, OutcomeReport, PreExecVerdict, ResultStubDecision,

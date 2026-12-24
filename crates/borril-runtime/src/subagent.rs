@@ -421,6 +421,7 @@ fn seed_from(fork: Option<WarmForkSnapshot>, child_template: &TemplateSpec) -> S
     }
     seed.frame_entries = frame.entries().to_vec();
     for entry in &mut seed.frame_entries {
+        entry.metadata.carried = None;
         let is_input = matches!(entry.kind, FrameEntryKind::UserInput { .. })
             || (entry.metadata.is_steer
                 && matches!(entry.kind, FrameEntryKind::SystemNotice { .. }));

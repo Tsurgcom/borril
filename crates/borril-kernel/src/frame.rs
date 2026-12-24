@@ -68,6 +68,39 @@ pub struct EntryMetadata {
     /// [`Recovery::Manual`](crate::Recovery::Manual).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub recovery: std::collections::BTreeMap<String, crate::Recovery>,
+    /// On the [`FrameEntryKind::EpochContext`] entry a compaction writes, what Borril still
+    /// needs from the messages that compaction dropped. It is never projected to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<Box<CarriedContext>>,
+}
+
+/// What a compaction keeps of the messages it dropped, for decisions that must not depend on
+/// a summary: the judge of `auto` mode reads the requests, and a redelivered turn is
+/// recognised by its record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CarriedContext {
+    /// The last dropped requests of the person or the host, oldest first. A long one keeps
+    /// only its start and its end.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub user_requests: Vec<String>,
+    /// The last dropped requests of the parent agent, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parent_requests: Vec<String>,
+    /// The unfinished turn whose message was dropped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<CarriedTurn>,
+}
+
+/// The unfinished turn a compaction dropped the message of.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CarriedTurn {
+    pub turn_id: String,
+    /// Whether a person can be asked to approve a call in the turn.
+    pub attended: bool,
+    /// The turn's model calls with tool calls that were dropped.
+    pub steps: u32,
 }
 
 /// A notice Borril adds to a turn as it nears or reaches a limit.
@@ -429,6 +462,19 @@ impl FrameLog {
             } if *epoch == checkpoint_seq && e.seq > checkpoint_seq => Some(text.as_str()),
             _ => None,
         })
+    }
+
+    /// Returns what the compaction that set `checkpoint_seq` kept of the messages it dropped.
+    pub fn carried_context(&self, checkpoint_seq: u64) -> Option<&CarriedContext> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                e.seq > checkpoint_seq
+                    && matches!(&e.kind, FrameEntryKind::EpochContext { checkpoint_seq: epoch, .. }
+                        if *epoch == checkpoint_seq)
+            })
+            .find_map(|e| e.metadata.carried.as_deref())
     }
 
     pub fn push(

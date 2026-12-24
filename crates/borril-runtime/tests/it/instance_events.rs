@@ -500,9 +500,25 @@ async fn redacting_history_covers_messages_steers_and_text_attachments() {
             false,
         ),
     ];
+    entries.push(FrameEntry {
+        seq: 4,
+        turn_id: "t1".into(),
+        kind: FrameEntryKind::EpochContext {
+            checkpoint_seq: 3,
+            text: "Date: today.".into(),
+        },
+        metadata: EntryMetadata {
+            carried: Some(Box::new(borril_kernel::CarriedContext {
+                user_requests: vec!["carried sk-hidden-42".into()],
+                ..Default::default()
+            })),
+            ..EntryMetadata::default()
+        },
+    });
     rt.redact_user_messages(&mut entries);
     let shown = serde_json::to_string(&entries).unwrap();
     assert_eq!(shown.matches("***").count(), 3, "{shown}");
+    assert!(!shown.contains("carried"), "{shown}");
     assert!(
         shown.contains("notice sk-hidden-42"),
         "only the user's text: {shown}"

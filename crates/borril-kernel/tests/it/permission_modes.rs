@@ -557,6 +557,136 @@ fn the_judge_sees_a_steer_the_host_sent_mid_turn() {
     );
 }
 
+fn compact_in_turn(state: &mut InstanceState, mut request_id: u64, compactions: u64) -> u64 {
+    let mut done = 0;
+    for call in 0..200 {
+        call_tools(state, request_id, &[(&format!("r{call}"), "lookup")]);
+        let mut effects = finish(
+            state,
+            &format!("r{call}"),
+            ok(
+                json!({ "call": call, "page": "y".repeat(900) }),
+                TrustLevel::Trusted,
+            ),
+        );
+        while let Some(new_checkpoint_seq) = effects.iter().find_map(|e| match e {
+            Effect::CompactContext {
+                new_checkpoint_seq, ..
+            } => Some(*new_checkpoint_seq),
+            _ => None,
+        }) {
+            done += 1;
+            effects = step(
+                state,
+                KernelEvent::CompactionCompleted {
+                    summary: "Looking things up.".into(),
+                    new_checkpoint_seq,
+                    epoch: Some(EpochFacts {
+                        now_ms: 1_000,
+                        zone: ZoneOffset {
+                            name: "UTC".into(),
+                            utc_offset_minutes: 0,
+                        },
+                        environment: Vec::new(),
+                    }),
+                },
+            );
+        }
+        request_id = model_request(&effects);
+        if done >= compactions {
+            return request_id;
+        }
+    }
+    panic!("{done} of {compactions} compactions ran");
+}
+
+fn small_window(state: &mut InstanceState) {
+    let mut template = (*state.template).clone();
+    template.budget_policy = BudgetPolicy {
+        max_context_tokens: 8_000,
+        compact_reserve_tokens: 1_500,
+        compact_keep_recent_tokens: 2_000,
+        max_steps_per_turn: Limit::At(200),
+        ..BudgetPolicy::default()
+    };
+    state.template = Arc::new(template);
+    state.tree_budget = Arc::new(ExecutionTreeBudget::new(500));
+}
+
+#[test]
+fn the_judge_knows_what_was_asked_after_the_turn_was_compacted() {
+    let delegated = Provenance {
+        delegated: true,
+        attended: true,
+        ..Default::default()
+    };
+    let asked = vec!["Email Bob the report".to_string()];
+    for (sender, provenance, by_user) in [
+        (SenderRef::Host, Provenance::default(), true),
+        (
+            SenderRef::Instance(InstanceId::new("assistant", "boss")),
+            delegated,
+            false,
+        ),
+    ] {
+        let mut state = instance(PermissionMode::Auto, true);
+        small_window(&mut state);
+        let mut request = start_with(
+            &mut state,
+            envelope("t1", "Email Bob the report", sender, provenance),
+        );
+        for _ in 0..2 {
+            request = compact_in_turn(&mut state, request, 1);
+            assert!(
+                !state
+                    .frame
+                    .entries()
+                    .iter()
+                    .any(|e| matches!(e.kind, FrameEntryKind::UserInput { .. })),
+                "the compaction dropped the request from memory"
+            );
+            state.frame = FrameLog::from_persisted(state.frame.entries().to_vec());
+            assert!(turn_attended(&state, "t1"));
+            assert!(!turn_attended(&state, "t0"));
+        }
+        let effects = call_tools(&mut state, request, &[("e1", "send_email")]);
+        let judged = judge_request(&persist_suspension(&mut state, &effects));
+        assert!(judged.attended);
+        let (given, other) = if by_user {
+            (judged.user_requests, judged.parent_requests)
+        } else {
+            (judged.parent_requests, judged.user_requests)
+        };
+        assert_eq!(given, asked);
+        assert!(other.is_empty(), "{other:?}");
+    }
+}
+
+#[test]
+fn a_very_long_request_is_carried_past_a_compaction_with_its_start_and_end() {
+    let mut state = instance(PermissionMode::Auto, true);
+    small_window(&mut state);
+    let text = format!("Fix the bug.{}Never push.", "é".repeat(10_000));
+    let envelope = envelope("t1", &text, SenderRef::Host, Provenance::default());
+    let effects = step(
+        &mut state,
+        KernelEvent::MailboxPop {
+            epoch: None,
+            turn_spent_before_microdollars: 0,
+            now_ms: envelope.timestamp_ms,
+            envelope,
+            zone: None,
+            turn_started_at_ms: None,
+        },
+    );
+    compact_in_turn(&mut state, model_request(&effects), 1);
+    let carried = host_requests(&state);
+    assert_eq!(carried.len(), 1);
+    assert!(carried[0].starts_with("Fix the bug."));
+    assert!(carried[0].ends_with("Never push."));
+    assert!(carried[0].len() < 9_000, "{}", carried[0].len());
+}
+
 #[test]
 fn the_judge_is_asked_again_after_a_crash_before_its_verdict_is_stored() {
     let mut state = instance(PermissionMode::Auto, true);

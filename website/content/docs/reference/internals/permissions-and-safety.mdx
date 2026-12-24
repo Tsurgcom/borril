@@ -112,7 +112,8 @@ flowchart LR
 ```
 
 - For `Decision::Judge`, the kernel emits `PersistSuspension`. The host sees no approval prompt yet.
-- `JudgeToolCall` sends the user requests and the proposed call to the judge model. Tool output and reasoning stay out.
+- `JudgeToolCall` sends the last three user requests and the proposed call to the judge model. Tool output and reasoning stay out.
+- A compaction carries those requests on its `EpochContext` entry, so the judge still reads them after the messages were summarized. A request over 8 KiB keeps its first and last 4 KiB.
 - The runtime stores `JudgeVerdictReady` with the suspension before execution.
 
 A judge approval covers one call and never becomes a grant.
