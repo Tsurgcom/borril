@@ -2475,7 +2475,7 @@ class Agent:
             current = owners.get(t.name)
             if (
                 held is not None
-                and held.fn is not t.fn
+                and held.fn != t.fn
                 and current is not self
                 and current != owner
             ):

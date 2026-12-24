@@ -1010,6 +1010,29 @@ asyncio.run(main())
             ]
         self.assertEqual(seen, ["shop"])
 
+    async def test_agents_sharing_a_client_may_share_a_bound_method(self) -> None:
+        class Database:
+            def lookup(self) -> str:
+                """Look something up."""
+                return "found"
+
+        database = Database()
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            name="first",
+            tools=[database.lookup],
+            provider=ProviderSpec.scripted("anthropic", [[("lookup", {})], "ok"]),
+            borrild_bin=BORRILD_BIN,
+        ) as first:
+            second = Agent(
+                model="anthropic/claude-sonnet-5-5",
+                name="second",
+                tools=[database.lookup],
+                client=first.client,
+            )
+            await second.start()
+            self.assertEqual((await second.run("look it up")).text, "ok")
+
     async def test_an_empty_scripted_provider_connects_and_answers_nothing(
         self,
     ) -> None:
