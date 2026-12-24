@@ -162,6 +162,73 @@ async fn at_the_cap_the_turn_wraps_up_within_the_allowance_and_never_passes_the_
 }
 
 #[tokio::test]
+async fn a_call_that_sends_hidden_reasoning_again_reserves_its_input() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            vec![
+                ProviderEvent::ReasoningBlock(borril_kernel::ReasoningBlock {
+                    provider_kind: "openai_reasoning".into(),
+                    id: Some("rs_1".into()),
+                    text: None,
+                    signature: None,
+                    encrypted_content: Some("e".repeat(80_000)),
+                }),
+                ProviderEvent::ToolCallReady {
+                    index: 0,
+                    call_id: "c1".into(),
+                    name: "lookup".into(),
+                    args: json!({"query": "c1"}),
+                },
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage {
+                        input_tokens: 1_000,
+                        output_tokens: 20_050,
+                        reasoning_tokens: 20_000,
+                        ..Default::default()
+                    },
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta("Done.".into()),
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage {
+                        input_tokens: 21_100,
+                        output_tokens: 10,
+                        ..Default::default()
+                    },
+                },
+            ],
+        ],
+    ));
+    let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rt = wrap_up_runtime(provider.clone(), 0, lookups).await;
+    rt.register_pricing(
+        "demo-1",
+        ModelPricing {
+            input_per_mtok_usd: 10.0,
+            cached_read_per_mtok_usd: 1.0,
+            cache_write_per_mtok_usd: 10.0,
+            output_per_mtok_usd: 10.0,
+            ..ModelPricing::FREE
+        },
+    );
+    rt.session("assistant", "user-1")
+        .run("research this")
+        .await
+        .unwrap();
+    let granted = provider.seen_overrides()[1].max_output_tokens.unwrap();
+    let dearest = 10 * (21_050 + 21_100 + u64::from(granted));
+    assert!(
+        dearest <= 500_000,
+        "a reply of the granted {granted} tokens would bring the turn to {dearest}"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_zero_allowance_ends_the_turn_at_the_cap_with_a_closing_message() {
     let script: Vec<_> = (1..=6).map(|i| dime_tool_call(&format!("c{i}"))).collect();
     let provider = Arc::new(ScriptedProvider::new("mock", script));

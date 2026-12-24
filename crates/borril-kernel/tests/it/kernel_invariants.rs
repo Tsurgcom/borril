@@ -9407,3 +9407,81 @@ fn failed_pruning_between_turns_is_summarized_only_for_a_person_who_asked() {
     let e = step(&mut s, failed());
     assert_eq!(summary_reason(&e), Some(CompactionReason::Manual));
 }
+
+fn tool_loop_estimate(reasoning_blocks: Vec<borril_kernel::ReasoningBlock>) -> (u32, u32) {
+    let mut state = new_instance(10, false);
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let (request_id, input_tokens, _) = compact_until_model_call(&mut state, effects, "");
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id,
+            response: ModelResponse {
+                text: None,
+                structured_output: None,
+                tool_calls: vec![PendingToolCall::new(
+                    "c1",
+                    "check_sympy",
+                    json!({"expr": 1}),
+                )],
+                reasoning_blocks,
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage {
+                    input_tokens,
+                    output_tokens: 20_050,
+                    reasoning_tokens: 20_000,
+                    ..Default::default()
+                },
+            },
+        },
+    );
+    let batch_id = first_batch_id(&effects);
+    step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+    let effects = step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: "c1".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!({"ok": true}),
+                raw_byte_len: 11,
+                profile_patch: None,
+                trust: TrustLevel::Trusted,
+                details: None,
+                attachments: vec![],
+            },
+            now_ms: 1_000,
+        },
+    );
+    let next = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request, .. } => Some(request.estimated_input_tokens),
+            _ => None,
+        })
+        .expect("the turn goes on");
+    (input_tokens, next)
+}
+
+#[test]
+fn the_context_estimate_counts_hidden_reasoning_that_is_sent_again() {
+    let hidden = borril_kernel::ReasoningBlock {
+        provider_kind: "openai_reasoning".into(),
+        id: Some("rs_1".into()),
+        text: None,
+        signature: None,
+        encrypted_content: Some("e".repeat(80_000)),
+    };
+    let (first, next) = tool_loop_estimate(vec![hidden]);
+    assert!(
+        (first + 20_050..first + 20_200).contains(&next),
+        "{first} {next}"
+    );
+
+    let (first, next) = tool_loop_estimate(vec![]);
+    assert!(
+        (first + 50..first + 200).contains(&next),
+        "reasoning that isn't sent again takes no room: {first} {next}"
+    );
+}

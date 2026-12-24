@@ -110,9 +110,9 @@ A retry waits in `BackoffWait` and is driven by a `ScheduleBackoff` effect. It d
 The kernel estimates the size of the next request without calling a tokenizer. `FrameLog` (`borril-kernel/src/frame.rs`) keeps two measures:
 
 - A rough estimate from the byte size of each visible entry.
-- A usage anchor: after each model call, the provider's reported input tokens, the sequence of the last entry they covered, and the ratio of the real count to the rough estimate, clamped between 0.5 and 1.6.
+- A usage anchor: after each model call, the provider's reported input, output and reasoning tokens, the sequence of the last entry the input covered, and the ratio of the real count to the rough estimate, clamped between 0.5 and 1.6.
 
-With an anchor, the estimate is the anchored count plus the rough size of newer entries, starting with the model's reply, scaled by the ratio. Without one, as after an undo, a compaction or a reload, it is the rough estimate plus the static prefix.
+With an anchor, the estimate is the anchored input, plus the model's reply, plus the rough size of newer entries scaled by the ratio. The reply counts as the larger of its reported output and its scaled rough size. Its reasoning counts when it is sent again, which the text of the entry can't show when the provider encrypts it. Without one, as after an undo, a compaction or a reload, it is the rough estimate plus the static prefix.
 
 An undo that hides the anchored entries clears the anchor, so a stale count never survives a head move.
 

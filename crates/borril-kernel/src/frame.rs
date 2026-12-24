@@ -272,8 +272,34 @@ pub struct FrameEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageAnchor {
     pub last_prompt_tokens: u32,
+    /// The size of the reply to that prompt, reasoning included.
+    pub reply_tokens: u32,
+    /// How much of the reply was reasoning.
+    pub reasoning_tokens: u32,
     pub anchor_seq: u64,
     pub calibrated_ratio: f32,
+}
+
+impl UsageAnchor {
+    /// Returns how many tokens the provider counted for the reply that `entry` holds, or `None`
+    /// when it holds none. Reasoning counts only when the entry keeps it, because it is sent
+    /// again with the next request; its text can be hidden, so the entry doesn't show its size.
+    fn reply_size(&self, entry: &FrameEntry) -> Option<u32> {
+        let reasoning_blocks = match &entry.kind {
+            FrameEntryKind::AssistantText {
+                reasoning_blocks, ..
+            }
+            | FrameEntryKind::AssistantToolCalls {
+                reasoning_blocks, ..
+            } => reasoning_blocks,
+            _ => return None,
+        };
+        Some(if reasoning_blocks.is_empty() {
+            self.reply_tokens.saturating_sub(self.reasoning_tokens)
+        } else {
+            self.reply_tokens
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,6 +555,8 @@ impl FrameLog {
         let ratio = (usage.input_tokens as f32 / rough as f32).clamp(0.5, 1.6);
         self.usage_anchor = Some(UsageAnchor {
             last_prompt_tokens: usage.input_tokens,
+            reply_tokens: usage.output_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
             anchor_seq: self.last_seq(),
             calibrated_ratio: ratio,
         });
@@ -542,17 +570,22 @@ impl FrameLog {
     ) -> u32 {
         match &self.usage_anchor {
             Some(anchor) if anchor.anchor_seq >= checkpoint_seq => {
-                let delta_rough: u32 = self
-                    .entries
-                    .iter()
-                    .filter(|e| e.seq > anchor.anchor_seq)
-                    .map(estimate_entry_tokens)
-                    .sum();
-                let scaled_delta = ((delta_rough as f32) * anchor.calibrated_ratio).ceil() as u32;
+                let scaled = |rough: u32| (rough as f32 * anchor.calibrated_ratio).ceil() as u32;
+                let mut added_rough = 0u32;
+                let mut reply = None;
+                for entry in self.entries.iter().filter(|e| e.seq > anchor.anchor_seq) {
+                    let rough = estimate_entry_tokens(entry);
+                    match anchor.reply_size(entry) {
+                        Some(reported) if reply.is_none() => {
+                            reply = Some(reported.max(scaled(rough)));
+                        }
+                        _ => added_rough = added_rough.saturating_add(rough),
+                    }
+                }
                 anchor
                     .last_prompt_tokens
-                    .saturating_add(scaled_delta)
-                    .max(anchor.last_prompt_tokens)
+                    .saturating_add(reply.unwrap_or(0))
+                    .saturating_add(scaled(added_rough))
             }
             _ => self
                 .rough_estimate_tokens_since(checkpoint_seq, compaction_summary)
