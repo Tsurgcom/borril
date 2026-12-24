@@ -617,6 +617,31 @@ class TestClosingWhileReconnecting(TransportCase):
         self.assertEqual(self.peer.methods().count("host.hello"), 1)
         self.assertTrue((await client.daemon_stats())["ok"])
 
+    async def test_close_works_at_every_step_of_a_starting_reconnect(self) -> None:
+        for steps in range(8):
+            with self.subTest(steps=steps):
+                client = await self.connect(role="host", auto_reconnect=True)
+                assert self.peer.writer is not None
+                self.peer.writer.close()
+                while client._reconnect_task is None:
+                    await asyncio.sleep(0)
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                await client.close()
+                self.assertIsNone(client._writer)
+
+    async def test_close_works_after_a_cancelled_close(self) -> None:
+        for steps in range(20):
+            with self.subTest(steps=steps):
+                client = await self.connect(role="client")
+                closing = asyncio.ensure_future(client.close())
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                closing.cancel()
+                await asyncio.wait({closing})
+                await client.close()
+                self.assertIsNone(client._writer)
+
 
 if __name__ == "__main__":
     unittest.main()

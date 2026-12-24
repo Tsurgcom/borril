@@ -35,6 +35,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 - Answering an approval, or cancelling the turn that waits for it, finds the right turn after a failed proactive check or after old events were pruned. The answer's stream could name another turn and never end, and the cancellation did nothing.
 - Python: `close()` ends a reconnect that is under way. The client could connect again after `close()` had returned and take the host slot. `connect()` during a reconnect replaces it.
+- Python: `close()`, or a `connect()` that replaces a reconnect, no longer raises `CancelledError` when it meets a reconnect that has just begun or follows a `close()` that was cancelled.
 - An error that keeps an agent from starting in the native terminal is raised by `agent.repl()` instead of being dropped.
 - A recall query that contains a NUL character works on SQLite, as it does on Postgres.
 - OpenCode Go works through provider-soup again. It refuses requests without a session ID (`MissingSessionID`), and provider-soup now sends one for each conversation. Update provider-soup to get this. `borril` tells it which conversation a request belongs to, so the ID stays the same after a compaction.

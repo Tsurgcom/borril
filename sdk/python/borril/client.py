@@ -1862,7 +1862,11 @@ class BorrilClient:
             return self._hello
 
     async def _connect(self) -> dict[str, Any]:
-        if self._writer is not None or self._reconnect_task is not None:
+        if (
+            self._writer is not None
+            or self._managed_proc is not None
+            or self._reconnect_task is not None
+        ):
             await self.close()
 
         self.role = self._effective_role()
@@ -1918,12 +1922,12 @@ class BorrilClient:
         try:
             async with self._write_lock:
                 if self._writer is not None:
+                    writer, self._writer = self._writer, None
                     try:
-                        self._writer.close()
-                        await self._writer.wait_closed()
+                        writer.close()
+                        await writer.wait_closed()
                     except Exception:
                         pass
-                    self._writer = None
             self._reader = None
             self._fail_pending(BorrilConnectionLost("borrild connection lost"))
 
@@ -2176,12 +2180,12 @@ class BorrilClient:
                                 )
                     except Exception:
                         pass
-                    self._writer.close()
+                    writer, self._writer = self._writer, None
+                    writer.close()
                     try:
-                        await self._writer.wait_closed()
+                        await writer.wait_closed()
                     except Exception:
                         pass
-                    self._writer = None
             self._reader = None
 
             self._fail_pending_and_close_subscribers(
