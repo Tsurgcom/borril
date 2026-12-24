@@ -235,6 +235,18 @@ test("mismatches are explained as the Python SDK explains them", async () => {
   }
 });
 
+test("an integer JavaScript cannot hold exactly is refused", async () => {
+  const { id } = JSON.parse('{"id": 9007199254740993}') as { id: number };
+  for (const value of [id, -id, 1e300]) {
+    await assert.rejects(read(s.integer(), value), {
+      message:
+        "argument 'value' must be an integer from -9007199254740991 to 9007199254740991; " +
+        "a larger one cannot be read exactly",
+    });
+  }
+  assert.equal(await read(s.integer(), Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER);
+});
+
 test("null is accepted wherever a schema includes it", async () => {
   const query = s.object({ key: s.nullable(s.union([s.integer(), s.string()])) });
   assert.deepEqual(await read(query, { key: null }), { key: null });

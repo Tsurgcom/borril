@@ -218,6 +218,8 @@ These annotations map to JSON Schema: `str`, `int`, `float`, `bool`, `list[T]`, 
 
 `s` has a builder for each kind of value: `s.string`, `s.number`, `s.integer`, `s.boolean`, `s.enum`, `s.literal`, `s.array`, `s.object`, `s.record`, `s.tuple`, `s.union`, `s.nullable` and `s.unknown`. The last argument of each, except `s.literal`, is the description.
 
+`s.integer` refuses numbers beyond 2^53 - 1, which JavaScript can't hold exactly. Use `s.string` for IDs that can be larger, such as 64-bit database keys, and have your other tools return them as strings too.
+
 A required `s.nullable` field tells the model that it may pass `null`. With `.optional()` or `.default()`, the model leaves the field out instead.
 
 If you already use Zod, Valibot or ArkType, pass one of its objects as `params` instead:

@@ -375,7 +375,19 @@ function scalar(type: string, article: string, accepts: (value: unknown) => bool
 
 const STRING = scalar("string", "a", (value) => typeof value === "string");
 const NUMBER = scalar("number", "a", (value) => typeof value === "number");
-const INTEGER = scalar("integer", "an", (value) => Number.isInteger(value));
+const ANY_INTEGER = scalar("integer", "an", (value) => Number.isInteger(value));
+const INTEGER: Rule = {
+  ...ANY_INTEGER,
+  check: (name, value) => {
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new ToolArgumentError(
+        `argument '${name}' must be an integer from ${Number.MIN_SAFE_INTEGER} to ` +
+          `${Number.MAX_SAFE_INTEGER}; a larger one cannot be read exactly`,
+      );
+    }
+    return ANY_INTEGER.check(name, value);
+  },
+};
 const BOOLEAN = scalar("boolean", "a", (value) => typeof value === "boolean");
 const UNKNOWN: Rule = { kind: "unknown", json: () => ({}), check: (_name, value) => value };
 const NULL: Rule = {
@@ -632,7 +644,8 @@ export const s = {
    */
   number: (description?: string): Schema<number> => make(NUMBER, description),
   /**
-   * Accepts a whole number.
+   * Accepts a whole number that a JavaScript number holds exactly, so up to 2^53 - 1 either side of
+   * zero. Use `string` for larger IDs.
    *
    * @param description - What the model is told about the value.
    */

@@ -511,6 +511,15 @@ class TestToolInvocation(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(seen["sync_thread"], loop_thread)
         self.assertEqual(seen["async_thread"], loop_thread)
 
+    async def test_a_large_integer_arrives_exactly(self) -> None:
+        @tool
+        def find(row: int) -> str:
+            """Find a row."""
+            return str(row)
+
+        args = find.validate_and_coerce(json.loads('{"row": 9007199254740993}'))
+        self.assertEqual(await find.invoke(None, args), "9007199254740993")
+
     async def test_a_sync_tool_that_raises_stop_iteration_fails_at_once(self) -> None:
         @tool
         def first(items: list[str]) -> str:
