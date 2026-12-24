@@ -80,6 +80,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted,
         deletion_waits_out_a_live_foreign_lease_and_takes_over_an_expired_one,
         an_exclusive_owner_takes_over_leases_of_dead_boots_at_once,
+        orphaned_leases_are_released_a_page_at_a_time,
         a_fork_copies_history_and_leaves_the_source_alone,
         events_since_pages_in_order_per_instance,
         a_recreated_instance_continues_above_its_erased_event_seqs,
@@ -432,14 +433,14 @@ async fn a_decided_tool_call_is_durable_before_it_runs<B: ConformanceBackend>(
     );
     assert_eq!(
         store
-            .reap_orphaned_leases("second-boot", 33_000, false)
+            .reap_orphaned_leases("second-boot", 33_000, false, 100)
             .await
             .unwrap(),
         [id.canonical()]
     );
     assert!(
         store
-            .reap_orphaned_leases("second-boot", 34_000, false)
+            .reap_orphaned_leases("second-boot", 34_000, false, 100)
             .await
             .unwrap()
             .is_empty()
@@ -2818,7 +2819,7 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
     for (boot, exclusive) in [("boot-2", false), ("boot-1", true)] {
         assert!(
             store
-                .reap_orphaned_leases(boot, 1_007, exclusive)
+                .reap_orphaned_leases(boot, 1_007, exclusive, 100)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -2827,7 +2828,7 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
     }
     assert_eq!(
         store
-            .reap_orphaned_leases("boot-2", 1_007, true)
+            .reap_orphaned_leases("boot-2", 1_007, true, 100)
             .await
             .unwrap(),
         [id.canonical()]
@@ -3066,13 +3067,13 @@ async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBacke
 
         let next_boot = format!("boot-{}", cycle + 1);
         let not_yet = store
-            .reap_orphaned_leases(&next_boot, base_ts + 500, false)
+            .reap_orphaned_leases(&next_boot, base_ts + 500, false, 100)
             .await
             .expect("reap live");
         assert!(not_yet.is_empty());
 
         let reaped = store
-            .reap_orphaned_leases(&next_boot, base_ts + 35_000, false)
+            .reap_orphaned_leases(&next_boot, base_ts + 35_000, false, 100)
             .await
             .expect("reap expired");
         assert_eq!(reaped, vec![id.canonical()]);
@@ -3108,6 +3109,7 @@ async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBacke
             &format!("boot-{}", max + 1),
             100_000 * u64::from(max) + 35_000,
             false,
+            100,
         )
         .await
         .expect("reap 3");
@@ -3824,6 +3826,64 @@ async fn an_exclusive_owner_takes_over_leases_of_dead_boots_at_once<B: Conforman
     );
     let deleted = store.delete_instance(&id, "boot", 40).await.unwrap();
     assert_eq!(deleted.subagents, vec![kid.canonical()]);
+}
+
+async fn orphaned_leases_are_released_a_page_at_a_time<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let ids: Vec<_> = (0..5)
+        .map(|n| InstanceId::new("boss", format!("user-{n}")))
+        .collect();
+    for id in &ids {
+        store
+            .enqueue_mailbox(id, &sample_envelope(&id.key, 1), None)
+            .await
+            .unwrap();
+        let lease = store
+            .claim_and_hydrate(id, "dead-boot", 1_000, 10)
+            .await
+            .unwrap();
+        store
+            .pop_mailbox_fenced(id, lease.fence)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let live = InstanceId::new("boss", "live");
+    store
+        .claim_and_hydrate(&live, "other-boot", 60_000, 10)
+        .await
+        .unwrap();
+
+    let mut released = Vec::new();
+    for expected in [2, 2, 1, 0] {
+        let page = store
+            .reap_orphaned_leases("boot", 2_000, false, 2)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), expected, "after {released:?}");
+        released.extend(page);
+    }
+    released.sort();
+    let mut wanted: Vec<_> = ids.iter().map(InstanceId::canonical).collect();
+    wanted.sort();
+    assert_eq!(released, wanted);
+
+    let mut queued = Vec::new();
+    loop {
+        let page = store
+            .list_recovery_queue_page(2, queued.last())
+            .await
+            .unwrap();
+        let last = page.len() < 2;
+        queued.extend(page);
+        if last {
+            break;
+        }
+    }
+    assert_eq!(queued, ids);
 }
 
 async fn the_event_log_keeps_its_identity_until_replaced_or_renewed<B: ConformanceBackend>(

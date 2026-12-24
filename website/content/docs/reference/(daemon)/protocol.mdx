@@ -1201,7 +1201,7 @@ If the host connection closes while callbacks are pending, they fail with `-3200
 | `-32006` | Timeout | A callback to the host timed out. |
 | `-32007` | Daily spend limit | The user reached their daily spend cap. `data` holds the spend. |
 | `-32008` | Confirmation required | A model switch needs a person's confirmation. `data` holds the dialog. |
-| `-32009` | Overloaded | From `0.16`: the connection's request queue is full. `data`: `{"retry_after_ms", "max_inflight", "max_queued"}`; retry after `retry_after_ms`. |
+| `-32009` | Overloaded | From `0.16`: nothing was changed; retry after `data.retry_after_ms`. Either the connection's request queue is full, and `data` also has `max_inflight` and `max_queued`, or another process still holds the session's lease. |
 | `-32010` | Idempotency conflict | From `0.16`: an `idempotency_key` reused for a different message. `data`: `{"idempotency_key", "turn_id"}`, the original turn. |
 | `-32011` | Already answered | From `0.16`: the interaction was answered first by someone else. `data` holds the winning answer. |
 | `-32012` | Interaction not pending | From `0.16`: the session is not waiting on that interaction. `data`: `{"interaction_id", "pending_interaction_id"}`. |

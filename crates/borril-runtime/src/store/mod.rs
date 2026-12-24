@@ -1141,14 +1141,19 @@ pub trait BorrilStore: Send + Sync {
         Ok(last.map(|event| event.turn_id))
     }
 
-    /// Releases the leases of active instances that another boot left: those that expired
-    /// by `now_ms`, or, when `exclusive` says no other process can use the store, all of
-    /// them. Returns the instances it released.
+    /// Releases the leases of at most `limit` active instances that another boot left: those
+    /// that expired by `now_ms`, or, when `exclusive` says no other process can use the
+    /// store, any of them. Returns the instances it released, so fewer than `limit` means
+    /// none is left.
+    ///
+    /// A claimed turn whose stored tool calls can't be read ends as `RecoveryRequired`
+    /// instead of failing the page.
     async fn reap_orphaned_leases(
         &self,
         current_boot_id: &str,
         now_ms: u64,
         exclusive: bool,
+        limit: usize,
     ) -> Result<Vec<String>, StoreError>;
 
     async fn checkpoint_wal(&self) -> Result<(), StoreError>;
@@ -1265,6 +1270,8 @@ pub trait BorrilStore: Send + Sync {
         counts_attempt: bool,
     ) -> Result<(), StoreError>;
 
+    /// Lists instances after `after_instance`, in ID order, that have queued messages and no
+    /// owner. A row whose instance ID is malformed is left out.
     async fn list_recovery_queue_page(
         &self,
         limit: usize,

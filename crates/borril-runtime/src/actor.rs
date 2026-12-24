@@ -230,14 +230,14 @@ impl EventBus {
             buffered_host: None,
             buffered_delta: None,
             missed_events: 0,
-            _watch: None,
+            watch: None,
         }
     }
 
     pub fn subscribe_agent_events(&self) -> AgentEventSubscription {
         AgentEventSubscription {
             rx: self.agent_tx.subscribe(),
-            _watch: None,
+            watch: None,
         }
     }
 
@@ -256,10 +256,15 @@ impl Default for EventBus {
 
 pub struct AgentEventSubscription {
     pub rx: event_channel::Receiver<SequencedAgentEvent>,
-    _watch: Option<crate::watch::WatchGuard>,
+    watch: Option<crate::watch::WatchGuard>,
 }
 
 impl AgentEventSubscription {
+    /// Whether the subscription follows the instance across residencies rather than one resident.
+    pub(crate) fn watches(&self) -> bool {
+        self.watch.is_some()
+    }
+
     pub async fn recv(&mut self) -> Option<AgentEvent> {
         match self.rx.recv().await {
             Ok(ev) => Some(ev.event),
@@ -363,7 +368,7 @@ pub struct EventSubscription {
     buffered_host: Option<SequencedHostEvent>,
     buffered_delta: Option<TextDeltaEvent>,
     missed_events: u64,
-    _watch: Option<crate::watch::WatchGuard>,
+    watch: Option<crate::watch::WatchGuard>,
 }
 
 impl EventSubscription {
@@ -372,14 +377,14 @@ impl EventSubscription {
     }
 
     pub(crate) fn guarded(mut self, guard: crate::watch::WatchGuard) -> Self {
-        self._watch = Some(guard);
+        self.watch = Some(guard);
         self
     }
 
     pub(crate) fn agent_only(self) -> AgentEventSubscription {
         AgentEventSubscription {
             rx: self.agent_rx,
-            _watch: self._watch,
+            watch: self.watch,
         }
     }
 

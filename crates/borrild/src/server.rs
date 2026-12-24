@@ -63,6 +63,7 @@ pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 64;
 
 const OVERLOAD_VERSION: &str = "0.16";
 const OVERLOAD_RETRY_AFTER_MS: u64 = 100;
+const LEASED_RETRY_MS: u64 = 1_000;
 
 const OUTBOX_CATCH_UP_INTERVAL: Duration = Duration::from_millis(250);
 const OUTBOX_PAGE_SIZE: usize = 500;
@@ -3854,6 +3855,10 @@ fn runtime_rpc_error(e: RuntimeError) -> RpcError {
             ..RpcError::internal(e.to_string())
         },
         RuntimeError::Validation(message) => RpcError::validation(message.clone()),
+        RuntimeError::Store(StoreError::AlreadyLeased { .. }) => RpcError::overloaded(
+            format!("{e}; nothing was changed, so try again when its lease ends"),
+            json!({ "retry_after_ms": LEASED_RETRY_MS }),
+        ),
         RuntimeError::NotFound(_)
         | RuntimeError::UnknownTemplate(_)
         | RuntimeError::UnknownProvider(_)
@@ -3863,7 +3868,6 @@ fn runtime_rpc_error(e: RuntimeError) -> RpcError {
         | RuntimeError::InvalidResume { .. }
         | RuntimeError::SubagentNotAllowed { .. }
         | RuntimeError::SubagentDepthExceeded { .. }
-        | RuntimeError::Store(StoreError::AlreadyLeased { .. })
         | RuntimeError::Store(StoreError::InvalidId(_))
         | RuntimeError::Store(StoreError::IdempotencyConflict { .. }) => {
             RpcError::validation(e.to_string())
@@ -8055,6 +8059,15 @@ mod tests {
     use super::*;
     use crate::wire::read_frame;
     use borril_runtime::{OutputHygiene, SqliteStore};
+
+    #[test]
+    fn a_request_for_a_leased_session_is_refused_as_retryable() {
+        let error = runtime_rpc_error(RuntimeError::Store(StoreError::AlreadyLeased {
+            instance_id: "support:ada".into(),
+        }));
+        assert_eq!(error.code, crate::wire::OVERLOADED_CODE);
+        assert!(error.data.unwrap()["retry_after_ms"].as_u64().unwrap() > 0);
+    }
 
     #[tokio::test]
     async fn a_frame_over_the_limit_is_replaced_by_a_small_one() {

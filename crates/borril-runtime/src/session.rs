@@ -4,8 +4,8 @@ use crate::events::AgentEvent;
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::schedules::{NewSchedule, ScheduleAt};
 use crate::store::{
-    InstanceDeletion, InstanceExport, NotebookDoc, NotebookEntry, NotebookUsage, Schedule,
-    SubagentRecord,
+    DurableEventRecord, InstanceDeletion, InstanceExport, NotebookDoc, NotebookEntry,
+    NotebookUsage, Schedule, SubagentRecord,
 };
 use crate::subagent::SubagentResult;
 use borril_kernel::{
@@ -119,15 +119,9 @@ async fn recover_turn_terminal(
             .filter(|rec| rec.event_seq < end_exclusive)
             .map(|rec| rec.event_seq)
             .min()?;
-        if let Some(found) = records.iter().rev().find(|rec| {
-            rec.event_seq < end_exclusive
-                && rec.turn_id == turn_id
-                && matches!(
-                    rec.event,
-                    HostEvent::TurnFinished { .. } | HostEvent::TurnSuspended { .. }
-                )
-        }) {
-            return AgentEvent::from_host_event(&found.event);
+        let earlier = records.iter().filter(|rec| rec.event_seq < end_exclusive);
+        if let Some(progress) = last_progress(earlier, turn_id) {
+            return ending(progress);
         }
         if oldest <= 1 {
             return None;
@@ -135,6 +129,98 @@ async fn recover_turn_terminal(
         end_exclusive = oldest;
     }
     None
+}
+
+/// The last stored event that says where a turn stands: ended, waiting or answered.
+fn last_progress<'a>(
+    records: impl DoubleEndedIterator<Item = &'a DurableEventRecord>,
+    turn_id: &str,
+) -> Option<&'a HostEvent> {
+    records
+        .rev()
+        .filter(|rec| rec.turn_id == turn_id)
+        .map(|rec| &rec.event)
+        .find(|event| {
+            matches!(
+                event,
+                HostEvent::TurnFinished { .. }
+                    | HostEvent::TurnSuspended { .. }
+                    | HostEvent::InteractionAnswered { .. }
+            )
+        })
+}
+
+fn ending(progress: &HostEvent) -> Option<AgentEvent> {
+    match progress {
+        HostEvent::InteractionAnswered { .. } => None,
+        event => AgentEvent::from_host_event(event),
+    }
+}
+
+const STORE_POLL: Duration = Duration::from_secs(1);
+
+/// Follows a turn through the store while no resident of this runtime is known to run it: its
+/// session may still be leased to a process that died or to one that is alive.
+struct StoreFollower {
+    seen_seq: Option<u64>,
+    next_poll: tokio::time::Instant,
+}
+
+enum Stored {
+    Ended(Box<AgentEvent>),
+    Pending,
+    Gone,
+}
+
+impl StoreFollower {
+    fn new() -> Self {
+        Self {
+            seen_seq: None,
+            next_poll: tokio::time::Instant::now() + STORE_POLL,
+        }
+    }
+
+    async fn poll(
+        &mut self,
+        runtime: &BorrilRuntime,
+        instance_id: &InstanceId,
+        turn_id: &str,
+    ) -> Stored {
+        const PAGE: usize = 256;
+        self.next_poll = tokio::time::Instant::now() + STORE_POLL;
+        let stopping = runtime.inner().is_shutting_down();
+        let info = match runtime.store().inspect_instance(instance_id).await {
+            Ok(Some(info)) => info,
+            Err(_) if !stopping => return Stored::Pending,
+            _ => return Stored::Gone,
+        };
+        let ended = match self.seen_seq {
+            None => {
+                self.seen_seq = Some(info.latest_event_seq);
+                recover_turn_terminal(runtime, instance_id, turn_id).await
+            }
+            Some(mut seen) => {
+                let mut ended = None;
+                while let Ok(records) = runtime.store().events_since(instance_id, seen, PAGE).await
+                {
+                    seen = records.last().map_or(seen, |rec| rec.event_seq);
+                    if let Some(progress) = last_progress(records.iter(), turn_id) {
+                        ended = ending(progress);
+                    }
+                    if records.len() < PAGE {
+                        break;
+                    }
+                }
+                self.seen_seq = Some(seen);
+                ended
+            }
+        };
+        match ended {
+            Some(event) => Stored::Ended(Box::new(event)),
+            None if !stopping && info.mailbox_queued + info.mailbox_claimed > 0 => Stored::Pending,
+            None => Stored::Gone,
+        }
+    }
 }
 
 impl TurnStream {
@@ -149,6 +235,7 @@ impl TurnStream {
             instance_id: InstanceId,
             turn_id: String,
             sub: AgentEventSubscription,
+            store: Option<StoreFollower>,
             finished: bool,
             pending_recovery: Option<AgentEvent>,
         }
@@ -157,6 +244,7 @@ impl TurnStream {
             runtime,
             instance_id,
             turn_id: turn_id.clone(),
+            store: sub.watches().then(StoreFollower::new),
             sub,
             finished: false,
             pending_recovery: None,
@@ -174,7 +262,25 @@ impl TurnStream {
             }
 
             loop {
-                match st.sub.recv().await {
+                let received = match &mut st.store {
+                    None => st.sub.recv().await,
+                    Some(store) => {
+                        match tokio::time::timeout_at(store.next_poll, st.sub.recv()).await {
+                            Ok(received) => received,
+                            Err(_) => {
+                                match store.poll(&st.runtime, &st.instance_id, &st.turn_id).await {
+                                    Stored::Ended(event) => {
+                                        st.finished = true;
+                                        return Some((*event, st));
+                                    }
+                                    Stored::Pending => continue,
+                                    Stored::Gone => return None,
+                                }
+                            }
+                        }
+                    }
+                };
+                match received {
                     Some(AgentEvent::Gap { missed, channel }) => {
                         st.pending_recovery =
                             recover_turn_terminal(&st.runtime, &st.instance_id, &st.turn_id).await;
@@ -190,13 +296,16 @@ impl TurnStream {
                         return Some((ev, st));
                     }
                     None => {
-                        st.finished = true;
-                        if let Some(recovered) =
-                            recover_turn_terminal(&st.runtime, &st.instance_id, &st.turn_id).await
-                        {
-                            return Some((recovered, st));
+                        st.sub = st.runtime.subscribe_instance(&st.instance_id).agent_only();
+                        let mut store = StoreFollower::new();
+                        match store.poll(&st.runtime, &st.instance_id, &st.turn_id).await {
+                            Stored::Ended(event) => {
+                                st.finished = true;
+                                return Some((*event, st));
+                            }
+                            Stored::Pending => st.store = Some(store),
+                            Stored::Gone => return None,
                         }
-                        return None;
                     }
                 }
             }

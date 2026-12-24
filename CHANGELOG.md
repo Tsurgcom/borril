@@ -18,6 +18,9 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A turn cut off by a full disk or a database outage is recovered when the store works again, as after a crash. It used to be reported as failed without being stored, keep its session blocked for up to a minute and then run again.
 - An answer to an approval that could not be stored can be given again, instead of being refused as already answered until a restart. One sent just as the turn suspends is no longer lost.
 - On Postgres, a connection that breaks while a commit is being answered no longer applies the change twice. It could record an answer twice, fail the request, or leave a message unanswered.
+- One stored entry that can't be read no longer keeps `borrild` from starting or other sessions from recovering. Its own turn ends with `RecoveryRequired`.
+- After a crash on Postgres, a message to a session the dead daemon still leases is stored and answered once the lease ends, instead of failing with `-32002`. Other requests to that session fail with `-32009` and `retry_after_ms`, and the SDKs retry them.
+- `run` and `stream` in Rust follow a turn that is recovered while they wait, instead of ending without an outcome.
 
 ## [0.4.1] - 2026-12-24
 

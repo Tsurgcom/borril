@@ -167,7 +167,7 @@ Recovery after a crash takes one lease period longer than on SQLite. A clean sto
 
 A Postgres advisory lock proves less than a file lock. If a daemon's connection drops, Postgres frees the lock while the old process may still be running.
 
-A new daemon therefore doesn't take over the leases the previous one held. It waits for them to expire, then resumes the interrupted turns.
+A new daemon therefore doesn't take over the leases the previous one held. It waits for them to expire, then resumes the interrupted turns. A message sent to one of those sessions meanwhile is stored and runs after that.
 
 ### No attach socket
 

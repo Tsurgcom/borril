@@ -343,18 +343,25 @@ impl RuntimeInner {
             if self.is_deleting(&instance_id) || self.is_shutting_down() {
                 continue;
             }
-            let mut owners = self.store.subagent_tree(&instance_id).await?;
-            owners.push(instance_id.clone());
-            if !self.templates_registered(&owners).await {
-                continue;
-            }
-            if let Err(error) = self.delete_instance(&instance_id, false).await {
+            if let Err(error) = self.finish_deletion(&instance_id).await {
                 tracing::warn!(
                     instance_id = %instance_id.canonical(),
                     %error,
                     "could not finish an interrupted deletion"
                 );
             }
+        }
+        Ok(())
+    }
+
+    async fn finish_deletion(
+        self: &Arc<Self>,
+        instance_id: &InstanceId,
+    ) -> Result<(), RuntimeError> {
+        let mut owners = self.store.subagent_tree(instance_id).await?;
+        owners.push(instance_id.clone());
+        if self.templates_registered(&owners).await {
+            self.delete_instance(instance_id, false).await?;
         }
         Ok(())
     }

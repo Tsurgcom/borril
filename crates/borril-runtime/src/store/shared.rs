@@ -501,7 +501,26 @@ pub(crate) enum InterruptedTurn {
     RecoveryRequired,
 }
 
-pub(crate) fn interrupted_turn(entries: &[FrameEntry]) -> InterruptedTurn {
+pub(crate) fn interrupted_turn_of(
+    instance_id: &str,
+    turn_id: &str,
+    entries: Result<Vec<FrameEntry>, StoreError>,
+) -> Result<InterruptedTurn, StoreError> {
+    match entries {
+        Err(StoreError::Serde(error)) => {
+            tracing::warn!(
+                instance_id,
+                turn_id,
+                %error,
+                "an interrupted turn has an unreadable entry, so it ends as RecoveryRequired"
+            );
+            Ok(InterruptedTurn::RecoveryRequired)
+        }
+        entries => Ok(interrupted_turn(&entries?)),
+    }
+}
+
+fn interrupted_turn(entries: &[FrameEntry]) -> InterruptedTurn {
     let settled: std::collections::HashSet<&str> = entries
         .iter()
         .filter_map(|entry| match &entry.kind {

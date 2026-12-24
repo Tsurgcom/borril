@@ -32,11 +32,7 @@ pub(super) use super::shared::{
     SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS,
     TURN_TOOL_ENTRIES_FILTER, artifact_from_row, artifact_summary_from_row, cap_from_sql,
     cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome,
-    interrupted_turn, model_override_text, next_interval_fire, notebook_doc_from_row,
-    notebook_entry_from_row, parse_model_override, parse_permission_mode, permission_mode_text,
-    reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical,
-    split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
-    waiting_instances,
+    interrupted_turn_of, model_override_text, next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_instance_ids, parse_model_override, parse_permission_mode, permission_mode_text, reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical, split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row, waiting_instances,
 };
 use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 
@@ -1500,9 +1496,8 @@ fn reconcile_queued_tool_intents(
     let mut events = Vec::new();
     for (row_id, turn_id, envelope) in rows {
         let turn_id = resolve_mailbox_turn_id(row_id, turn_id, &envelope);
-        if interrupted_turn(&turn_tool_entries(tx, id_str, &turn_id)?)
-            != InterruptedTurn::RecoveryRequired
-        {
+        let entries = turn_tool_entries(tx, id_str, &turn_id);
+        if interrupted_turn_of(id_str, &turn_id, entries)? != InterruptedTurn::RecoveryRequired {
             continue;
         }
         tx.execute(
@@ -1581,7 +1576,8 @@ fn reconcile_claimed_mailbox_rows(
         let max_attempts = max_attempts_raw.max(1) as u32;
         let turn_id = resolve_mailbox_turn_id(row_id, turn_id, &env_json);
         let verdict = if tool_intent_recorded {
-            interrupted_turn(&turn_tool_entries(tx, id_str, &turn_id)?)
+            let entries = turn_tool_entries(tx, id_str, &turn_id);
+            interrupted_turn_of(id_str, &turn_id, entries)?
         } else {
             InterruptedTurn::Resumable { open_calls: false }
         };
@@ -2898,8 +2894,10 @@ impl BorrilStore for SqliteStore {
         current_boot_id: &str,
         now_ms: u64,
         exclusive: bool,
+        limit: usize,
     ) -> Result<Vec<String>, StoreError> {
         let boot_id = current_boot_id.to_owned();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.run_blocking(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2909,11 +2907,13 @@ impl BorrilStore for SqliteStore {
                     "SELECT instance_id, suspended_state_json, next_event_seq FROM instances
                      WHERE lifecycle = 'active'
                        AND (?3 OR lease_expires_at_ms IS NULL OR lease_expires_at_ms < ?1)
-                       AND (owner_boot_id IS NULL OR owner_boot_id != ?2)",
+                       AND (owner_boot_id IS NULL OR owner_boot_id != ?2)
+                     ORDER BY instance_id
+                     LIMIT ?4",
                 )
                 .map_err(map_sql_err)?;
             let orphaned: Vec<(String, Option<String>, i64)> = stmt
-                .query_map(params![now_ms as i64, boot_id, exclusive], |r| {
+                .query_map(params![now_ms as i64, boot_id, exclusive, limit], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .map_err(map_sql_err)?
@@ -2980,24 +2980,17 @@ impl BorrilStore for SqliteStore {
                     "SELECT DISTINCT m.instance_id
                  FROM mailbox m LEFT JOIN instances i ON i.instance_id = m.instance_id
                  WHERE m.status = 'queued' AND m.instance_id > ?1
+                   AND instr(m.instance_id, ':') > 0
                    AND (i.instance_id IS NULL OR i.lifecycle = 'hibernated')
                  ORDER BY m.instance_id LIMIT ?2",
                 )
                 .map_err(map_sql_err)?;
             let rows = stmt
                 .query_map(params![after, limit], |row| row.get::<_, String>(0))
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sql_err)?;
-            let mut page = Vec::new();
-            for row in rows {
-                let canonical = row.map_err(map_sql_err)?;
-                let (template, key) = canonical.split_once(':').ok_or_else(|| {
-                    StoreError::Db(format!(
-                        "invalid instance id in recovery queue: '{canonical}'"
-                    ))
-                })?;
-                page.push(InstanceId::new(template, key));
-            }
-            Ok(page)
+            Ok(parse_instance_ids(rows))
         })
         .await
     }

@@ -207,6 +207,8 @@ Leases last 60 seconds by default<Language only="rust"> (configurable via `Runti
 - **SQLite:** Because the owning process holds an exclusive file lock, any leftover lease belongs to a dead process, so a new owner takes over immediately.
 - **Postgres:** Because multiple machines can share the same database, a new process waits for an existing lease to expire (at most one lease period after a crash).
 
+A message sent while another process still holds the lease is stored and runs once the lease ends. Other requests, such as answering an approval, are refused without changing anything. The SDKs try them again for a while before raising the error.
+
 ### Restarts during a deploy
 
 Borril treats a clean shutdown the same way as a crash. If `borrild` or your app shuts down mid-turn, it releases its leases and leaves the turn in its current state so the next process can recover it right away:

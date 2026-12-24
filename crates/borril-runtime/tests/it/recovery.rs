@@ -1,6 +1,6 @@
 use borril_kernel::{
     EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HostEvent, InstanceId,
-    PendingToolCall, SenderRef, StopReason, TokenUsage, TurnOutcome,
+    PendingToolCall, SenderRef, StopReason, TokenUsage, ToolCallResult, TrustLevel, TurnOutcome,
 };
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{AgentDef, BorrilRuntime, BorrilStore, SqliteStore};
@@ -193,4 +193,229 @@ async fn recovery_required_is_durable_and_the_protected_turn_is_not_replayed() {
         (0, 0, 1)
     );
     runtime.shutdown().await;
+}
+
+async fn answering(store: Arc<SqliteStore>, reply: &str) -> BorrilRuntime {
+    BorrilRuntime::builder()
+        .store(store)
+        .provider(Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![ScriptedProvider::text(reply)],
+        )))
+        .agent(AgentDef::new("agent").model("scripted/demo"))
+        .build()
+        .await
+        .unwrap()
+}
+
+async fn finished_turns(store: &SqliteStore, id: &InstanceId) -> Vec<String> {
+    store
+        .events_since(id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|record| matches!(record.event, HostEvent::TurnFinished { .. }))
+        .map(|record| record.turn_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_message_sent_while_a_dead_owner_holds_the_lease_is_kept_and_answered_once() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let runtime = answering(store.clone(), "answered").await;
+    let session = runtime.session("agent", "ada");
+    let id = session.instance_id().clone();
+    store
+        .claim_and_hydrate(&id, "dead-boot", 2_000, now_ms())
+        .await
+        .unwrap();
+
+    let first = session
+        .send_with_idempotency("hello", "request-1")
+        .await
+        .expect("the message is stored although another owner still holds the lease");
+    let retry = session
+        .send_with_idempotency("hello", "request-1")
+        .await
+        .unwrap();
+    assert_eq!(retry.turn_id(), first.turn_id());
+    let turn_id = first.turn_id().to_string();
+    let result = tokio::time::timeout(Duration::from_secs(10), first.collect_result())
+        .await
+        .expect("the turn runs once the lease expires")
+        .unwrap();
+    assert_eq!(result.text, "answered");
+    assert_eq!(finished_turns(&store, &id).await, [turn_id]);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_message_for_a_session_another_live_owner_runs_ends_with_that_owners_outcome() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let owner = answering(store.clone(), "answered by the owner").await;
+    let other = answering(store.clone(), "never used").await;
+    let id = owner.session("agent", "ada").instance_id().clone();
+    owner.prewarm(&id).await.unwrap();
+
+    let turn = other.session("agent", "ada").send("hello").await.unwrap();
+    let turn_id = turn.turn_id().to_string();
+    let result = tokio::time::timeout(Duration::from_secs(10), turn.collect_result())
+        .await
+        .expect("the sender sees the outcome the owner stored")
+        .unwrap();
+    assert_eq!(result.text, "answered by the owner");
+    assert_eq!(finished_turns(&store, &id).await, [turn_id]);
+    other.shutdown().await;
+    owner.shutdown().await;
+}
+
+const UNREADABLE_RESULT: &str = r#"{"ToolResult":{"from":"a later build"}}"#;
+
+async fn leave_a_turn_with_a_stored_result(store: &dyn BorrilStore, id: &InstanceId, now: u64) {
+    store
+        .enqueue_mailbox(id, &envelope(&id.key, now), None)
+        .await
+        .unwrap();
+    let lease = store
+        .claim_and_hydrate(id, "previous-boot", 1, now - 10_000)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(id, lease.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = |seq, kind| FrameEntry {
+        seq,
+        turn_id: id.key.clone(),
+        kind,
+        metadata: EntryMetadata::default(),
+    };
+    let call = PendingToolCall::new("call-1", "lookup", json!({}));
+    let result = ToolCallResult::new(
+        "call-1",
+        "lookup",
+        json!("found"),
+        false,
+        TrustLevel::Trusted,
+        None,
+    );
+    let calls = FrameEntryKind::AssistantToolCalls {
+        text: None,
+        calls: vec![call],
+        reasoning_blocks: Vec::new(),
+    };
+    store
+        .append_frame_fenced(
+            id,
+            lease.fence,
+            &[
+                entry(1, calls),
+                entry(2, FrameEntryKind::ToolResult(result)),
+            ],
+            &[],
+            None,
+            1,
+            now - 10_000,
+        )
+        .await
+        .unwrap();
+}
+
+async fn an_unreadable_entry_ends_only_its_own_turn(
+    store: Arc<dyn BorrilStore>,
+    unreadable: &InstanceId,
+    healthy: &InstanceId,
+) {
+    let runtime = BorrilRuntime::builder()
+        .store(store)
+        .provider(Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![ScriptedProvider::text("recovered")],
+        )))
+        .agent(AgentDef::new("agent").model("scripted/demo"))
+        .build()
+        .await
+        .expect("one unreadable entry does not keep the runtime from starting");
+    let failed = wait_for_terminal(&runtime, unreadable).await;
+    assert!(
+        matches!(
+            failed,
+            HostEvent::TurnFinished {
+                outcome: TurnOutcome::Failed {
+                    code: FailureCode::RecoveryRequired,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{failed:?}"
+    );
+    let recovered = wait_for_terminal(&runtime, healthy).await;
+    assert!(
+        matches!(
+            recovered,
+            HostEvent::TurnFinished {
+                outcome: TurnOutcome::Completed { .. },
+                ..
+            }
+        ),
+        "{recovered:?}"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_unreadable_entry_does_not_stop_recovery() {
+    let path = std::env::temp_dir().join(format!(
+        "borril-unreadable-{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let store = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let unreadable = InstanceId::new("agent", "a-unreadable");
+    let healthy = InstanceId::new("agent", "b-healthy");
+    for id in [&unreadable, &healthy] {
+        leave_a_turn_with_a_stored_result(store.as_ref(), id, now_ms()).await;
+    }
+    let changed = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE frame_entries SET kind_json = ?1 WHERE instance_id = ?2 AND seq = 2",
+            [UNREADABLE_RESULT, &unreadable.canonical()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    an_unreadable_entry_ends_only_its_own_turn(store, &unreadable, &healthy).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_unreadable_entry_does_not_stop_recovery_on_postgres() {
+    let Some(url) = crate::pg_support::url() else {
+        return;
+    };
+    let schema = crate::pg_support::PgSchema::new(&url);
+    let store = Arc::new(schema.open().await);
+    let unreadable = InstanceId::new("agent", "a-unreadable");
+    let healthy = InstanceId::new("agent", "b-healthy");
+    for id in [&unreadable, &healthy] {
+        leave_a_turn_with_a_stored_result(store.as_ref(), id, now_ms()).await;
+    }
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let changed = client
+        .execute(
+            &format!(
+                "UPDATE \"{}\".frame_entries SET kind_json = $1 WHERE instance_id = $2 AND seq = 2",
+                schema.schema
+            ),
+            &[&UNREADABLE_RESULT, &unreadable.canonical()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    an_unreadable_entry_ends_only_its_own_turn(store, &unreadable, &healthy).await;
 }

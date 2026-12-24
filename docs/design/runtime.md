@@ -140,6 +140,16 @@ An accepted steer is persisted, fenced by the lease, before the client hears tha
 
 **Why.** A host that was told a turn failed may retry the work, and the same turn running again after that repeats it. A lease nobody owns and nobody releases stops the session until it expires. A remembered answer that was never stored blocked its approval until the process restarted.
 
-**Consequences.** During a store outage a turn's stream can end without an outcome, and the outcome arrives as an event when recovery stores it.
+**Consequences.** During a store outage a turn has no outcome until recovery stores one. A stream that is waiting for it then reads it from the store.
 
 **Code.** [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/tests/it/store_outage.rs](../../crates/borril-runtime/tests/it/store_outage.rs)
+
+## A request is stored or refused, and recovery serves every session
+
+**Decision.** A message is accepted once it is stored, whether or not its session can be loaded at that moment. When another owner still holds the session's lease, the message waits in the queue, and the sender's stream polls the store for the outcome. A request that needs the loaded session, such as an answer or a steer, is refused with an error that says nothing changed and when to retry. Recovery releases leftover leases in pages of 64, one store transaction each, and an interrupted turn whose stored tool calls can't be read ends with `RecoveryRequired` instead of failing its page. A failing step of a sweep doesn't stop the steps after it.
+
+**Why.** A refusal after the message was stored made the sender send it twice, and a refusal because of a dead owner's lease lost messages for up to a minute after each crash on Postgres. One transaction for every orphan held the store for as long as the fleet was large, and one bad row rolled all of it back and kept the daemon from starting.
+
+**Consequences.** An accepted message can wait up to one lease period before it runs. A turn that another live process runs is followed through the store, so its sender gets the outcome but no live text.
+
+**Code.** [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [crates/borril-runtime/src/session.rs](../../crates/borril-runtime/src/session.rs), [crates/borril-runtime/src/store/shared.rs](../../crates/borril-runtime/src/store/shared.rs), [crates/borril-runtime/tests/it/recovery.rs](../../crates/borril-runtime/tests/it/recovery.rs)

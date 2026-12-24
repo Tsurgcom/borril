@@ -304,6 +304,25 @@ fn value_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Accepts a stored message whose session could not be loaded now: recovery delivers it, so
+/// reporting the failure as a refusal would make the sender send it twice.
+fn stored_but_not_woken(
+    instance_id: &InstanceId,
+    turn_id: &str,
+    error: RuntimeError,
+) -> Result<(), RuntimeError> {
+    if matches!(error, RuntimeError::Deleting(_)) {
+        return Err(error);
+    }
+    tracing::warn!(
+        instance_id = %instance_id.canonical(),
+        turn_id,
+        %error,
+        "a stored message waits for recovery, because its session could not be loaded"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_answer(
     interaction_id: &str,
     decision: &ResumeDecision,
@@ -1062,10 +1081,14 @@ impl RuntimeInner {
             {
                 return Ok(enq.turn_id);
             }
-            self.send_command_to_existing(target, |guard| ActorCommand::MailboxWake {
-                _residency_guard: guard,
-            })
-            .await?;
+            if let Err(error) = self
+                .send_command_to_existing(target, |guard| ActorCommand::MailboxWake {
+                    _residency_guard: guard,
+                })
+                .await
+            {
+                stored_but_not_woken(target, &enq.turn_id, error)?;
+            }
             Ok(enq.turn_id)
         })
     }
@@ -2893,7 +2916,15 @@ impl BorrilRuntime {
             .map(|entry| entry.spec.time.clone())
     }
 
+    /// Releases every lease a dead owner left, a page of instances per store transaction, and
+    /// returns the instances it released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] when the store fails. The pages before the failure stay
+    /// released.
     pub async fn reap_orphans_on_boot(&self) -> Result<Vec<String>, RuntimeError> {
+        const PAGE_SIZE: usize = 64;
         let before = self.inner.store.durable_event_cursor().await?;
         self.inner
             .boot_event_cursor
@@ -2905,11 +2936,24 @@ impl BorrilRuntime {
             self.inner.release_abandoned_lease(id).await;
         }
         let exclusive = self.inner.config_snapshot().exclusive_store;
-        let reaped = self
-            .inner
-            .store
-            .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms(), exclusive)
-            .await?;
+        let mut reaped = Vec::new();
+        let failure = loop {
+            let page = self
+                .inner
+                .store
+                .reap_orphaned_leases(&self.inner.boot_id, now_epoch_ms(), exclusive, PAGE_SIZE)
+                .await;
+            match page {
+                Ok(page) => {
+                    let last = page.len() < PAGE_SIZE;
+                    reaped.extend(page);
+                    if last {
+                        break None;
+                    }
+                }
+                Err(error) => break Some(error),
+            }
+        };
         let mut recovered: Vec<String> = abandoned.iter().map(InstanceId::canonical).collect();
         recovered.extend(reaped.iter().cloned());
         if !recovered.is_empty() {
@@ -2917,7 +2961,10 @@ impl BorrilRuntime {
                 .publish_recovered_proactive_turns(before, &recovered)
                 .await;
         }
-        Ok(reaped)
+        match failure {
+            Some(error) => Err(error.into()),
+            None => Ok(reaped),
+        }
     }
 
     pub async fn wake_queued_instances(&self) -> Result<usize, RuntimeError> {
@@ -2977,10 +3024,11 @@ impl BorrilRuntime {
         if self.inner.is_shutting_down() {
             return Ok((Vec::new(), 0));
         }
-        self.inner.finish_pending_deletions().await?;
-        let reaped = self.reap_orphans_on_boot().await?;
-        let woken = self.wake_queued_instances().await?;
-        Ok((reaped, woken))
+        let deletions = self.inner.finish_pending_deletions().await;
+        let reaped = self.reap_orphans_on_boot().await;
+        let woken = self.wake_queued_instances().await;
+        deletions?;
+        Ok((reaped?, woken?))
     }
 
     pub async fn is_resident(&self, instance_id: &InstanceId) -> bool {
@@ -3091,10 +3139,19 @@ impl BorrilRuntime {
         preamble: Vec<borril_kernel::InputPreamble>,
         origin: crate::events::Origin,
     ) -> Result<(DispatchHandle, AgentEventSubscription), RuntimeError> {
-        let (tx, guard, events, agent_events) = self
+        let resident = match self
             .inner
             .ensure_resident_with_agent_events(instance_id)
-            .await?;
+            .await
+        {
+            Ok(resident) => Some(resident),
+            Err(RuntimeError::Store(StoreError::AlreadyLeased { .. })) => None,
+            Err(error) => return Err(error),
+        };
+        let watched = (
+            self.subscribe_instance(instance_id),
+            self.subscribe_instance(instance_id).agent_only(),
+        );
         let notebook_cfg = self
             .inner
             .template_notebooks
@@ -3144,20 +3201,33 @@ impl BorrilRuntime {
             .inner
             .enqueue_admitted(instance_id, &env, idempotency_key)
             .await?;
-        let (events, agent_events) = if tx
-            .send(ActorCommand::MailboxWake {
-                _residency_guard: guard,
-            })
-            .await
-            .is_ok()
-        {
-            (events, agent_events)
-        } else {
-            self.inner
-                .send_command_with_agent_events(instance_id, |guard| ActorCommand::MailboxWake {
+        let woken = match resident {
+            Some((tx, guard, events, agent_events)) => {
+                let wake = ActorCommand::MailboxWake {
                     _residency_guard: guard,
-                })
-                .await?
+                };
+                if tx.send(wake).await.is_ok() {
+                    Ok((events, agent_events))
+                } else {
+                    self.inner
+                        .send_command_with_agent_events(instance_id, |guard| {
+                            ActorCommand::MailboxWake {
+                                _residency_guard: guard,
+                            }
+                        })
+                        .await
+                }
+            }
+            None => Err(RuntimeError::Store(StoreError::AlreadyLeased {
+                instance_id: instance_id.canonical(),
+            })),
+        };
+        let (events, agent_events) = match woken {
+            Ok(live) => live,
+            Err(error) => {
+                stored_but_not_woken(instance_id, &enq.turn_id, error)?;
+                watched
+            }
         };
         Ok((
             DispatchHandle {
@@ -3949,11 +4019,15 @@ impl BorrilRuntime {
                 },
             )
             .await?;
-        self.inner
+        if let Err(error) = self
+            .inner
             .send_command_with_retry(instance_id, |guard| ActorCommand::MailboxWake {
                 _residency_guard: guard,
             })
-            .await?;
+            .await
+        {
+            stored_but_not_woken(instance_id, &turn_id, error)?;
+        }
         Ok(EditHandle {
             undone,
             dispatch: DispatchHandle {
