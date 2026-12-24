@@ -4,6 +4,18 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- provider-soup no longer drops what it can't convert between API formats without a word. A setting or tool the answer depends on, such as `logprobs` or Anthropic's web search, is refused with an error that names it. A setting the answer can do without is left out, earlier results of Anthropic's own tools become text, and the `x-provider-soup-changed` header names both.
+
+### Fixed
+
+- provider-soup passes on the status of an error that a provider sends inside a successful answer, such as 401, instead of 502, which clients retry. An empty `error` beside an answer no longer counts as one.
+- provider-soup no longer asks for the same page of a model list again and again when a provider ignores the page it was asked for.
+- A `borril-eval` run record holds the whole history of a long run, instead of its first 500 entries.
+- In Rust, an output token limit set by a `before_provider_request` hook is kept when several hooks or plugins run together.
+- `borril connect` points out a base URL that is missing its path, such as `/v1`, and `borril run` and `borril repl` no longer suggest `BORRIL_MODEL`, which only the built-in agents read.
+
 ## [0.4.1] - 2026-12-24
 
 ### Security
