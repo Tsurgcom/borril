@@ -323,6 +323,9 @@ impl HookHandler for ComposedHooks {
                 if next.reasoning_effort.is_some() {
                     acc.reasoning_effort = next.reasoning_effort;
                 }
+                if next.max_output_tokens.is_some() {
+                    acc.max_output_tokens = next.max_output_tokens;
+                }
             }
         }
         merged

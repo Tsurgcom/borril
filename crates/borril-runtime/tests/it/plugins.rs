@@ -2,11 +2,12 @@ use borril_kernel::{
     InstructionBlock, InstructionSource, ProjectedBlock, ProjectedRequest, SkillSummary,
     StopReason, TokenUsage,
 };
-use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_providers::{ProviderEvent, ProviderRequestOverrides, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::skills::FileSkillCatalog;
 use borril_runtime::{
-    BeforeToolDecision, BeforeToolInput, ComposedHooks, RuntimeError, ToolHandler,
+    BeforeProviderRequestInput, BeforeToolDecision, BeforeToolInput, ComposedHooks, RuntimeError,
+    ToolHandler,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -524,6 +525,39 @@ impl HookHandler for DenyHook {
             reason: "no".into(),
         }
     }
+}
+
+struct OutputCap(Option<u32>);
+
+#[async_trait]
+impl HookHandler for OutputCap {
+    async fn before_provider_request(
+        &self,
+        _input: BeforeProviderRequestInput,
+    ) -> Option<ProviderRequestOverrides> {
+        Some(ProviderRequestOverrides {
+            max_output_tokens: self.0,
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn composed_hooks_keep_the_last_output_token_limit() {
+    let input = BeforeProviderRequestInput {
+        instance_id: "t:k".into(),
+        turn_id: "turn".into(),
+        step_index: 0,
+        provider: "scripted".into(),
+        model: "test".into(),
+    };
+    let hooks = ComposedHooks::new(vec![
+        Arc::new(OutputCap(Some(500))),
+        Arc::new(OutputCap(Some(200))),
+        Arc::new(OutputCap(None)),
+    ]);
+    let overrides = hooks.before_provider_request(input).await.unwrap();
+    assert_eq!(overrides.max_output_tokens, Some(200));
 }
 
 #[tokio::test]
