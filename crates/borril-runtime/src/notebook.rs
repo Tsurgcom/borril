@@ -2414,7 +2414,8 @@ pub(crate) fn notebook_tools(
                     .await
                 }
             })
-            .read_only(),
+            .read_only()
+            .untrusted(),
         ));
     }
 
@@ -2565,7 +2566,8 @@ pub(crate) fn notebook_tools(
                     .await
                 }
             })
-            .read_only(),
+            .read_only()
+            .untrusted(),
         ));
     }
 

@@ -573,7 +573,8 @@ impl Plugin for SandboxPlugin {
                     .await
                 }
             })
-            .read_only(),
+            .read_only()
+            .untrusted(),
         );
         let s = sandbox.clone();
         plugin.tool(

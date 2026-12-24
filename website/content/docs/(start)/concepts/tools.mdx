@@ -402,7 +402,7 @@ Mark a tool as untrusted whenever it returns external content like web pages, em
 
 Marking output untrusted doesn't alter permission rules on its own. Borril evaluates every mutating call with the same scrutiny regardless of what the session read earlier, since prompt injection can arrive through files not explicitly marked untrusted. Trust tags classify the data, not the session.
 
-Some sources are always treated as untrusted regardless of tool settings: subagent replies, `web_fetch` and `web_search` outputs, and MCP tool results (unless you explicitly mark an MCP server as trusted).
+Some sources are always treated as untrusted regardless of tool settings: subagent replies, `web_fetch` and `web_search` outputs, files and notebook documents read with `read`, `read_file` or `grep`, and MCP tool results (unless you explicitly mark an MCP server as trusted).
 
 ## Deferred tools
 

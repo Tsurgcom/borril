@@ -135,6 +135,13 @@ async fn notebook_tools_create_read_edit_search_and_survive_restart() {
     assert_eq!(ok(&requests, "gl")["files"], json!(["notes/plan.md"]));
     let gr = ok(&requests, "gr");
     assert_eq!(gr["results"].as_array().unwrap().len(), 2);
+    let last = serde_json::to_string(&requests.last().unwrap().layer3_messages).unwrap();
+    for tool in ["read", "grep"] {
+        assert!(
+            last.contains(&format!("<untrusted_data source=\\\"{tool}\\\">")),
+            "{tool} shows text a subagent may have copied from the web: {last}"
+        );
+    }
     assert_eq!(ok(&requests, "mel")["edits"], 2);
     assert_eq!(ok(&requests, "me")["replacements"], 2);
     rt.shutdown().await;

@@ -175,7 +175,7 @@ are using it. When an instance is deleted with
 The network is off unless enabled. To let only some agents use it, register a networked
 variant under another name with `SandboxPlugin::named`, and enable one or the other per
 agent. Variants that share a root share workspaces and leases. With the network on, `bash`
-results are marked untrusted.
+results are marked untrusted. `read_file` results always are.
 
 `borrild` registers `sandbox` by default, which never has the network; `--no-sandbox` or
 `[daemon] sandbox = false` in its config turns it off. Only the operator who starts the

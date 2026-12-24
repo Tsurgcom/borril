@@ -18,6 +18,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Rust: `BorrilStore` has five new required methods for client tokens: `insert_client_token`, `client_token`, `live_client_tokens`, `list_client_tokens` and `revoke_client_tokens`. `InstanceExport` has a new public field, `client_tokens`, and `GcStats` has `client_tokens_deleted`.
 - Rust: a store of your own needs three more methods, `list_own_leases_page`, `put_tool_receipt_fenced` and `load_tool_receipts`, and `reap_orphaned_leases` takes a `limit`. `HydratedInstance` has a new public field, `receipts`, and `InstanceExport` has `tool_receipts`. `commit_turn_fenced` must keep the receipts of calls that have no stored result.
 - Rust: `ToolBatchOptions` has two new public fields, `started` and `fatal_ends_turn`, and `run_instance_actor` is no longer public; start agents through `BorrilRuntime`. If you drive `borril-kernel` yourself, handle `Effect::StopToolBatch` and answer it with `KernelEvent::CallsStopped`.
+- What `read` and `grep` return from a notebook, and `read_file` from a sandbox, is marked untrusted, as project files already were.
 
 ### Fixed
 

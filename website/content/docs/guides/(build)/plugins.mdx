@@ -359,7 +359,7 @@ let builder = BorrilRuntime::builder()
     .agent(AgentDef::new("researcher").model("openai/gpt-6.3-astra").plugin("sandbox-net"));
 ```
 
-With the network on, a command can bring in text from anywhere. So `bash` output is marked untrusted, and `bash` is reviewed like any other mutating tool.
+With the network on, a command can bring in text from anywhere. So `bash` output is marked untrusted, and `bash` is reviewed like any other mutating tool. What `read_file` returns is marked untrusted with the network on or off, since both variants can share files.
 
 Both variants share the same workspaces<Language only="rust"> when you give them the same directory</Language>.
 

@@ -162,6 +162,8 @@ async fn file_tools_work_inside_the_workspace() {
     let tools = &requests[0].layer1_direct_tools;
     let bash = tools.iter().find(|t| t.name == "bash").unwrap();
     assert_eq!(bash.trust, TrustLevel::Trusted);
+    let read_file = tools.iter().find(|t| t.name == "read_file").unwrap();
+    assert_eq!(read_file.trust, TrustLevel::UntrustedExternal);
     assert!(
         borril_providers::http_common::render_layer1_system(&requests[0])
             .contains("<plugin name=\"sandbox\">")
