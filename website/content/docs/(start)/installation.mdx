@@ -135,7 +135,7 @@ A `borrild` on your `PATH` takes precedence over the one built in your checkout.
 Requires a recent stable Rust toolchain. Add the crates to your project:
 
 ```bash
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 borril-runtime
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 borril-runtime
 cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
@@ -164,12 +164,12 @@ The installer verifies the download against `SHA256SUMS`, installs both binaries
 Requires `curl`, `tar`, `awk`, and either `sha256sum` or `shasum`. Pass flags after `sh -s --`.
 
 ```bash
-curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.1
+curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.4.0
 ```
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--release TAG` | `BORRIL_RELEASE` | Install a specific release tag, such as `v0.3.0`, or a [nightly build](/docs/reference/releases#nightly-builds) such as `v0.3.1-nightly.1d40d00`. |
+| `--release TAG` | `BORRIL_RELEASE` | Install a specific release tag, such as `v0.3.0`, or a [nightly build](/docs/reference/releases#nightly-builds) such as `v0.4.0-nightly.1d40d00`. |
 | `--channel stable\|nightly` | `BORRIL_CHANNEL` | `stable` (default) installs the latest release; `nightly` installs the newest [nightly build](/docs/cli/upgrade#choosing-a-channel). |
 | `--prefix DIR` | `BORRIL_PREFIX` | Installation directory. Defaults to `~/.local/bin`. |
 | `--repo OWNER/NAME` | `BORRIL_REPO` | Download releases from a different GitHub repository. |
@@ -183,10 +183,10 @@ Already have uv? `uv tool install borril` installs the same `borril` command fro
 
 ## Container image
 
-To run `borrild` in Docker or another container runtime, pull the official image (tagged `0.3.1` and `latest`):
+To run `borrild` in Docker or another container runtime, pull the official image (tagged `0.4.0` and `latest`):
 
 ```bash
-docker pull ghcr.io/tsurgcom/borrild:0.3.1
+docker pull ghcr.io/tsurgcom/borrild:0.4.0
 ```
 
 The image starts `borrild` in the production profile and listens on `/run/borril/borril.sock`. You'll need to mount or configure a database before running it. See [Deploy borrild](/docs/guides/deployment) for a full example.
@@ -226,7 +226,7 @@ borril doctor
 ```
 
 ```text title="Output"
-borril 0.3.1 (protocol 0.18)
+borril 0.4.0 (protocol 0.18)
   python     python3 (Python 3.12.3, borril SDK protocol 0.18)
   node       node (Node.js 24.12.0, no borril SDK in this directory)
   profile    development (from default)

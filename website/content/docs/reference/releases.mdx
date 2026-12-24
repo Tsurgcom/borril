@@ -14,7 +14,7 @@ Borril is currently in `0.x` beta. The CLI, daemon, Python and TypeScript SDKs, 
 `borril --version` prints the installed release. The first line of `borril doctor` prints it alongside the wire protocol:
 
 ```text title="Output"
-borril 0.3.1 (protocol 0.18)
+borril 0.4.0 (protocol 0.18)
 ```
 
 | Number | When it goes up |
@@ -23,7 +23,7 @@ borril 0.3.1 (protocol 0.18)
 | `0.x.y` | Bug fixes only. |
 | `1.0.0` | First stable release. |
 
-Each release is tagged with a leading `v`, such as `v0.3.1`. The [changelog](https://github.com/Tsurgcom/borril/blob/master/CHANGELOG.md) groups the notable changes of each release by what you need to do. Each GitHub release also has the list of its pull requests.
+Each release is tagged with a leading `v`, such as `v0.4.0`. The [changelog](https://github.com/Tsurgcom/borril/blob/master/CHANGELOG.md) groups the notable changes of each release by what you need to do. Each GitHub release also has the list of its pull requests.
 
 ### Nightly builds
 
@@ -70,7 +70,7 @@ From `1.0.0`, the SDK APIs, the Rust runtime API, config keys, CLI flags and the
 Pin the package to a release and commit the lockfile. The package carries the daemon of the same release:
 
 ```bash
-uv add borril==0.3.1
+uv add borril==0.4.0
 ```
 
 </Language>
@@ -87,7 +87,7 @@ The crates are not on crates.io, so pin a release by its tag, the same one for e
 
 ```toml title="Cargo.toml"
 [dependencies]
-borril-runtime = { git = "https://github.com/Tsurgcom/borril.git", tag = "v0.3.1" }
+borril-runtime = { git = "https://github.com/Tsurgcom/borril.git", tag = "v0.4.0" }
 ```
 
 </Language>

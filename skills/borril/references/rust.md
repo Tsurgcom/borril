@@ -7,8 +7,8 @@ Contents: dependencies · complete host · tools · sessions and turns · suspen
 ## Dependencies
 
 ```sh
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 borril-runtime
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 --dev borril-providers   # ScriptedProvider for tests (add as a normal dependency to configure providers in code)
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 borril-runtime
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 --dev borril-providers   # ScriptedProvider for tests (add as a normal dependency to configure providers in code)
 cargo add schemars@1 serde_json
 cargo add serde --features derive
 cargo add tokio --features full

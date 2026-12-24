@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "borril-agent"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "borril-kernel",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "borril-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "borril-eval"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "borril-kernel",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "borril-kernel"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "borril-plugin-guest"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "schemars",
  "serde",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "borril-plugins"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "borril-eval",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "borril-providers"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "borril-kernel",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "borril-runtime"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "borril-kernel",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "borrild"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "borril-kernel",

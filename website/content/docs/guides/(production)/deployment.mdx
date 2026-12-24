@@ -553,7 +553,7 @@ The shipped unit also turns on systemd's sandboxing: `ProtectSystem=strict`, `Pr
 
 ## Docker
 
-The `ghcr.io/tsurgcom/borrild` image holds `borrild` built with Postgres support, on a distroless base, running as UID and GID 65532. Its tags are each release's number, such as `0.3.1`, and `latest`. Its defaults:
+The `ghcr.io/tsurgcom/borrild` image holds `borrild` built with Postgres support, on a distroless base, running as UID and GID 65532. Its tags are each release's number, such as `0.4.0`, and `latest`. Its defaults:
 
 | Setting | Value |
 | --- | --- |
@@ -582,7 +582,7 @@ docker run -d --name borrild \
   -e OPENAI_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
-  ghcr.io/tsurgcom/borrild:0.3.1
+  ghcr.io/tsurgcom/borrild:0.4.0
 ```
 
 <Callout type="info" title="No sandboxed shell">
@@ -667,7 +667,7 @@ docker compose -p borril-deploy up -d --build
 Compose bind-mounts these files with their own modes, so the daemon, which runs as UID 65532, needs them readable. A platform with real secrets, such as Docker Swarm or Kubernetes, mounts them with the owner and mode you give.
 
 - To run the stack offline, set `BORRIL_MODEL=mock/canned` in `.env` and add `--profile test` to the last command, which starts a mock model server.
-- To use the published image instead of building one, set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:0.3.1` in `.env`.
+- To use the published image instead of building one, set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:0.4.0` in `.env`.
 
 The daemon's config reads the Postgres password, the TLS files and the token from Docker secrets, so they stay out of the config file, the environment and the process list:
 

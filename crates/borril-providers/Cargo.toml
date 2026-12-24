@@ -7,7 +7,7 @@ description = "Native LLM provider traits, cache capabilities, and Anthropic/Ope
 
 [dependencies]
 async-trait.workspace = true
-borril-kernel = { path = "../borril-kernel", version = "0.3.1" }
+borril-kernel = { path = "../borril-kernel", version = "0.4.0" }
 bytes.workspace = true
 futures.workspace = true
 reqwest.workspace = true

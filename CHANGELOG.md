@@ -4,7 +4,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-24
+## [0.4.0] - 2026-12-24
 
 ### Added
 
@@ -19,6 +19,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Nightly builds are tagged `v<next patch>-nightly.<commit>`, such as `v0.3.1-nightly.1d40d00`, instead of `v0.3.1d40d00`, which read like release `0.3.1`. `--release` and `--channel nightly` accept both formats. The installer of `0.3.0` only knows the old format: once the old nightlies are pruned, upgrade past `0.3.0` to keep using `--channel nightly`.
 - A model price without a cache price counts cached tokens at the input price, in costs, spend limits and the production profile, including prices sent to `borrild`.
 - Calls to loopback addresses no longer go through an HTTP proxy.
+- Rust: `ToolRegistrationMeta` has a new public field, `recovery`. Code that lists every field needs `recovery: Recovery::default()` or `..Default::default()`.
+- A `borrild` 0.3.0 ignores the `recovery` setting of a tool registered by a 0.4.0 SDK, without an error. Upgrade a shared daemon before you use it.
 
 ### Fixed
 
@@ -30,8 +32,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [0.3.0] - 2026-12-23
 
-First release under the `0.x` numbering, for Linux. It supersedes the development builds tagged `1.0` to `1.1.2`. macOS builds follow in 0.3.1.
+First release under the `0.x` numbering, for Linux. It supersedes the development builds tagged `1.0` to `1.1.2`. macOS builds follow in 0.4.0.
 
-[Unreleased]: https://github.com/Tsurgcom/borril/compare/v0.3.1...HEAD
-[0.3.1]: https://github.com/Tsurgcom/borril/compare/v0.3.0...v0.3.1
+[Unreleased]: https://github.com/Tsurgcom/borril/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Tsurgcom/borril/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Tsurgcom/borril/releases/tag/v0.3.0

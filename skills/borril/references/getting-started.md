@@ -5,7 +5,7 @@
 ```sh
 uv add borril                                                                            # Python: SDK, borrild and the borril CLI in one package (Linux x86-64/ARM64)
 npm install borril                                                                       # TypeScript or JavaScript: SDK, borrild and the CLI (`npx borril`)
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 borril-runtime      # Rust; tests also want the same with --dev borril-providers
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 borril-runtime      # Rust; tests also want the same with --dev borril-providers
 ```
 
 Before writing code, check which release the project pins (`pyproject.toml`, `uv.lock`, `package.json`, `Cargo.toml`). Use the same release for every Borril crate. The Python and npm packages carry their own `borrild`, so the SDK and daemon always match; only a daemon reached with `socket=` is versioned separately.

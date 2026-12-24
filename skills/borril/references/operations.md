@@ -76,7 +76,7 @@ The built-in `python` plugin runs each call in a new `borrild` process that caps
 
 ## Docker
 
-Image `ghcr.io/tsurgcom/borrild` (tags: each release's number, such as `0.3.1`, and `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
+Image `ghcr.io/tsurgcom/borrild` (tags: each release's number, such as `0.4.0`, and `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
 
 ```sh
 docker run -d --name borrild \
@@ -84,7 +84,7 @@ docker run -d --name borrild \
   -e OPENAI_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
-  ghcr.io/tsurgcom/borrild:0.3.1
+  ghcr.io/tsurgcom/borrild:0.4.0
 ```
 
 The app container either connects over TCP with TLS (see above; any user, any host), or mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app that connects over TCP with TLS, with the token and certificates as Docker secrets (`docker compose -p borril-deploy up -d --build` after making the secrets as its header says; `--profile test` adds a mock model server).
@@ -160,7 +160,7 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 
 ## Postgres
 
-- Needs a `borrild` built with the `postgres` feature (the image has it; otherwise `cargo install --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 borrild --features postgres`, since the crates are not on crates.io).
+- Needs a `borrild` built with the `postgres` feature (the image has it; otherwise `cargo install --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 borrild --features postgres`, since the crates are not on crates.io).
 - `--db postgres://borril@host:5432/borril?sslmode=require --db-password-file /etc/borril/db-password` (password never in the URL; TLS always verifies). Tables go in the first schema of the role's `search_path`, or in `--db-schema NAME` (`[daemon] db_schema`), which the daemon creates when missing so deployments can share one database; the first connection creates the tables.
 - One daemon per schema (advisory lock): a second exits with `another borrild is using this database schema`. Losing the lock connection exits with status 1: run under a supervisor.
 - Differences from SQLite: crash recovery waits one lease (60 s) before resuming turns; no attach socket (`borril repl`/`chat`/`agent` and `borril.attach()` can't join); `--sandbox-root` or `--no-sandbox` required; no automatic backup before upgrades; `borril agents` and `borril doctor --db` don't read Postgres.

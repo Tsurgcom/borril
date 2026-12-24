@@ -71,7 +71,7 @@ npm install borril
 
 ```bash tab="Rust"
 cargo new support-desk && cd support-desk
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 borril-runtime
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 borril-runtime
 cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
@@ -338,7 +338,7 @@ Import `ProviderSpec` from `borril` and swap out the agent's `model`:
 
 <Language only="rust">
 
-Add `borril-providers` (`cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.1 borril-providers`), set the agent's model to `scripted/support`, and replace `.providers_from_catalog()`:
+Add `borril-providers` (`cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.4.0 borril-providers`), set the agent's model to `scripted/support`, and replace `.providers_from_catalog()`:
 
 </Language>
 
